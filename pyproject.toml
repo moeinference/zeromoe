@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "zeromoe"
+version = "0.1.0"
+description = "Zero-bloat hierarchical MoE inference engine (Rust + CUDA Triton + Apple Metal) with Progressive 2+2 Bit-Planes and Zero-Permutation Speculation"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "Igor Afonin" }]
+dependencies = [
+    "numpy>=1.26",
+    "safetensors>=0.4.3",
+    "tokenizers>=0.19",
+    "huggingface_hub>=0.24",
+    "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.22"]
+cuda = ["torch>=2.4", "triton>=3.0"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+zmoe = "zeromoe.cli:main"
+zeromoe = "zeromoe.cli:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "zeromoe._rs"
+manifest-path = "crates/zeromoe-rs/Cargo.toml"
+features = ["pyo3/extension-module"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["zeromoe"]

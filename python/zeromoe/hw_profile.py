@@ -1,0 +1,218 @@
+"""Hardware Profiler & Memory-Tier Budget Planner (`Mode A` Whole-Graph vs `Mode B` NVMe-Stream)."""
+
+from __future__ import annotations
+
+import os
+import platform
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from zeromoe._rs import PyAlignedArena, PyNvmeSlabReader
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    backend: str  # "cuda" | "mlx" | "cpu"
+    device_name: str
+    vram_bytes: int
+    host_ram_bytes: int
+    nvme_read_gb_s: float
+    is_unified_memory: bool
+
+
+@dataclass(frozen=True)
+class TierAllocationPlan:
+    execution_mode: str  # "mode_a_whole_graph" | "mode_b_nvme_stream"
+    memory_budget_bytes: int
+    dense_trunk_bytes: int
+    kv_state_reserve_bytes: int
+    hot_4bit_slots_per_layer: int
+    warm_2bit_slots_per_layer: int
+    ssd_stage_slots: int
+    tier2_ssd_experts_per_layer: int
+    predicted_hit_rate: float
+
+
+def _detect_host_ram_bytes() -> int:
+    if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    if platform.system() == "Darwin":
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+        return int(out)
+    return 16 * 1024**3
+
+
+def measure_nvme_bandwidth_gb_s(probe_dir: str | Path | None = None, probe_mb: int = 32) -> float:
+    """Run a 100-150ms 4KB-aligned parallel Rust `NvmeSlabReader` probe (`F_NOCACHE`/`O_DIRECT`)."""
+    base = Path(probe_dir) if probe_dir is not None else Path(tempfile.gettempdir())
+    base.mkdir(parents=True, exist_ok=True)
+    tmp_file = base / f".zmoe_nvme_probe_{os.getpid()}.bin"
+    record_bytes = 512 * 1024  # 512 KB expert-sized blocks
+    num_blocks = max(8, (probe_mb * 1024 * 1024) // record_bytes)
+    payload = os.urandom(record_bytes)
+    try:
+        with tmp_file.open("wb") as f:
+            for _ in range(num_blocks):
+                f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+
+        reader = PyNvmeSlabReader(str(tmp_file), 1, num_blocks, record_bytes, nocache=True)
+        arena = PyAlignedArena(num_blocks, record_bytes)
+        tasks = [(0, idx, idx) for idx in range(num_blocks)]
+        t0 = time.perf_counter()
+        total_bytes = reader.pread_batch(arena, tasks)
+        dt = max(1e-6, time.perf_counter() - t0)
+        return round((total_bytes / 1e9) / dt, 2)
+    finally:
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
+    host_ram = _detect_host_ram_bytes()
+    nvme_bw = measure_nvme_bandwidth_gb_s(probe_dir=probe_dir, probe_mb=16)
+
+    # 1. Check CUDA first on Linux/Windows
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            return HardwareProfile(
+                backend="cuda",
+                device_name=props.name,
+                vram_bytes=int(props.total_memory),
+                host_ram_bytes=host_ram,
+                nvme_read_gb_s=nvme_bw,
+                is_unified_memory=False,
+            )
+    except ImportError:
+        pass
+
+    # 2. Check Apple Silicon MLX Metal
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        try:
+            import mlx.core as mx
+
+            if mx.metal.is_available():
+                info = mx.metal.device_info()
+                dev_name = str(info.get("device_name", "Apple Silicon Metal"))
+                max_rec = int(info.get("max_recommended_working_set_size", int(host_ram * 0.78)))
+                return HardwareProfile(
+                    backend="mlx",
+                    device_name=dev_name,
+                    vram_bytes=max_rec,
+                    host_ram_bytes=host_ram,
+                    nvme_read_gb_s=nvme_bw,
+                    is_unified_memory=True,
+                )
+        except ImportError:
+            pass
+
+    return HardwareProfile(
+        backend="cpu",
+        device_name=platform.processor() or "CPU",
+        vram_bytes=host_ram,
+        host_ram_bytes=host_ram,
+        nvme_read_gb_s=nvme_bw,
+        is_unified_memory=True,
+    )
+
+
+def plan_tier_allocation(
+    hw: HardwareProfile,
+    *,
+    num_layers: int,
+    num_experts: int,
+    top_k: int,
+    dense_trunk_bytes: int,
+    hot_4bit_expert_bytes: int,
+    warm_2bit_expert_bytes: int,
+    memory_budget_gb: float | None = None,
+    kv_reserve_gb: float = 1.5,
+    strict_int4: bool = False,
+) -> TierAllocationPlan:
+    """Compute safe `(Hot 4-bit, Warm 2-bit UVA/RAM, Cold NVMe SSD)` slots per layer.
+
+    Selects `mode_a_whole_graph` automatically whenever all `num_experts` fit across
+    `Tier 0 + Tier 1`, and switches to `mode_b_nvme_stream` whenever `Tier 2 > 0`.
+    """
+    kv_bytes = int(kv_reserve_gb * (1024**3))
+    if memory_budget_gb is not None:
+        total_budget = int(memory_budget_gb * (1024**3))
+        if hw.is_unified_memory:
+            vram_cap = total_budget
+            host_uva_cap = 0
+        else:
+            # Split explicit total budget across VRAM first, remaining in pinned host UVA
+            vram_cap = min(int(hw.vram_bytes * 0.90), total_budget)
+            host_uva_cap = max(0, total_budget - vram_cap)
+    else:
+        if hw.is_unified_memory:
+            total_budget = min(hw.vram_bytes, int(hw.host_ram_bytes * 0.82))
+            vram_cap = total_budget
+            host_uva_cap = 0
+        else:
+            vram_cap = int(hw.vram_bytes * 0.90)
+            host_uva_cap = int(hw.host_ram_bytes * 0.65)
+            total_budget = vram_cap + host_uva_cap
+
+    avail_vram_for_experts = max(0, vram_cap - dense_trunk_bytes - kv_bytes)
+    per_layer_vram = avail_vram_for_experts // max(1, num_layers)
+    warm_unit_bytes = hot_4bit_expert_bytes if strict_int4 else warm_2bit_expert_bytes
+
+    if hw.is_unified_memory:
+        # On Apple Silicon Unified Memory, balance 4-bit Hot vs 2-bit Warm within `per_layer_vram`
+        # so we maximize total resident experts first (avoiding SSD hits whenever 2-bit fits all E!)
+        if per_layer_vram >= num_experts * hot_4bit_expert_bytes:
+            n_hot = num_experts
+            n_warm = 0
+        elif not strict_int4 and per_layer_vram >= num_experts * warm_unit_bytes:
+            # All E experts fit in Unified Memory! Upgrade as many as budget allows to 4-bit Hot!
+            extra = per_layer_vram - num_experts * warm_unit_bytes
+            upgrade_cost = max(1, hot_4bit_expert_bytes - warm_unit_bytes)
+            n_hot = min(num_experts, extra // upgrade_cost)
+            n_warm = num_experts - n_hot
+        else:
+            # SSD overflow (`Mode B`): dedicate ~35% of expert budget to top LFU 4-bit Hot, 65% to 2-bit Warm
+            if strict_int4:
+                n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
+                n_warm = 0
+            else:
+                hot_budget = int(per_layer_vram * 0.20)
+                n_hot = min(num_experts, hot_budget // max(1, hot_4bit_expert_bytes))
+                rem = per_layer_vram - n_hot * hot_4bit_expert_bytes
+                n_warm = min(num_experts - n_hot, rem // max(1, warm_unit_bytes))
+    else:
+        # Discrete CUDA GPU: fill VRAM with 4-bit Hot (or 2-bit if VRAM tight), Pinned UVA RAM with 2-bit Warm
+        n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
+        rem_vram = per_layer_vram - n_hot * hot_4bit_expert_bytes
+        per_layer_uva = (host_uva_cap // max(1, num_layers)) + rem_vram
+        n_warm = min(num_experts - n_hot, per_layer_uva // max(1, warm_unit_bytes))
+
+    n_resident = n_hot + n_warm
+    n_ssd = max(0, num_experts - n_resident)
+    mode = "mode_a_whole_graph" if n_ssd == 0 else "mode_b_nvme_stream"
+    ssd_stage_slots = 0 if n_ssd == 0 else min(num_experts, max(top_k * 16, 64))
+
+    # Zipfian MoE routing power-law hit-rate estimate (exponent alpha ~ 1.15 on modern 256/512E models)
+    frac = n_resident / max(1, num_experts)
+    hit_rate = 1.0 if n_ssd == 0 else min(0.995, round(frac**0.38, 4))
+
+    return TierAllocationPlan(
+        execution_mode=mode,
+        memory_budget_bytes=total_budget,
+        dense_trunk_bytes=dense_trunk_bytes,
+        kv_state_reserve_bytes=kv_bytes,
+        hot_4bit_slots_per_layer=int(n_hot),
+        warm_2bit_slots_per_layer=int(n_warm),
+        ssd_stage_slots=int(ssd_stage_slots),
+        tier2_ssd_experts_per_layer=int(n_ssd),
+        predicted_hit_rate=hit_rate,
+    )

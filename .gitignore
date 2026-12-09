@@ -1,0 +1,13 @@
+target/
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+*.zmoe/
+results/*.tmp

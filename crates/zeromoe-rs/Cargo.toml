@@ -1,0 +1,16 @@
+[package]
+name = "zeromoe-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["abi3-py311"] }
+rayon = "1.10"
+memmap2 = "0.9"
+half = "2.4"
+libc = "0.2"
