@@ -1,0 +1,486 @@
+"""Composable OOP `HybridMoEModel` Trunk & `.zmoe` Loader (`Mode A` Pure Device & `Mode B` Cold NVMe SSD)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from safetensors.numpy import load_file
+
+from zeromoe.blocks import (
+    GatedDeltaNetMixer,
+    HyperConnectionResidual,
+    MoERouter,
+    PLEEngramLayer,
+    QwenSparseAttentionMixer,
+    RMSNorm,
+    SequenceMixer,
+    SharedExpertFFN,
+    StandardGQAMixer,
+    TieredMoELayer,
+)
+from zeromoe.hw_profile import TierAllocationPlan, plan_tier_allocation, probe_hardware
+from zeromoe.kernels import HAS_MLX, HAS_TORCH, CudaTwoStreamMoERunner
+from zeromoe.models.specs import ModelAdapterSpec, resolve_model_spec
+from zeromoe.runtime.expert_pool import TieredExpertPool
+from zeromoe.slab_format import ZMoeManifest
+
+if HAS_MLX:
+    import mlx.core as mx
+
+if HAS_TORCH:
+    import torch
+
+
+@dataclass
+class NativeMTPWeights:
+    """Optional checkpoint-bundled Native MTP head weights (`fc [H, 2*H]`, `norm_h`, `norm_emb`)."""
+
+    fc_w: np.ndarray  # [H, 2*H]
+    norm_h_w: np.ndarray  # [H]
+    norm_emb_w: np.ndarray  # [H]
+    mixer: SequenceMixer | None = None
+    post_norm: RMSNorm | None = None
+    ffn: SharedExpertFFN | None = None
+
+
+class HybridMoEBlock:
+    """Single composable transformer block: `(RMSNorm -> Mixer -> Residual) -> (RMSNorm -> TieredMoE -> Residual)`."""
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        input_norm: RMSNorm,
+        mixer: SequenceMixer,
+        post_attn_norm: RMSNorm,
+        moe: TieredMoELayer,
+        attn_res: HyperConnectionResidual | None = None,
+        moe_res: HyperConnectionResidual | None = None,
+    ) -> None:
+        self.layer_idx = layer_idx
+        self.input_norm = input_norm
+        self.mixer = mixer
+        self.post_attn_norm = post_attn_norm
+        self.moe = moe
+        self.attn_res = attn_res or HyperConnectionResidual()
+        self.moe_res = moe_res or HyperConnectionResidual()
+
+    def forward_mixer_stage(self, h: Any) -> Any:
+        m_out = self.mixer.forward(self.input_norm(h))
+        return self.attn_res.apply(h, m_out)
+
+    def forward_moe_stage(self, h_mid: Any) -> Any:
+        moe_out = self.moe.forward(self.post_attn_norm(h_mid))
+        return self.moe_res.apply(h_mid, moe_out)
+
+
+class HybridMoEModel:
+    """Universal standalone MoE execution engine supporting `Qwen4`, `Qwen3.8`, `Qwen3.6`, `Qwen3`, `MiMo`, `OLMoE`."""
+
+    def __init__(
+        self,
+        *,
+        spec: ModelAdapterSpec,
+        manifest: ZMoeManifest,
+        budget_plan: TierAllocationPlan,
+        pool: TieredExpertPool,
+        embed_w: np.ndarray,
+        final_norm: RMSNorm,
+        lm_head_w: np.ndarray,
+        blocks: list[HybridMoEBlock],
+        ple_layer: PLEEngramLayer | None = None,
+        mtp_weights: NativeMTPWeights | None = None,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.spec = spec
+        self.manifest = manifest
+        self.budget_plan = budget_plan
+        self.pool = pool
+        self.blocks = blocks
+        self.final_norm = final_norm
+        self.ple_layer = ple_layer
+        self.mtp_weights = mtp_weights
+        self.backend = backend
+        self.device = device
+        self.vocab_size, self.hidden_dim = embed_w.shape
+        self.embed_w_np = embed_w
+
+        if backend == "mlx":
+            self.embed_w = mx.array(embed_w.astype(np.float16))
+            self.lm_head_wt = mx.array(lm_head_w.T.astype(np.float16))
+        else:
+            self.embed_w = torch.as_tensor(embed_w.astype(np.float16), device=device)
+            self.lm_head_wt = torch.as_tensor(lm_head_w.T.astype(np.float16), device=device)
+
+        self._token_history: list[int] = []
+        self._spec_hist_len: int | None = None
+
+    @property
+    def is_mode_a(self) -> bool:
+        return all(b.moe.is_mode_a for b in self.blocks)
+
+    def seq_len(self) -> int:
+        return self.blocks[0].mixer.seq_len() if self.blocks else 0
+
+    def reset_cache(self) -> None:
+        self._token_history.clear()
+        self._spec_hist_len = None
+        for b in self.blocks:
+            b.mixer.reset_state()
+
+    def begin_speculative(self) -> None:
+        """Arm zero-replay ring-buffer / cursor rollback across all `L` hybrid sequence mixers."""
+        self._spec_hist_len = len(self._token_history)
+        for b in self.blocks:
+            b.mixer.begin_speculative()
+
+    def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
+        """Commit `n_accepted` of `total_verified` tokens in O(1) across all `L` layers (`0` replay!)."""
+        if self._spec_hist_len is not None:
+            keep = self._spec_hist_len + n_accepted
+            del self._token_history[keep:]
+            self._spec_hist_len = None
+        for b in self.blocks:
+            b.mixer.commit_speculative(n_accepted, total_verified)
+
+    def export_prefix_state(self) -> tuple[list[int], list[Any]]:
+        return (list(self._token_history), [b.mixer.export_state() for b in self.blocks])
+
+    def import_prefix_state(self, state: tuple[list[int], list[Any]]) -> None:
+        hist, layer_states = state
+        self._token_history = list(hist)
+        self._spec_hist_len = None
+        for b, st in zip(self.blocks, layer_states, strict=True):
+            b.mixer.import_state(st)
+
+    def embed_tokens(self, token_ids: list[int] | np.ndarray) -> Any:
+        ids_list = [int(t) for t in token_ids]
+        self._token_history.extend(ids_list)
+        if self.backend == "mlx":
+            h = self.embed_w[mx.array(ids_list, dtype=mx.int32)]
+        else:
+            idx = torch.tensor(ids_list, device=self.device, dtype=torch.int64)
+            h = self.embed_w.index_select(0, idx)
+
+        if self.ple_layer is not None:
+            h = h + self.ple_layer.forward(self._token_history, len(ids_list))
+        return h
+
+    def project_logits(self, hidden: Any, *, subset_wt: Any | None = None) -> Any:
+        normed = self.final_norm(hidden)
+        wt = self.lm_head_wt if subset_wt is None else subset_wt
+        if self.backend == "mlx":
+            return mx.matmul(normed, wt)
+        return normed @ wt
+
+    def forward_with_hidden(
+        self,
+        token_ids: list[int] | np.ndarray,
+        *,
+        enable_nvme_lookahead: bool = True,
+    ) -> tuple[Any, Any]:
+        """Run full `L`-layer forward pass returning `(logits [M, V], pre_norm_hidden [M, H])`.
+
+        In `Mode B` (`Tier 2` NVMe SSD active), automatically runs `l -> l+1` `RMSNorm` router lookahead
+        (`F_RDADVISE` / `POSIX_FADV_WILLNEED`) before layer `l`'s MoE dispatch so NVMe DMA overlaps compute!
+        """
+        h = self.embed_tokens(token_ids)
+        use_lookahead = enable_nvme_lookahead and (not self.is_mode_a)
+        n_layers = len(self.blocks)
+
+        for idx, blk in enumerate(self.blocks):
+            h_mid = blk.forward_mixer_stage(h)
+            if use_lookahead and (idx + 1) < n_layers:
+                nxt = self.blocks[idx + 1]
+                pred_eids = nxt.moe.predict_expert_ids(nxt.post_attn_norm(h_mid))
+                self.pool.prefetch_layer_hints(idx + 1, pred_eids)
+            h = blk.forward_moe_stage(h_mid)
+
+        logits = self.project_logits(h)
+        if self.pool.lfu.step_and_maybe_decay():
+            self.rebalance_hot_experts()
+        return logits, h
+
+    def forward(self, token_ids: list[int] | np.ndarray) -> Any:
+        logits, _ = self.forward_with_hidden(token_ids)
+        return logits
+
+    def rebalance_hot_experts(self, hysteresis: int = 2) -> int:
+        """Promote newly hot experts across all layers into `Tier 0 4-bit` by fetching `experts_lo.bin`."""
+        total_swaps = 0
+        for idx, blk in enumerate(self.blocks):
+            swaps = self.pool.rebalance_layer_hot_set(idx, hysteresis=hysteresis)
+            if swaps > 0:
+                blk.moe.sync_resident_device_bank()
+                total_swaps += swaps
+        return total_swaps
+
+    @classmethod
+    def from_zmoe(
+        cls,
+        slab_dir: str | Path,
+        *,
+        memory_budget_gb: float | None = None,
+        policy: str = "auto",
+        nocache_ssd: bool = False,
+        cold_ssd: bool = False,
+        backend: str | None = None,
+        device: Any = None,
+        use_cuda_uva_for_warm: bool = False,
+    ) -> HybridMoEModel:
+        """Instantiate a complete `HybridMoEModel` directly from a `<model>.zmoe/` slab directory."""
+        sdir = Path(slab_dir)
+        manifest = ZMoeManifest.load(sdir)
+        spec = resolve_model_spec(manifest.model_type)
+
+        if backend is None:
+            backend = "mlx" if HAS_MLX else "torch"
+        if backend == "torch" and device is None:
+            assert HAS_TORCH
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        dense = load_file(str(sdir / "dense.safetensors"))
+        dense_bytes = sum(arr.nbytes for arr in dense.values())
+        hw = probe_hardware(probe_dir=sdir)
+        kv_res = 1.5 if memory_budget_gb is None else min(1.5, max(0.0, memory_budget_gb * 0.10))
+        budget_plan = plan_tier_allocation(
+            hw,
+            num_layers=manifest.num_layers,
+            num_experts=manifest.num_experts,
+            top_k=manifest.top_k,
+            hot_4bit_expert_bytes=manifest.layout["hot_4bit_expert_bytes"],
+            warm_2bit_expert_bytes=manifest.layout["hi_record_bytes"],
+            dense_trunk_bytes=dense_bytes,
+            memory_budget_gb=memory_budget_gb,
+            kv_reserve_gb=kv_res,
+            strict_int4=(policy == "strict-int4"),
+        )
+
+        pool = TieredExpertPool(
+            sdir,
+            hot_slots_per_layer=0 if cold_ssd else budget_plan.hot_4bit_slots_per_layer,
+            warm_slots_per_layer=0 if cold_ssd else budget_plan.warm_2bit_slots_per_layer,
+            policy=policy,
+            nocache_ssd=nocache_ssd or cold_ssd,
+        )
+
+        embed_w = dense["embed_tokens.weight"]
+        lm_head_w = dense.get("lm_head.weight", embed_w)
+        final_norm = RMSNorm(
+            dense["norm.weight"],
+            unit_offset=spec.unit_offset_rmsnorm,
+            backend=backend,
+            device=device,
+        )
+
+        cuda_runner = CudaTwoStreamMoERunner(device=device) if backend == "torch" else None
+        explicit_types = manifest.layer_types if hasattr(manifest, "layer_types") else None
+        blocks: list[HybridMoEBlock] = []
+
+        for l_idx in range(manifest.num_layers):
+            pfx = f"layers.{l_idx}."
+            in_norm = RMSNorm(
+                dense[f"{pfx}input_layernorm.weight"],
+                unit_offset=spec.unit_offset_rmsnorm,
+                backend=backend,
+                device=device,
+            )
+            post_norm = RMSNorm(
+                dense[f"{pfx}post_attention_layernorm.weight"],
+                unit_offset=spec.unit_offset_rmsnorm,
+                backend=backend,
+                device=device,
+            )
+
+            mkind = spec.mixer_kind_for_layer(l_idx, explicit_types)
+            mixer: SequenceMixer
+            if mkind == "gdn" or f"{pfx}mixer.in_proj.weight" in dense:
+                in_w = dense[f"{pfx}mixer.in_proj.weight"]
+                conv_w = dense[f"{pfx}mixer.conv1d.weight"]
+                on_w = dense[f"{pfx}mixer.norm.weight"]
+                op_w = dense[f"{pfx}mixer.out_proj.weight"]
+                dt_b = dense.get(f"{pfx}mixer.dt_bias")
+                a_lg = dense.get(f"{pfx}mixer.A_log")
+                num_h = int(dt_b.shape[0]) if dt_b is not None else max(1, on_w.shape[0] // 64)
+                dv = int(on_w.shape[0]) // num_h
+                qkv_d = int(conv_w.shape[0])
+                dk = (qkv_d // num_h - dv) // 2
+                mixer = GatedDeltaNetMixer(
+                    hidden_dim=manifest.hidden_dim,
+                    num_heads=num_h,
+                    head_k_dim=dk,
+                    head_v_dim=dv,
+                    in_proj_w=in_w,
+                    conv_w=conv_w,
+                    out_norm_w=on_w,
+                    out_proj_w=op_w,
+                    dt_bias=dt_b,
+                    a_log=a_lg,
+                    conv_kernel=int(conv_w.shape[-1]),
+                    backend=backend,
+                    device=device,
+                )
+            elif mkind == "qsa" and f"{pfx}attn.idx_k.weight" in dense:
+                q_w = dense[f"{pfx}attn.q_proj.weight"]
+                k_w = dense[f"{pfx}attn.k_proj.weight"]
+                v_w = dense[f"{pfx}attn.v_proj.weight"]
+                o_w = dense[f"{pfx}attn.o_proj.weight"]
+                qn_w = dense.get(f"{pfx}attn.q_norm.weight")
+                kn_w = dense.get(f"{pfx}attn.k_norm.weight")
+                hd = int(qn_w.shape[0]) if qn_w is not None else 128
+                has_gate = (q_w.shape[0] == 2 * o_w.shape[1]) or spec.has_attn_output_gate
+                nq = o_w.shape[1] // hd
+                nkv = k_w.shape[0] // hd
+                mixer = QwenSparseAttentionMixer(
+                    hidden_dim=manifest.hidden_dim,
+                    num_q_heads=nq,
+                    num_kv_heads=nkv,
+                    head_dim=hd,
+                    q_proj_w=q_w,
+                    k_proj_w=k_w,
+                    v_proj_w=v_w,
+                    o_proj_w=o_w,
+                    idx_q_w=dense[f"{pfx}attn.idx_q.weight"],
+                    idx_k_w=dense[f"{pfx}attn.idx_k.weight"],
+                    q_norm_w=qn_w,
+                    k_norm_w=kn_w,
+                    has_output_gate=has_gate,
+                    backend=backend,
+                    device=device,
+                )
+            else:
+                q_w = dense[f"{pfx}attn.q_proj.weight"]
+                k_w = dense[f"{pfx}attn.k_proj.weight"]
+                v_w = dense[f"{pfx}attn.v_proj.weight"]
+                o_w = dense[f"{pfx}attn.o_proj.weight"]
+                qn_w = dense.get(f"{pfx}attn.q_norm.weight")
+                kn_w = dense.get(f"{pfx}attn.k_norm.weight")
+                hd = int(qn_w.shape[0]) if qn_w is not None else 64
+                if o_w.shape[1] % hd != 0:
+                    hd = 128 if o_w.shape[1] % 128 == 0 else o_w.shape[1]
+                has_gate = q_w.shape[0] == 2 * o_w.shape[1]
+                nq = o_w.shape[1] // hd
+                nkv = k_w.shape[0] // hd
+                sw = spec.sliding_window if mkind == "gqa_sw" else None
+                mixer = StandardGQAMixer(
+                    hidden_dim=manifest.hidden_dim,
+                    num_q_heads=nq,
+                    num_kv_heads=nkv,
+                    head_dim=hd,
+                    q_proj_w=q_w,
+                    k_proj_w=k_w,
+                    v_proj_w=v_w,
+                    o_proj_w=o_w,
+                    q_norm_w=qn_w,
+                    k_norm_w=kn_w,
+                    has_output_gate=has_gate,
+                    sliding_window=sw,
+                    backend=backend,
+                    device=device,
+                )
+
+            router = MoERouter(
+                dense[f"{pfx}moe.router.weight"],
+                top_k=manifest.top_k,
+                scoring=spec.router_scoring,
+                renormalize=spec.renormalize_topk,
+                score_bias=dense.get(f"{pfx}moe.router.score_bias"),
+                backend=backend,
+                device=device,
+            )
+
+            shared_ffn: SharedExpertFFN | None = None
+            if f"{pfx}moe.shared_w13.weight" in dense:
+                shared_ffn = SharedExpertFFN(
+                    dense[f"{pfx}moe.shared_w13.weight"],
+                    dense[f"{pfx}moe.shared_w2.weight"],
+                    gate_w=dense.get(f"{pfx}moe.shared_gate.weight"),
+                    backend=backend,
+                    device=device,
+                )
+
+            moe_layer = TieredMoELayer(
+                layer_idx=l_idx,
+                router=router,
+                pool=pool,
+                shared_expert=shared_ffn,
+                backend=backend,
+                device=device,
+                use_cuda_uva_for_warm=use_cuda_uva_for_warm,
+                cuda_runner=cuda_runner,
+            )
+
+            attn_res = HyperConnectionResidual(dense.get(f"{pfx}attn_res_scale.weight"), backend=backend, device=device)
+            moe_res = HyperConnectionResidual(dense.get(f"{pfx}moe_res_scale.weight"), backend=backend, device=device)
+
+            blocks.append(
+                HybridMoEBlock(
+                    layer_idx=l_idx,
+                    input_norm=in_norm,
+                    mixer=mixer,
+                    post_attn_norm=post_norm,
+                    moe=moe_layer,
+                    attn_res=attn_res,
+                    moe_res=moe_res,
+                )
+            )
+
+        ple_layer: PLEEngramLayer | None = None
+        if manifest.has_ple_table and (sdir / "ple_ngram.bin").exists() and "ple.proj.weight" in dense:
+            ple_w = dense["ple.proj.weight"]
+            num_h = ple_w.shape[1] // manifest.ple_row_bytes
+            ple_layer = PLEEngramLayer(
+                sdir / "ple_ngram.bin",
+                row_bytes=manifest.ple_row_bytes,
+                num_heads=num_h,
+                proj_w=ple_w,
+                backend=backend,
+                device=device,
+            )
+
+        mtp_weights: NativeMTPWeights | None = None
+        if manifest.has_native_mtp and "mtp.fc.weight" in dense:
+            mtp_ffn = None
+            if "mtp.ffn_w13.weight" in dense:
+                mtp_ffn = SharedExpertFFN(
+                    dense["mtp.ffn_w13.weight"],
+                    dense["mtp.ffn_w2.weight"],
+                    backend=backend,
+                    device=device,
+                )
+            mtp_post = (
+                RMSNorm(
+                    dense["mtp.post_norm.weight"],
+                    unit_offset=spec.unit_offset_rmsnorm,
+                    backend=backend,
+                    device=device,
+                )
+                if "mtp.post_norm.weight" in dense
+                else None
+            )
+            mtp_weights = NativeMTPWeights(
+                fc_w=dense["mtp.fc.weight"],
+                norm_h_w=dense["mtp.norm_h.weight"],
+                norm_emb_w=dense["mtp.norm_emb.weight"],
+                post_norm=mtp_post,
+                ffn=mtp_ffn,
+            )
+
+        return cls(
+            spec=spec,
+            manifest=manifest,
+            budget_plan=budget_plan,
+            pool=pool,
+            embed_w=embed_w,
+            final_norm=final_norm,
+            lm_head_w=lm_head_w,
+            blocks=blocks,
+            ple_layer=ple_layer,
+            mtp_weights=mtp_weights,
+            backend=backend,
+            device=device,
+        )

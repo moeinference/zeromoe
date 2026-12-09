@@ -101,7 +101,7 @@ def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
             import mlx.core as mx
 
             if mx.metal.is_available():
-                info = mx.metal.device_info()
+                info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
                 dev_name = str(info.get("device_name", "Apple Silicon Metal"))
                 max_rec = int(info.get("max_recommended_working_set_size", int(host_ram * 0.78)))
                 return HardwareProfile(
