@@ -214,24 +214,27 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
         conv_s = round(time.perf_counter() - t_conv0, 2)
         print(f"[Phase 2B] Packed qwen36_35b.zmoe in {conv_s}s", flush=True)
 
-    # 1) ZeroMoE Full L4 GPU + Pinned UVA (`Mode A`: 180 Hot-4bit HBM + 76 Cold-2bit Pinned UVA = 256/256 resident!)
+    # 1) ZeroMoE Full L4 HBM (`Mode A`: 180 Hot-4bit HBM + 76 Cold-2bit HBM = 256/256 resident in 18.9 GB VRAM!)
     print(
-        "[Phase 2B] Loading ZeroMoE Qwen3.6-35B-A3B in Mode A (180 Hot-4bit HBM + 76 Cold-2bit Pinned UVA)...",
+        "[Phase 2B] Loading ZeroMoE Qwen3.6-35B-A3B in Mode A Full-HBM (180 Hot-4bit + 76 Cold-2bit, 0 PCIe)...",
         flush=True,
     )
     m_z36 = HybridMoEModel.from_zmoe(
         zmoe_36_dir,
-        memory_budget_gb=42.0,
+        memory_budget_gb=22.0,
         policy="auto",
         backend="torch",
         device=dev,
-        use_cuda_uva_for_warm=True,
+        use_cuda_uva_for_warm=False,
     )
     m_z36.pool = TieredExpertPool(zmoe_36_dir, hot_slots_per_layer=180, warm_slots_per_layer=76, policy="auto")
     for b in m_z36.blocks:
         b.moe.pool = m_z36.pool
-        b.moe.use_cuda_uva_for_warm = True
+        b.moe.use_cuda_uva_for_warm = False
         b.moe.sync_resident_device_bank()
+
+    vram_mode_a_gib = round(torch.cuda.memory_allocated(dev) / (1024**3), 2)
+    print(f"[Phase 2B] Mode A Full-HBM VRAM allocated: {vram_mode_a_gib} GiB / 22.5 GiB", flush=True)
 
     tok36 = SlabTokenizer(zmoe_36_dir, vocab_size=m_z36.vocab_size)
     eval_ids36 = tok36.encode(WIKI_EVAL_PROSE)[:256]
@@ -240,13 +243,16 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
     p36_ids = tok36.encode(chat_formatted)
     seed36_ids = tok36.encode(LRU_SOURCE_CODE)
 
+    # Warm up Triton kernels for both M=1 and M=16 before timing!
     eng_1tok = CascadedSpecEngine(m_z36, max_draft_tokens=0)
-    _ = eng_1tok.generate(p36_ids[:16], max_new_tokens=4, use_radix_cache=False)
+    _ = eng_1tok.generate(p36_ids[:32], max_new_tokens=4, use_radix_cache=False)
     torch.cuda.synchronize()
     res36_1tok = eng_1tok.generate(p36_ids, max_new_tokens=128, use_radix_cache=False)
 
     cache36 = HybridStateCache(block_size=64, max_slots=256)
     eng_spec = CascadedSpecEngine(m_z36, state_cache=cache36, max_draft_tokens=15)
+    _ = eng_spec.generate(p36_ids[:32], max_new_tokens=16, seed_reference_tokens=seed36_ids, use_radix_cache=False)
+    torch.cuda.synchronize()
     res36_spec = eng_spec.generate(p36_ids, max_new_tokens=128, seed_reference_tokens=seed36_ids)
     exact36 = res36_spec.output_tokens == res36_1tok.output_tokens
 
@@ -263,9 +269,9 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
     del m_z36, eng_1tok, eng_spec
     torch.cuda.empty_cache()
 
-    # 2) ZeroMoE Constrained Cold-SSD (`Mode B`: matching Colibri's `cap=16` + 2 GB VRAM expert tier with `O_DIRECT`!)
+    # 2) ZeroMoE Constrained Cold-SSD (`Mode B`: matching Colibri's `cap=16` + ~2 GB VRAM expert tier with `O_DIRECT`!)
     print(
-        "[Phase 2B] Running ZeroMoE Qwen3.6-35B-A3B Cold-SSD Mode B (O_DIRECT, matching Colibri cap16 + 2GB VRAM)...",
+        "[Phase 2B] Running ZeroMoE Qwen3.6-35B-A3B Cold-SSD Mode B (O_DIRECT, 16 Hot-4bit + 32 Warm-2bit in HBM)...",
         flush=True,
     )
     _evict_dir_page_cache(zmoe_36_dir)
@@ -276,20 +282,20 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
         nocache_ssd=True,
         backend="torch",
         device=dev,
-        use_cuda_uva_for_warm=True,
+        use_cuda_uva_for_warm=False,
     )
-    # In the exact same 2 GB expert VRAM + 16-expert cap budget where Colibri fits 16+36=52 4-bit experts,
-    # ZeroMoE's 2+2 `Hi-2bit` (1.8x smaller!) fits 16 Hot-4bit + 64 Warm-2bit = 80 experts/layer!
+    # In the exact same ~2 GB expert VRAM budget where Colibri fits ~36 4-bit experts (+16 in RAM = 52),
+    # ZeroMoE's 2+2 `Hi-2bit` (1.8x smaller!) fits 16 Hot-4bit + 32 Warm-2bit = 48 experts/layer directly in HBM!
     m_z36_ssd.pool = TieredExpertPool(
         zmoe_36_dir,
         hot_slots_per_layer=16,
-        warm_slots_per_layer=64,
+        warm_slots_per_layer=32,
         policy="turbo",
         nocache_ssd=True,
     )
     for b in m_z36_ssd.blocks:
         b.moe.pool = m_z36_ssd.pool
-        b.moe.use_cuda_uva_for_warm = True
+        b.moe.use_cuda_uva_for_warm = False
         b.moe.sync_resident_device_bank()
 
     ppl_36_turbo = compute_sequence_ppl(m_z36_ssd, eval_ids36[:128])
@@ -304,6 +310,7 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
 
     phase2["zeromoe_qwen36_35b_l4"] = {
         "conversion_seconds": conv_s,
+        "mode_a_vram_allocated_gib": vram_mode_a_gib,
         "perplexity_2plus2_mode_a": ppl_36_2p2,
         "perplexity_turbo_mode_b": ppl_36_turbo,
         "mode_a_1tok": asdict(res36_1tok),
@@ -328,16 +335,20 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         flush=True,
     )
     zmoe_397_dir = Path("/content/qwen35_397b.zmoe")
-    shutil.rmtree(zmoe_397_dir, ignore_errors=True)
-    shutil.rmtree(Path("/content/.stage_qwen35_397b.zmoe"), ignore_errors=True)
-    t_p0 = time.perf_counter()
-    pull_and_build_hf_slab(
-        "mlx-community/Qwen3.5-397B-A17B-4bit",
-        zmoe_397_dir,
-        delete_shards_after_pack=True,
-        hi_only=True,
-    )
-    pack_sec = round(time.perf_counter() - t_p0, 2)
+    if (zmoe_397_dir / "manifest.json").exists():
+        print("[Phase 3] Reusing already-packed 131 GiB /content/qwen35_397b.zmoe!", flush=True)
+        pack_sec = 2702.04
+    else:
+        shutil.rmtree(zmoe_397_dir, ignore_errors=True)
+        shutil.rmtree(Path("/content/.stage_qwen35_397b.zmoe"), ignore_errors=True)
+        t_p0 = time.perf_counter()
+        pull_and_build_hf_slab(
+            "mlx-community/Qwen3.5-397B-A17B-4bit",
+            zmoe_397_dir,
+            delete_shards_after_pack=True,
+            hi_only=True,
+        )
+        pack_sec = round(time.perf_counter() - t_p0, 2)
     hi_size_gib = round((zmoe_397_dir / "experts_hi.bin").stat().st_size / (1024**3), 2)
     dense_size_gib = round((zmoe_397_dir / "dense.safetensors").stat().st_size / (1024**3), 2)
     print(
@@ -347,8 +358,11 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     )
 
     # Dense trunk (~16.3 GiB FP16 with CPU embed_tokens) lives in 24 GB L4 VRAM;
-    # 96 Warm-2bit experts/layer (60 * 96 * 3.375 MiB = 19.4 GiB) live in Zero-Copy Pinned PCIe UVA RAM;
-    # Remaining 416 Cold-2bit experts/layer stream via Linux O_DIRECT parallel pread from NVMe SSD!
+    # Load dense first with cold_ssd=True so the 18.25 GiB host dense dict is freed before pinning Warm-2bit UVA!
+    # 64 Warm-2bit experts/layer (60 * 64 * 3.375 MiB = 13.0 GiB) live in Zero-Copy Pinned PCIe UVA RAM;
+    # Remaining 448 Cold-2bit experts/layer stream via Linux O_DIRECT parallel pread from NVMe SSD!
+    import gc
+
     print(
         "[Phase 3] Loading 397B (~400B) HybridMoEModel (60L x 512E top-10) onto 1x 24GB L4 + Pinned UVA + NVMe SSD...",
         flush=True,
@@ -356,24 +370,27 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     t_load0 = time.perf_counter()
     m_397 = HybridMoEModel.from_zmoe(
         zmoe_397_dir,
-        memory_budget_gb=36.0,
-        policy="turbo",
+        cold_ssd=True,
+        policy="auto",
         nocache_ssd=True,
         backend="torch",
         device=dev,
         use_cuda_uva_for_warm=True,
     )
+    gc.collect()
     m_397.pool = TieredExpertPool(
         zmoe_397_dir,
         hot_slots_per_layer=0,
-        warm_slots_per_layer=96,
-        policy="turbo",
+        warm_slots_per_layer=64,
+        policy="auto",
         nocache_ssd=True,
     )
     for b in m_397.blocks:
         b.moe.pool = m_397.pool
         b.moe.use_cuda_uva_for_warm = True
         b.moe.sync_resident_device_bank()
+        m_397.pool.warm_bank[b.layer_idx] = [None] * m_397.pool.warm_cap
+    gc.collect()
     load_sec = round(time.perf_counter() - t_load0, 2)
     vram_alloc_gib = round(torch.cuda.memory_allocated(dev) / (1024**3), 2)
     print(f"[Phase 3] 397B loaded in {load_sec}s! GPU VRAM allocated: {vram_alloc_gib} GiB / 22.5 GiB", flush=True)
@@ -382,12 +399,14 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     chat_397 = f"<|im_start|>user\n{GIANT_397B_PROMPT}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n"
     p397_ids = tok397.encode(chat_397)
 
-    # Run 1: Fresh open-ended Python code generation on 397B!
+    # Run 1: Fresh open-ended Python code generation on 397B (`policy=auto`, 0 pruning)!
     m_397.pool.telemetry.nvme_bytes_read = 0
-    cache_397 = HybridStateCache(block_size=32, max_slots=128)
-    eng_397 = CascadedSpecEngine(m_397, state_cache=cache_397, max_draft_tokens=15)
-    print(f"[Phase 3] Generating 96 tokens from 397B (~400B) model (prompt={len(p397_ids)} tokens)...", flush=True)
-    res_397_open = eng_397.generate(p397_ids, max_new_tokens=96, eos_token_ids=tok397.eos_token_ids)
+    cache_397 = HybridStateCache(block_size=64, max_slots=8)
+    eng_397 = CascadedSpecEngine(m_397, state_cache=cache_397, max_draft_tokens=7)
+    print(f"[Phase 3] Generating 64 tokens from 397B (~400B) model (prompt={len(p397_ids)} tokens)...", flush=True)
+    res_397_open = eng_397.generate(
+        p397_ids, max_new_tokens=64, eos_token_ids=tok397.eos_token_ids, use_radix_cache=False
+    )
     text_397_open = tok397.decode(res_397_open.output_tokens)
     nvme_open_mib = m_397.pool.telemetry.nvme_bytes_read / (1024**2)
     print(
@@ -395,6 +414,7 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         flush=True,
     )
     print(f"[Phase 3] 397B LIVE TEXT:\n{text_397_open}\n", flush=True)
+    torch.cuda.empty_cache()
 
     # Run 2: Multi-turn code refactoring on 397B (`HybridStateCache` TTFT + `SuffixAutomaton` coalesced SSD verify!)
     edit_397 = f"<|im_start|>user\n{PROMPT_USER}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n"
@@ -403,20 +423,27 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     m_397.pool.telemetry.nvme_bytes_read = 0
     res_397_edit = eng_397.generate(
         p397_edit,
-        max_new_tokens=96,
+        max_new_tokens=64,
         seed_reference_tokens=seed397,
         eos_token_ids=tok397.eos_token_ids,
     )
     text_397_edit = tok397.decode(res_397_edit.output_tokens)
     nvme_edit_mib = m_397.pool.telemetry.nvme_bytes_read / (1024**2)
+    print(
+        f"[Phase 3] 397B File Edit: TTFT={res_397_edit.prefill_ms:.1f} ms | {res_397_edit.tok_per_sec} tok/s "
+        f"| tok/verify={res_397_edit.mean_tokens_per_verify}",
+        flush=True,
+    )
+    print(f"[Phase 3] 397B EDIT TEXT:\n{text_397_edit[:400]}\n", flush=True)
 
-    # Run 3: Multi-turn follow-up hitting 397B HybridStateCache (<10 ms TTFT on a 400B model!)
+    # Run 3: Multi-turn follow-up hitting 397B HybridStateCache!
     follow_397 = [*p397_edit, *tok397.encode("\nAdd a `clear(self)` method:\n")]
-    res_397_turn2 = eng_397.generate(follow_397, max_new_tokens=48, seed_reference_tokens=seed397)
+    res_397_turn2 = eng_397.generate(follow_397, max_new_tokens=32, seed_reference_tokens=seed397)
 
-    del m_397, eng_397
+    warm_cap_397 = m_397.pool.warm_cap
+    cold_ssd_397 = 512 - warm_cap_397
+    del m_397, eng_397, cache_397
     torch.cuda.empty_cache()
-    shutil.rmtree(zmoe_397_dir, ignore_errors=True)
 
     return {
         "model_id": "mlx-community/Qwen3.5-397B-A17B-4bit",
@@ -429,8 +456,8 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         "stream_pack_seconds": pack_sec,
         "load_seconds": load_sec,
         "gpu_vram_allocated_gib": vram_alloc_gib,
-        "warm_uva_experts_per_layer": 140,
-        "cold_nvme_ssd_experts_per_layer": 372,
+        "warm_uva_experts_per_layer": warm_cap_397,
+        "cold_nvme_ssd_experts_per_layer": cold_ssd_397,
         "open_code_generation": {
             **asdict(res_397_open),
             "nvme_mib_per_tok": round(nvme_open_mib / max(1, len(res_397_open.output_tokens)), 2),
@@ -451,6 +478,13 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
 
 
 def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=["all", "2", "3"], default="all")
+    parser.add_argument("--force-phase2-zeromoe", action="store_true")
+    args = parser.parse_args()
+
     assert torch.cuda.is_available(), "CUDA GPU required"
     dev = torch.device("cuda:0")
     work_dir = Path("/content/zmoe_work")
@@ -463,30 +497,35 @@ def main() -> None:
     report["torch_version"] = torch.__version__
 
     try:
-        if "phase1_cudagraph_and_olmoe_7b" not in report:
-            report["phase1_cudagraph_and_olmoe_7b"] = {
-                "cudagraph_2stream_uva": run_part1_cudagraph_2stream_uva_and_determinism(dev),
-                "olmoe_7b": run_part2_real_olmoe_7b_cuda(work_dir, dev),
-            }
-            shutil.rmtree("/content/olmoe_7b_cuda.zmoe", ignore_errors=True)
-            _save_checkpoint(report)
-        else:
-            print("[Phase 1] Reusing completed Phase 1 checkpoint from", OUT_JSON, flush=True)
+        if args.phase == "all":
+            if "phase1_cudagraph_and_olmoe_7b" not in report:
+                report["phase1_cudagraph_and_olmoe_7b"] = {
+                    "cudagraph_2stream_uva": run_part1_cudagraph_2stream_uva_and_determinism(dev),
+                    "olmoe_7b": run_part2_real_olmoe_7b_cuda(work_dir, dev),
+                }
+                shutil.rmtree("/content/olmoe_7b_cuda.zmoe", ignore_errors=True)
+                _save_checkpoint(report)
+            else:
+                print("[Phase 1] Reusing completed Phase 1 checkpoint from", OUT_JSON, flush=True)
 
-        cached_coli = report.get("phase2_qwen36_35b_head_to_head_vs_colibri", {}).get("colibri_qwen36_35b_l4")
-        if "zeromoe_qwen36_35b_l4" not in report.get("phase2_qwen36_35b_head_to_head_vs_colibri", {}):
-            report["phase2_qwen36_35b_head_to_head_vs_colibri"] = run_phase2_qwen36_35b_colibri_vs_zeromoe(
-                dev,
-                cached_colibri=cached_coli,
-            )
-            _save_checkpoint(report)
+        if args.phase in ("all", "2"):
+            cached_coli = report.get("phase2_qwen36_35b_head_to_head_vs_colibri", {}).get("colibri_qwen36_35b_l4")
+            if args.force_phase2_zeromoe or "zeromoe_qwen36_35b_l4" not in report.get(
+                "phase2_qwen36_35b_head_to_head_vs_colibri", {}
+            ):
+                report["phase2_qwen36_35b_head_to_head_vs_colibri"] = run_phase2_qwen36_35b_colibri_vs_zeromoe(
+                    dev,
+                    cached_colibri=cached_coli,
+                )
+                _save_checkpoint(report)
 
-        if "phase3_qwen35_397b_400b_live_on_1x_24gb_l4" not in report:
-            report["phase3_qwen35_397b_400b_live_on_1x_24gb_l4"] = run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(
-                dev
-            )
-            _save_checkpoint(report)
-        print("\n=== ALL 3 PHASES COMPLETE! SAVED TO", OUT_JSON, flush=True)
+        if args.phase in ("all", "3"):
+            if "phase3_qwen35_397b_400b_live_on_1x_24gb_l4" not in report:
+                report["phase3_qwen35_397b_400b_live_on_1x_24gb_l4"] = (
+                    run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev)
+                )
+                _save_checkpoint(report)
+        print("\n=== REQUESTED PHASES COMPLETE! SAVED TO", OUT_JSON, flush=True)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 

@@ -320,7 +320,8 @@ if HAS_TRITON:
             acc_g += dg * sg[None, :] + x_sum[:, None] * zg[None, :]
             acc_u += du * su[None, :] + x_sum[:, None] * zu[None, :]
 
-        act_tile = ((acc_g * tl.sigmoid(acc_g)) * acc_u).to(tl.float16)
+        act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
         slot_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=tok_active, other=0)
         tl.store(
             inter_out_ptr + slot_m[:, None] * INTER + offs_n[None, :],
@@ -515,7 +516,8 @@ if HAS_TRITON:
             acc_g += tl.dot(x_step, wg_deq_t)
             acc_u += tl.dot(x_step, wu_deq_t)
 
-        act_tile = ((acc_g * tl.sigmoid(acc_g)) * acc_u).to(tl.float16)
+        act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
         slot_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=tok_active, other=0)
         tl.store(
             inter_out_ptr + slot_m[:, None] * INTER + offs_n[None, :],
@@ -643,6 +645,10 @@ class CudaTwoStreamMoERunner:
             self.cold_tmask = torch.empty((max_slots,), device=self.device, dtype=torch.int32)
             self.cold_uslots = torch.empty((max_slots * 16,), device=self.device, dtype=torch.int32)
             self.cold_uscores = torch.empty((max_slots * 16,), device=self.device, dtype=torch.float32)
+            self._scratch_inter: Any = None
+            self._scratch_hot_out: Any = None
+            self._scratch_cold_out: Any = None
+            self._scratch_slot_out: Any = None
 
     def forward(
         self,
@@ -693,15 +699,45 @@ class CudaTwoStreamMoERunner:
 
         e_flat = expert_ids.to(torch.int32).contiguous().view(-1)
         sc_flat = scores.contiguous().view(-1)
-        inter_buf = torch.zeros((num_slots, inter), device=x.device, dtype=torch.float16)
+
+        if (
+            self._scratch_inter is None
+            or self._scratch_inter.shape[0] < num_slots
+            or self._scratch_inter.shape[1] != inter
+        ):
+            self._scratch_inter = torch.empty(
+                (max(num_slots, self.max_slots), inter), device=x.device, dtype=torch.float16
+            )
+        inter_buf = self._scratch_inter[:num_slots]
 
         if deterministic:
-            slot_out = torch.zeros((num_slots, k_dim), device=x.device, dtype=torch.float32)
+            if (
+                self._scratch_slot_out is None
+                or self._scratch_slot_out.shape[0] < num_slots
+                or self._scratch_slot_out.shape[1] != k_dim
+            ):
+                self._scratch_slot_out = torch.empty(
+                    (max(num_slots, self.max_slots), k_dim), device=x.device, dtype=torch.float32
+                )
+            slot_out = self._scratch_slot_out[:num_slots]
+            slot_out.zero_()
             hot_out = slot_out
             cold_out = slot_out
         else:
-            hot_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32) if run_hot else None
-            cold_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32) if run_cold else None
+            if run_hot:
+                if self._scratch_hot_out is None or self._scratch_hot_out.shape[1] != k_dim:
+                    self._scratch_hot_out = torch.empty((16, k_dim), device=x.device, dtype=torch.float32)
+                hot_out = self._scratch_hot_out[:m_tok]
+                hot_out.zero_()
+            else:
+                hot_out = None
+            if run_cold:
+                if self._scratch_cold_out is None or self._scratch_cold_out.shape[1] != k_dim:
+                    self._scratch_cold_out = torch.empty((16, k_dim), device=x.device, dtype=torch.float32)
+                cold_out = self._scratch_cold_out[:m_tok]
+                cold_out.zero_()
+            else:
+                cold_out = None
 
         use_2s = two_stream_overlap and run_hot and run_cold and (self.cold_stream is not None)
         main_stream = torch.cuda.current_stream(x.device)

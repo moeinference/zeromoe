@@ -180,7 +180,8 @@ class SharedExpertFFN:
             return out
         gu = x @ self.w13_t
         g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
-        out = (F.silu(g) * u) @ self.w2_t
+        act = (F.silu(g.to(torch.float32)) * u.to(torch.float32)).clamp(-65000.0, 65000.0).to(x.dtype)
+        out = act @ self.w2_t
         if self.gate_wt is not None:
             out = out * torch.sigmoid(x @ self.gate_wt)
         return out

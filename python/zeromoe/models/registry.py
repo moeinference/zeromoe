@@ -125,6 +125,12 @@ class HybridMoEModel:
 
         self._token_history: list[int] = []
         self._spec_hist_len: int | None = None
+        self._cg_enabled: bool = False
+        self._cg_max_seq_len: int = 0
+        self._cg_graph_1tok: Any = None
+        self._cg_in_ids_1tok: Any = None
+        self._cg_out_logits_1tok: Any = None
+        self._cg_out_hidden_1tok: Any = None
 
     @property
     def is_mode_a(self) -> bool:
@@ -189,6 +195,52 @@ class HybridMoEModel:
             return mx.matmul(normed, wt)
         return normed @ wt
 
+    def enable_cuda_graph_decode(self, max_seq_len: int = 4096) -> bool:
+        """Enable zero-sync Whole-Model `CUDAGraph` capture for `Mode A` 1-token decoding on CUDA."""
+        if (
+            self.backend != "torch"
+            or not HAS_TORCH
+            or not torch.cuda.is_available()
+            or not self.is_mode_a
+            or self._embed_on_cpu
+            or self.ple_layer is not None
+        ):
+            return False
+        for blk in self.blocks:
+            if isinstance(blk.mixer, StandardGQAMixer):
+                blk.mixer.enable_static_kv(max_seq_len)
+        self._cg_enabled = True
+        self._cg_max_seq_len = int(max_seq_len)
+        self._cg_graph_1tok = None
+        return True
+
+    def _capture_cuda_graph_1tok(self) -> None:
+        assert HAS_TORCH and self.device is not None
+        saved_state = self.export_prefix_state()
+        self._cg_in_ids_1tok = torch.zeros((1,), device=self.device, dtype=torch.int64)
+
+        def _body() -> tuple[Any, Any]:
+            h = self.embed_w.index_select(0, self._cg_in_ids_1tok)
+            for blk in self.blocks:
+                h_mid = blk.forward_mixer_stage(h)
+                h = blk.forward_moe_stage(h_mid)
+            return self.project_logits(h), h
+
+        # Warmup on side stream before CUDAGraph capture
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                _ = _body()
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        self.import_prefix_state(saved_state)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            self._cg_out_logits_1tok, self._cg_out_hidden_1tok = _body()
+        self.import_prefix_state(saved_state)
+        self._cg_graph_1tok = g
+
     def forward_with_hidden(
         self,
         token_ids: list[int] | np.ndarray,
@@ -200,6 +252,27 @@ class HybridMoEModel:
         In `Mode B` (`Tier 2` NVMe SSD active), automatically runs `l -> l+1` `RMSNorm` router lookahead
         (`F_RDADVISE` / `POSIX_FADV_WILLNEED`) before layer `l`'s MoE dispatch so NVMe DMA overlaps compute!
         """
+        if (
+            self._cg_enabled
+            and len(token_ids) == 1
+            and self._spec_hist_len is None
+            and (self.seq_len() + 1) <= self._cg_max_seq_len
+        ):
+            if self._cg_graph_1tok is None:
+                self._capture_cuda_graph_1tok()
+            tid = int(token_ids[0])
+            self._token_history.append(tid)
+            self._cg_in_ids_1tok.fill_(tid)
+            self._cg_graph_1tok.replay()
+            for blk in self.blocks:
+                if hasattr(blk.mixer, "_pos"):
+                    blk.mixer._pos += 1
+                elif hasattr(blk.mixer, "_kv_len"):
+                    blk.mixer._kv_len += 1
+            if self.pool.lfu.step_and_maybe_decay():
+                self.rebalance_hot_experts()
+            return self._cg_out_logits_1tok, self._cg_out_hidden_1tok
+
         h = self.embed_tokens(token_ids)
         use_lookahead = enable_nvme_lookahead and (not self.is_mode_a) and (not self.pool.nocache_ssd)
         n_layers = len(self.blocks)

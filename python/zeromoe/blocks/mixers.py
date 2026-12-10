@@ -450,8 +450,8 @@ class GatedDeltaNetMixer(SequenceMixer):
                     cb_t = padded[t + 1 : t + self.conv_kernel].clone()
                     self._ring_states.append((ring_out[t], cb_t, base_pos + t + 1))
             self._pos += t_len
-            self._state = st_out
-            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1].clone()
+            self._state.copy_(st_out)
+            self._conv_buf.copy_(padded[t_len : t_len + self.conv_kernel - 1])
             y = y_f32.to(x.dtype)
         else:
             alphas = alphas_2d[:, :, None, None]
@@ -537,6 +537,7 @@ class StandardGQAMixer(SequenceMixer):
                 if k_norm_w is not None
                 else None
             )
+            self._inv_freq: Any = None
         else:
             self.q_wt = torch.as_tensor(q_proj_w.T.astype(np.float16), device=device)
             self.k_wt = torch.as_tensor(k_proj_w.T.astype(np.float16), device=device)
@@ -552,15 +553,47 @@ class StandardGQAMixer(SequenceMixer):
                 if k_norm_w is not None
                 else None
             )
+            r_dim = head_dim if rotary_dim is None else int(rotary_dim)
+            half = r_dim // 2
+            self._inv_freq = torch.exp(
+                -math.log(self.rope_theta) * (torch.arange(0, half, device=device, dtype=torch.float32) / float(half))
+            )
 
+        self._static_kv_cap: int = 0
+        self._kv_pos_gpu: Any = None
+        self._k_idx_static: Any = None
         self._spec_start_len: int | None = None
         self.reset_state()
 
     def reset_state(self) -> None:
-        self._k_cache: Any = None
-        self._v_cache: Any = None
+        if self._static_kv_cap > 0 and self.backend == "torch":
+            if self._k_cache is not None:
+                self._k_cache.zero_()
+                self._v_cache.zero_()
+            if self._kv_pos_gpu is not None:
+                self._kv_pos_gpu.zero_()
+        else:
+            self._k_cache: Any = None
+            self._v_cache: Any = None
         self._kv_len = 0
         self._spec_start_len = None
+
+    def enable_static_kv(self, max_seq_len: int) -> None:
+        """Pre-allocate fixed-address KV cache + GPU cursor for zero-sync Whole-Model `CUDAGraph` replay."""
+        if self.backend != "torch":
+            return
+        cap = int(max_seq_len)
+        nk = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=torch.float16)
+        nv = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=torch.float16)
+        if self._k_cache is not None and self._kv_len > 0:
+            n_copy = min(self._kv_len, cap)
+            nk[:n_copy].copy_(self._k_cache[:n_copy])
+            nv[:n_copy].copy_(self._v_cache[:n_copy])
+        self._k_cache = nk
+        self._v_cache = nv
+        self._static_kv_cap = cap
+        self._kv_pos_gpu = torch.tensor([self._kv_len], device=self.device, dtype=torch.int64)
+        self._k_idx_static = torch.arange(cap, device=self.device, dtype=torch.int64)[None, :]
 
     def seq_len(self) -> int:
         return self._kv_len
@@ -572,6 +605,8 @@ class StandardGQAMixer(SequenceMixer):
         if self._spec_start_len is None:
             return
         self._kv_len = self._spec_start_len + n_accepted
+        if self._kv_pos_gpu is not None:
+            self._kv_pos_gpu.fill_(self._kv_len)
         self._spec_start_len = None
 
     def export_state(self) -> Any:
@@ -595,8 +630,17 @@ class StandardGQAMixer(SequenceMixer):
             self._k_cache = nk
             self._v_cache = nv
         else:
-            self._k_cache = k_c.clone()
-            self._v_cache = v_c.clone()
+            if self._static_kv_cap > 0 and int(kv_len) <= self._static_kv_cap:
+                self._k_cache[: int(kv_len)].copy_(k_c)
+                self._v_cache[: int(kv_len)].copy_(v_c)
+                if self._kv_pos_gpu is not None:
+                    self._kv_pos_gpu.fill_(int(kv_len))
+            else:
+                self._k_cache = k_c.clone()
+                self._v_cache = v_c.clone()
+                self._static_kv_cap = 0
+                self._kv_pos_gpu = None
+                self._k_idx_static = None
         self._kv_len = int(kv_len)
         self._spec_start_len = None
 
@@ -658,9 +702,25 @@ class StandardGQAMixer(SequenceMixer):
             if self.k_norm is not None and not self.k_norm_flat:
                 k = self.k_norm(k)
 
-            pos = mx.arange(self._kv_len, self._kv_len + t_len, dtype=mx.int32)
-            q = _apply_rope_1d_mlx(q, pos, self.head_dim, self.rope_theta, self.rotary_dim)
-            k = _apply_rope_1d_mlx(k, pos, self.head_dim, self.rope_theta, self.rotary_dim)
+            # Fused Metal C++ RoPE (`mx.fast.rope` expects [B, H, T, D])
+            r_dim = self.head_dim if self.rotary_dim is None else int(self.rotary_dim)
+            q_b = mx.fast.rope(
+                mx.transpose(q, (1, 0, 2))[None, ...],
+                dims=r_dim,
+                traditional=False,
+                base=self.rope_theta,
+                scale=1.0,
+                offset=self._kv_len,
+            )
+            k_rot = mx.fast.rope(
+                mx.transpose(k, (1, 0, 2))[None, ...],
+                dims=r_dim,
+                traditional=False,
+                base=self.rope_theta,
+                scale=1.0,
+                offset=self._kv_len,
+            )
+            k = mx.transpose(k_rot[0], (1, 0, 2))
             k_all, v_all, start = self._append_kv_mlx(k, v)
             total_s = self._kv_len
 
@@ -672,7 +732,6 @@ class StandardGQAMixer(SequenceMixer):
                 win_start = 0
 
             # Shapes for fast SDPA: [1, H, T, D] and [1, H_kv, S, D]
-            q_b = mx.transpose(q, (1, 0, 2))[None, ...]
             k_b = mx.transpose(k_all, (1, 0, 2))[None, ...]
             v_b = mx.transpose(v_all, (1, 0, 2))[None, ...]
 
@@ -712,6 +771,42 @@ class StandardGQAMixer(SequenceMixer):
             q = self.q_norm(q)
         if self.k_norm is not None and not self.k_norm_flat:
             k = self.k_norm(k)
+
+        if self._static_kv_cap > 0 and (self._kv_len + t_len) <= self._static_kv_cap and self._kv_pos_gpu is not None:
+            # 100% Static-Shape CUDAGraph-Safe RoPE + KV scatter + masked SDPA!
+            pos = self._kv_pos_gpu + torch.arange(t_len, device=self.device, dtype=torch.int64)
+            angles = pos[:, None].to(torch.float32) * self._inv_freq[None, :]
+            cos = torch.cos(angles)[:, None, :].to(q.dtype)
+            sin = torch.sin(angles)[:, None, :].to(q.dtype)
+            half = self._inv_freq.shape[0]
+            q1, q2 = q[..., :half], q[..., half : 2 * half]
+            k1, k2 = k[..., :half], k[..., half : 2 * half]
+            q_rot = torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1)
+            k_rot = torch.cat([k1 * cos - k2 * sin, k2 * cos + k1 * sin], dim=-1)
+            if 2 * half < self.head_dim:
+                q = torch.cat([q_rot, q[..., 2 * half :]], dim=-1)
+                k = torch.cat([k_rot, k[..., 2 * half :]], dim=-1)
+            else:
+                q, k = q_rot, k_rot
+            self._k_cache.index_copy_(0, pos, k)
+            self._v_cache.index_copy_(0, pos, v)
+            self._kv_pos_gpu.add_(t_len)
+            self._kv_len += t_len
+
+            rep = self.num_q_heads // self.num_kv_heads
+            k_exp = self._k_cache.repeat_interleave(rep, dim=1) if rep > 1 else self._k_cache
+            v_exp = self._v_cache.repeat_interleave(rep, dim=1) if rep > 1 else self._v_cache
+            q_b = q.permute(1, 0, 2).unsqueeze(0)
+            k_b = k_exp.permute(1, 0, 2).unsqueeze(0)
+            v_b = v_exp.permute(1, 0, 2).unsqueeze(0)
+            valid = self._k_idx_static <= pos[:, None]
+            if self.sliding_window is not None:
+                valid = valid & ((pos[:, None] - self._k_idx_static) < self.sliding_window)
+            attn = F.scaled_dot_product_attention(q_b, k_b, v_b, attn_mask=valid[None, None], scale=self.scale)
+            out = attn[0].permute(1, 0, 2)
+            if gate is not None:
+                out = out * torch.sigmoid(gate)
+            return out.reshape(t_len, self.num_q_heads * self.head_dim) @ self.o_wt
 
         pos = torch.arange(self._kv_len, self._kv_len + t_len, device=self.device, dtype=torch.int64)
         q = _apply_rope_1d_torch(q, pos, self.head_dim, self.rope_theta, self.rotary_dim)
