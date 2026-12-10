@@ -100,6 +100,7 @@ class ZMoeManifest:
     ple_row_bytes: int = 0
     has_native_mtp: bool = False
     layer_types: list[str] | None = None
+    hi_only: bool = False
 
     def save(self, slab_dir: Path) -> None:
         (slab_dir / "manifest.json").write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
@@ -155,8 +156,8 @@ def pack_single_expert_record(
     return hi_padded, lo_padded
 
 
-def parse_hi_record(raw_hi: bytes, layout: ExpertRecordLayout) -> UnpackedHiExpert:
-    """Zero-copy view slice of a raw `hi_record` byte buffer into structured numpy views."""
+def parse_hi_record(raw_hi: bytes, layout: ExpertRecordLayout, *, copy: bool = True) -> UnpackedHiExpert:
+    """Slice a raw `hi_record` byte buffer into structured numpy arrays (`copy=False` for zero-copy staging)."""
     k, n = layout.hidden_dim, layout.inter_dim
     off = 0
     b_w13_hi = raw_hi[off : off + layout.w13_hi_bytes]
@@ -171,13 +172,17 @@ def parse_hi_record(raw_hi: bytes, layout: ExpertRecordLayout) -> UnpackedHiExpe
     off += layout.w2_scale_bytes
     b_w2_zr = raw_hi[off : off + layout.w2_zero_bytes]
 
+    def _arr(buf: bytes, dt: Any, shape: tuple[int, int]) -> np.ndarray:
+        view = np.frombuffer(buf, dtype=dt).reshape(shape)
+        return view.copy() if copy else view
+
     return UnpackedHiExpert(
-        w13_q_hi=np.frombuffer(b_w13_hi, dtype=np.uint32).reshape(2 * n, k // 16).copy(),
-        w13_scale=np.frombuffer(b_w13_sc, dtype=np.float16).reshape(2 * n, k // GROUP_SIZE).copy(),
-        w13_zero=np.frombuffer(b_w13_zr, dtype=np.float16).reshape(2 * n, k // GROUP_SIZE).copy(),
-        w2_q_hi=np.frombuffer(b_w2_hi, dtype=np.uint32).reshape(k, n // 16).copy(),
-        w2_scale=np.frombuffer(b_w2_sc, dtype=np.float16).reshape(k, n // GROUP_SIZE).copy(),
-        w2_zero=np.frombuffer(b_w2_zr, dtype=np.float16).reshape(k, n // GROUP_SIZE).copy(),
+        w13_q_hi=_arr(b_w13_hi, np.uint32, (2 * n, k // 16)),
+        w13_scale=_arr(b_w13_sc, np.float16, (2 * n, k // GROUP_SIZE)),
+        w13_zero=_arr(b_w13_zr, np.float16, (2 * n, k // GROUP_SIZE)),
+        w2_q_hi=_arr(b_w2_hi, np.uint32, (k, n // 16)),
+        w2_scale=_arr(b_w2_sc, np.float16, (k, n // GROUP_SIZE)),
+        w2_zero=_arr(b_w2_zr, np.float16, (k, n // GROUP_SIZE)),
     )
 
 
@@ -314,8 +319,14 @@ def load_dense_trunk(slab_dir: str | Path) -> dict[str, np.ndarray]:
     return tensors
 
 
-def _read_safetensor_as_f32(st_handle: Any, shard_path: Path, key: str, all_keys: set[str]) -> np.ndarray:
-    """Read a safetensor slice as float32, transparently handling BF16 (`uint16` raw), Block-FP8, and MLX 4-bit."""
+def _read_safetensor_as_f32(
+    st_handle: Any,
+    shard_path: Path,
+    key: str,
+    all_keys: set[str],
+    mlx_group_size: int | None = None,
+) -> np.ndarray:
+    """Read a safetensor slice as float32, transparently handling BF16 (`uint16` raw), Block-FP8, and MLX 4/8-bit."""
     scale_inv_key = f"{key}_scale_inv"
     if key.endswith(".weight"):
         stem = key[: -len(".weight")]
@@ -325,7 +336,7 @@ def _read_safetensor_as_f32(st_handle: Any, shard_path: Path, key: str, all_keys
             q_u32 = st_handle.get_tensor(key)
             sc = _tensor_to_f32(st_handle, shard_path, mlx_scales)
             bi = _tensor_to_f32(st_handle, shard_path, mlx_biases)
-            return _dequantize_mlx_packed_u32(q_u32, sc, bi)
+            return _dequantize_mlx_packed_u32(q_u32, sc, bi, group_size_hint=mlx_group_size)
     arr = _tensor_to_f32(st_handle, shard_path, key)
     if scale_inv_key in all_keys:
         sc_inv = _tensor_to_f32(st_handle, shard_path, scale_inv_key)
@@ -350,13 +361,40 @@ def _tensor_to_f32(st_handle: Any, shard_path: Path, key: str) -> np.ndarray:
             return pt_t.to(dtype=pt_t.dtype).float().numpy()
 
 
-def _dequantize_mlx_packed_u32(q_u32: np.ndarray, scales: np.ndarray, biases: np.ndarray) -> np.ndarray:
-    """Dequantize MLX affine packed `uint32` (`4-bit` -> 8/u32 or `8-bit` -> 4/u32) `[..., Out, In_packed]`."""
+def _split_q4_u32_to_hi_lo(q4_u32: np.ndarray, *, need_lo: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
+    """Direct zero-loss bit-plane split from MLX 4-bit `uint32 [Out, In//8]` -> `(hi_u32, lo_u32)` (`50x` faster)."""
+    out_r, words4 = q4_u32.shape
+    pair = q4_u32.reshape(out_r, words4 // 2, 2)
+    w0, w1 = pair[:, :, 0], pair[:, :, 1]
+    hi = np.zeros((out_r, words4 // 2), dtype=np.uint32)
+    lo = np.zeros((out_r, words4 // 2), dtype=np.uint32) if need_lo else None
+    for j in range(8):
+        hi |= ((w0 >> (4 * j + 2)) & np.uint32(0x3)) << np.uint32(2 * j)
+        hi |= ((w1 >> (4 * j + 2)) & np.uint32(0x3)) << np.uint32(16 + 2 * j)
+        if lo is not None:
+            lo |= ((w0 >> (4 * j)) & np.uint32(0x3)) << np.uint32(2 * j)
+            lo |= ((w1 >> (4 * j)) & np.uint32(0x3)) << np.uint32(16 + 2 * j)
+    return np.ascontiguousarray(hi), (np.ascontiguousarray(lo) if lo is not None else None)
+
+
+def _dequantize_mlx_packed_u32(
+    q_u32: np.ndarray,
+    scales: np.ndarray,
+    biases: np.ndarray,
+    *,
+    group_size_hint: int | None = None,
+) -> np.ndarray:
+    """Dequantize MLX affine packed `uint32` (`2/4/8-bit`) `[..., Out, In_packed]` using exact `group_size`."""
     in_groups = scales.shape[-1]
     packed_words = q_u32.shape[-1]
-    # Infer bits & group_size from shapes: total_weights = packed_words * (32 // bits) == in_groups * gs
-    # Common MLX pairs: (bits=4, 8/word) or (bits=8, 4/word)
-    if (packed_words * 8) % in_groups == 0 and (packed_words * 8) // in_groups in (32, 64, 128):
+    if group_size_hint is not None and (in_groups * group_size_hint) % packed_words == 0:
+        per_word = (in_groups * group_size_hint) // packed_words
+        bits = 32 // per_word
+    elif (packed_words * 8) % in_groups == 0 and (packed_words * 8) // in_groups == 64:
+        bits, per_word = 4, 8
+    elif (packed_words * 4) % in_groups == 0 and (packed_words * 4) // in_groups == 64:
+        bits, per_word = 8, 4
+    elif (packed_words * 8) % in_groups == 0 and (packed_words * 8) // in_groups in (32, 128):
         bits, per_word = 4, 8
     elif (packed_words * 4) % in_groups == 0:
         bits, per_word = 8, 4
@@ -422,6 +460,8 @@ def convert_hf_checkpoint_to_zmoe(
     *,
     model_id: str | None = None,
     delete_shards_after_pack: bool = False,
+    hi_only: bool = False,
+    shard_iterator: Any | None = None,
 ) -> ZMoeManifest:
     """Convert a local HuggingFace / MLX MoE checkpoint directory into a `.zmoe` `2+2` bit-plane slab.
 
@@ -439,6 +479,8 @@ def convert_hf_checkpoint_to_zmoe(
 
     raw_cfg = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
     cfg = raw_cfg.get("text_config", raw_cfg)
+    q_cfg = raw_cfg.get("quantization") or raw_cfg.get("quantization_config") or {}
+    mlx_gs_hint = int(q_cfg["group_size"]) if "group_size" in q_cfg else None
     mtype = str(cfg.get("model_type", raw_cfg.get("model_type", "qwen3_moe")))
     num_layers = int(cfg["num_hidden_layers"])
     num_experts = int(cfg.get("num_experts") or cfg.get("num_local_experts") or cfg.get("n_routed_experts"))
@@ -451,9 +493,13 @@ def convert_hf_checkpoint_to_zmoe(
     hi_path = odir / "experts_hi.bin"
     lo_path = odir / "experts_lo.bin"
 
-    shard_paths = sorted(sdir.glob("*.safetensors"))
-    if not shard_paths:
-        raise FileNotFoundError(f"No .safetensors files found in {sdir}")
+    if shard_iterator is not None:
+        shard_stream = shard_iterator
+    else:
+        shard_paths = sorted(sdir.glob("*.safetensors"))
+        if not shard_paths:
+            raise FileNotFoundError(f"No .safetensors files found in {sdir}")
+        shard_stream = iter(shard_paths)
 
     # Regex patterns for 3D fused experts and 2D per-expert weights
     re_3d_gu = re.compile(r"(?:language_model\.)?(?:model\.)?layers\.(\d+)\.mlp\.experts\.gate_up_proj(?:\.weight)?$")
@@ -467,10 +513,21 @@ def convert_hf_checkpoint_to_zmoe(
     re_shared_gu = re.compile(
         r"(?:language_model\.)?(?:model\.)?layers\.(\d+)\.mlp\.shared_experts?\.(gate_proj|up_proj)\.weight$"
     )
+    re_gdn_split = re.compile(
+        r"(?:language_model\.)?(?:model\.)?layers\.(\d+)\.linear_attn\.in_proj_(qkv|z|a|b)\.weight$"
+    )
+
+    # Load optional weight_map from model.safetensors.index.json to detect cross-shard quantized stems
+    index_weight_map: dict[str, str] = {}
+    idx_json = sdir / "model.safetensors.index.json"
+    if idx_json.exists():
+        index_weight_map = json.loads(idx_json.read_text(encoding="utf-8")).get("weight_map", {})
 
     pending_experts: dict[tuple[int, int], dict[str, np.ndarray]] = {}
     pending_3d: dict[int, dict[str, np.ndarray]] = {}
     pending_shared: dict[int, dict[str, np.ndarray]] = {}
+    pending_gdn_in: dict[int, dict[str, np.ndarray]] = {}
+    deferred_quant: dict[str, dict[str, np.ndarray]] = {}
     dense_tensors: dict[str, np.ndarray] = {}
     written_experts: set[tuple[int, int]] = set()
     skipped_mm = 0
@@ -478,101 +535,265 @@ def convert_hf_checkpoint_to_zmoe(
 
     with open(hi_path, "wb") as f_hi, open(lo_path, "wb") as f_lo:
         f_hi.truncate(num_layers * num_experts * layout.hi_stride_bytes)
-        f_lo.truncate(num_layers * num_experts * layout.lo_stride_bytes)
+        f_lo.truncate(0 if hi_only else num_layers * num_experts * layout.lo_stride_bytes)
 
         def _flush_expert(l_i: int, e_i: int, w13_arr: np.ndarray, w2_arr: np.ndarray) -> None:
-            # Handle transposed HF 3D convention (e.g. [K, 2*N] instead of [2*N, K])
-            if w13_arr.shape == (hidden_dim, 2 * moe_inter_dim):
+            # Handle non-square transposed HF 3D convention (e.g. [K, 2*N] instead of [2*N, K])
+            if hidden_dim != 2 * moe_inter_dim and w13_arr.shape == (hidden_dim, 2 * moe_inter_dim):
                 w13_arr = w13_arr.T
-            if w2_arr.shape == (moe_inter_dim, hidden_dim):
+            if moe_inter_dim != hidden_dim and w2_arr.shape == (moe_inter_dim, hidden_dim):
                 w2_arr = w2_arr.T
             hi_rec, lo_rec = pack_single_expert_record(w13_arr, w2_arr, layout)
             slot = l_i * num_experts + e_i
             f_hi.seek(slot * layout.hi_stride_bytes)
             f_hi.write(hi_rec)
-            f_lo.seek(slot * layout.lo_stride_bytes)
-            f_lo.write(lo_rec)
+            if not hi_only:
+                f_lo.seek(slot * layout.lo_stride_bytes)
+                f_lo.write(lo_rec)
             written_experts.add((l_i, e_i))
 
-        for sp in shard_paths:
+        def _ingest_resolved_f32(k_name: str, arr_f32: np.ndarray) -> None:
+            nonlocal classified_count
+            m_3gu = re_3d_gu.match(k_name)
+            if m_3gu:
+                l_i = int(m_3gu.group(1))
+                pending_3d.setdefault(l_i, {})["gu"] = arr_f32.astype(np.float16)
+                classified_count += 1
+                if "dn" in pending_3d[l_i]:
+                    gu_3d = pending_3d[l_i].pop("gu")
+                    dn_3d = pending_3d[l_i].pop("dn")
+                    for e_i in range(num_experts):
+                        _flush_expert(l_i, e_i, gu_3d[e_i].astype(np.float32), dn_3d[e_i].astype(np.float32))
+                    pending_3d.pop(l_i, None)
+                return
+
+            m_3dn = re_3d_dn.match(k_name)
+            if m_3dn:
+                l_i = int(m_3dn.group(1))
+                pending_3d.setdefault(l_i, {})["dn"] = arr_f32.astype(np.float16)
+                classified_count += 1
+                if "gu" in pending_3d[l_i]:
+                    gu_3d = pending_3d[l_i].pop("gu")
+                    dn_3d = pending_3d[l_i].pop("dn")
+                    for e_i in range(num_experts):
+                        _flush_expert(l_i, e_i, gu_3d[e_i].astype(np.float32), dn_3d[e_i].astype(np.float32))
+                    pending_3d.pop(l_i, None)
+                return
+
+            for rx, tag in ((re_sw_g, "g"), (re_sw_u, "u"), (re_sw_d, "d")):
+                msw = rx.match(k_name)
+                if msw:
+                    l_i = int(msw.group(1))
+                    pending_3d.setdefault(l_i, {})[tag] = arr_f32.astype(np.float16)
+                    classified_count += 1
+                    d3 = pending_3d[l_i]
+                    if "g" in d3 and "u" in d3 and "d" in d3:
+                        g3, u3, dn3 = d3.pop("g"), d3.pop("u"), d3.pop("d")
+                        for e_i in range(num_experts):
+                            w13_e = np.concatenate(
+                                [g3[e_i].astype(np.float32), u3[e_i].astype(np.float32)],
+                                axis=0,
+                            )
+                            _flush_expert(l_i, e_i, w13_e, dn3[e_i].astype(np.float32))
+                        pending_3d.pop(l_i, None)
+                    return
+
+            m2 = re_2d.match(k_name)
+            if m2:
+                l_i, e_i, proj_kind = int(m2.group(1)), int(m2.group(2)), m2.group(3)
+                pe = pending_experts.setdefault((l_i, e_i), {})
+                pe[proj_kind] = arr_f32
+                classified_count += 1
+                if len(pe) == 3:
+                    w13 = np.concatenate([pe.pop("gate_proj"), pe.pop("up_proj")], axis=0)
+                    w2 = pe.pop("down_proj")
+                    pending_experts.pop((l_i, e_i), None)
+                    _flush_expert(l_i, e_i, w13, w2)
+                return
+
+            m_sh = re_shared_gu.match(k_name)
+            if m_sh:
+                l_i, p_kind = int(m_sh.group(1)), m_sh.group(2)
+                ps = pending_shared.setdefault(l_i, {})
+                ps[p_kind] = arr_f32
+                classified_count += 1
+                if "gate_proj" in ps and "up_proj" in ps:
+                    w13_s = np.concatenate([ps.pop("gate_proj"), ps.pop("up_proj")], axis=0)
+                    dense_tensors[f"layers.{l_i}.moe.shared_w13.weight"] = w13_s.astype(np.float16)
+                return
+
+            m_gdn = re_gdn_split.match(k_name)
+            if m_gdn:
+                l_i, part_k = int(m_gdn.group(1)), m_gdn.group(2)
+                pg = pending_gdn_in.setdefault(l_i, {})
+                pg[part_k] = arr_f32
+                classified_count += 1
+                if all(x in pg for x in ("qkv", "z", "a", "b")):
+                    fused_in = np.concatenate(
+                        [pg.pop("qkv"), pg.pop("z"), pg.pop("a"), pg.pop("b")],
+                        axis=0,
+                    )
+                    dense_tensors[f"layers.{l_i}.mixer.in_proj.weight"] = fused_in.astype(np.float16)
+                return
+
+            canon = _canonicalize_dense_key(k_name)
+            if canon is None:
+                raise ValueError(f"100% Tensor Accounting Ledger failure: unclassified tensor {k_name!r}")
+            dt_save = np.float32 if canon.endswith(("dt_bias", "A_log", "score_bias")) else np.float16
+            dense_tensors[canon] = np.ascontiguousarray(arr_f32.astype(dt_save))
+            classified_count += 1
+
+        def _flush_mlx_q4_expert(
+            l_i: int,
+            e_i: int,
+            w13_q4: np.ndarray,
+            w13_s: np.ndarray,
+            w13_z: np.ndarray,
+            w2_q4: np.ndarray,
+            w2_s: np.ndarray,
+            w2_z: np.ndarray,
+        ) -> None:
+            hi13, lo13 = _split_q4_u32_to_hi_lo(w13_q4, need_lo=not hi_only)
+            hi2, lo2 = _split_q4_u32_to_hi_lo(w2_q4, need_lo=not hi_only)
+            hi_payload = b"".join(
+                [
+                    hi13.tobytes(),
+                    np.ascontiguousarray(w13_s, dtype=np.float16).tobytes(),
+                    np.ascontiguousarray(w13_z, dtype=np.float16).tobytes(),
+                    hi2.tobytes(),
+                    np.ascontiguousarray(w2_s, dtype=np.float16).tobytes(),
+                    np.ascontiguousarray(w2_z, dtype=np.float16).tobytes(),
+                ]
+            )
+            hi_rec = hi_payload + b"\x00" * (layout.hi_stride_bytes - layout.hi_record_bytes)
+            slot = l_i * num_experts + e_i
+            f_hi.seek(slot * layout.hi_stride_bytes)
+            f_hi.write(hi_rec)
+            if not hi_only:
+                assert lo13 is not None and lo2 is not None
+                lo_payload = b"".join([lo13.tobytes(), lo2.tobytes()])
+                lo_rec = lo_payload + b"\x00" * (layout.lo_stride_bytes - layout.lo_record_bytes)
+                f_lo.seek(slot * layout.lo_stride_bytes)
+                f_lo.write(lo_rec)
+            written_experts.add((l_i, e_i))
+
+        def _try_flush_mlx_switch_3d(l_i: int) -> None:
+            d3 = pending_3d.get(l_i)
+            if not d3 or not all(t in d3 for t in ("g_mlx", "u_mlx", "d_mlx")):
+                return
+            gq, gs, gb = d3.pop("g_mlx")
+            uq, us, ub = d3.pop("u_mlx")
+            dq, ds, db = d3.pop("d_mlx")
+            pending_3d.pop(l_i, None)
+            for e_i in range(num_experts):
+                w13_q4 = np.concatenate([gq[e_i], uq[e_i]], axis=0)
+                w13_s = np.concatenate([gs[e_i], us[e_i]], axis=0)
+                w13_z = np.concatenate([gb[e_i], ub[e_i]], axis=0)
+                _flush_mlx_q4_expert(l_i, e_i, w13_q4, w13_s, w13_z, dq[e_i], ds[e_i], db[e_i])
+
+        def _try_flush_deferred(stem_or_wkey: str) -> None:
+            dq = deferred_quant.get(stem_or_wkey)
+            if dq is None:
+                return
+            if "mlx_q" in dq and "scales" in dq and "biases" in dq:
+                deferred_quant.pop(stem_or_wkey, None)
+                w_key = f"{stem_or_wkey}.weight"
+                for rx, tag in ((re_sw_g, "g_mlx"), (re_sw_u, "u_mlx"), (re_sw_d, "d_mlx")):
+                    msw = rx.match(w_key)
+                    if msw and dq["mlx_q"].ndim == 3 and dq["mlx_q"].shape[-1] * 8 == dq["scales"].shape[-1] * 64:
+                        l_i = int(msw.group(1))
+                        pending_3d.setdefault(l_i, {})[tag] = (
+                            dq["mlx_q"],
+                            dq["scales"].astype(np.float16),
+                            dq["biases"].astype(np.float16),
+                        )
+                        _try_flush_mlx_switch_3d(l_i)
+                        return
+                arr_f32 = _dequantize_mlx_packed_u32(
+                    dq["mlx_q"], dq["scales"], dq["biases"], group_size_hint=mlx_gs_hint
+                )
+                _ingest_resolved_f32(w_key, arr_f32)
+            elif "fp8_w" in dq and "scale_inv" in dq:
+                deferred_quant.pop(stem_or_wkey, None)
+                w_raw, sc_inv = dq["fp8_w"], dq["scale_inv"]
+                if w_raw.ndim == 2:
+                    arr_f32 = dequantize_block_fp8(w_raw, sc_inv)
+                else:
+                    arr_f32 = np.stack([dequantize_block_fp8(w_raw[e], sc_inv[e]) for e in range(w_raw.shape[0])])
+                _ingest_resolved_f32(stem_or_wkey, arr_f32)
+
+        for sp in shard_stream:
             with safe_open(str(sp), framework="numpy") as st:
                 keys = set(st.keys())
                 for k_name in sorted(keys):
                     if is_skipped_multimodal_tensor(k_name) or ".visual." in k_name:
                         skipped_mm += 1
                         continue
-                    if k_name.endswith(("_scale_inv", ".scales", ".biases")):
+                    if k_name.endswith((".scales", ".biases")):
                         classified_count += 1
+                        stem, suffix = k_name.rsplit(".", 1)
+                        w_key = f"{stem}.weight"
+                        # Only buffer if its `.weight` lives in a different shard!
+                        if w_key not in keys:
+                            deferred_quant.setdefault(stem, {})[suffix] = _tensor_to_f32(st, sp, k_name)
+                            _try_flush_deferred(stem)
+                        continue
+                    if k_name.endswith("_scale_inv"):
+                        classified_count += 1
+                        base_wkey = k_name[: -len("_scale_inv")]
+                        if base_wkey not in keys:
+                            deferred_quant.setdefault(base_wkey, {})["scale_inv"] = _tensor_to_f32(st, sp, k_name)
+                            _try_flush_deferred(base_wkey)
                         continue
 
-                    m_3gu = re_3d_gu.match(k_name)
-                    if m_3gu:
-                        l_i = int(m_3gu.group(1))
-                        pending_3d.setdefault(l_i, {})["gu"] = _read_safetensor_as_f32(st, sp, k_name, keys)
-                        classified_count += 1
-                        if "dn" in pending_3d[l_i]:
-                            gu_3d = pending_3d[l_i].pop("gu")
-                            dn_3d = pending_3d[l_i].pop("dn")
-                            for e_i in range(num_experts):
-                                _flush_expert(l_i, e_i, gu_3d[e_i], dn_3d[e_i])
-                        continue
+                    # Fast direct MLX 4-bit g64 -> .zmoe 2+2 bit-plane split for 3D switch_mlp (50x faster, 16 MB RAM!)
+                    if k_name.endswith(".weight"):
+                        stem = k_name[: -len(".weight")]
+                        sc_k, bi_k = f"{stem}.scales", f"{stem}.biases"
+                        if sc_k in keys and bi_k in keys:
+                            matched_sw = False
+                            for rx, tag in ((re_sw_g, "g_mlx"), (re_sw_u, "u_mlx"), (re_sw_d, "d_mlx")):
+                                msw = rx.match(k_name)
+                                if msw:
+                                    q_raw = st.get_tensor(k_name)
+                                    sc_raw = _tensor_to_f32(st, sp, sc_k)
+                                    bi_raw = _tensor_to_f32(st, sp, bi_k)
+                                    if q_raw.ndim == 3 and q_raw.shape[-1] * 8 == sc_raw.shape[-1] * 64:
+                                        l_i = int(msw.group(1))
+                                        pending_3d.setdefault(l_i, {})[tag] = (
+                                            q_raw,
+                                            sc_raw.astype(np.float16),
+                                            bi_raw.astype(np.float16),
+                                        )
+                                        classified_count += 1
+                                        _try_flush_mlx_switch_3d(l_i)
+                                        matched_sw = True
+                                    break
+                            if matched_sw:
+                                continue
 
-                    m_3dn = re_3d_dn.match(k_name)
-                    if m_3dn:
-                        l_i = int(m_3dn.group(1))
-                        pending_3d.setdefault(l_i, {})["dn"] = _read_safetensor_as_f32(st, sp, k_name, keys)
-                        classified_count += 1
-                        if "gu" in pending_3d[l_i]:
-                            gu_3d = pending_3d[l_i].pop("gu")
-                            dn_3d = pending_3d[l_i].pop("dn")
-                            for e_i in range(num_experts):
-                                _flush_expert(l_i, e_i, gu_3d[e_i], dn_3d[e_i])
-                        continue
-
-                    for rx, tag in ((re_sw_g, "g"), (re_sw_u, "u"), (re_sw_d, "d")):
-                        msw = rx.match(k_name)
-                        if msw:
-                            l_i = int(msw.group(1))
-                            pending_3d.setdefault(l_i, {})[tag] = _read_safetensor_as_f32(st, sp, k_name, keys)
-                            classified_count += 1
-                            d3 = pending_3d[l_i]
-                            if "g" in d3 and "u" in d3 and "d" in d3:
-                                g3, u3, dn3 = d3.pop("g"), d3.pop("u"), d3.pop("d")
-                                for e_i in range(num_experts):
-                                    _flush_expert(l_i, e_i, np.concatenate([g3[e_i], u3[e_i]], axis=0), dn3[e_i])
-                            break
-                    else:
-                        m2 = re_2d.match(k_name)
-                        if m2:
-                            l_i, e_i, proj_kind = int(m2.group(1)), int(m2.group(2)), m2.group(3)
-                            pe = pending_experts.setdefault((l_i, e_i), {})
-                            pe[proj_kind] = _read_safetensor_as_f32(st, sp, k_name, keys)
-                            classified_count += 1
-                            if len(pe) == 3:
-                                w13 = np.concatenate([pe.pop("gate_proj"), pe.pop("up_proj")], axis=0)
-                                w2 = pe.pop("down_proj")
-                                pending_experts.pop((l_i, e_i), None)
-                                _flush_expert(l_i, e_i, w13, w2)
+                        needs_mlx_q = (sc_k in index_weight_map or bi_k in index_weight_map) and (
+                            sc_k not in keys or bi_k not in keys
+                        )
+                        if needs_mlx_q:
+                            dq = deferred_quant.setdefault(stem, {})
+                            dq["mlx_q"] = st.get_tensor(k_name)
+                            if sc_k in keys:
+                                dq["scales"] = _tensor_to_f32(st, sp, sc_k)
+                            if bi_k in keys:
+                                dq["biases"] = _tensor_to_f32(st, sp, bi_k)
+                            _try_flush_deferred(stem)
                             continue
 
-                        m_sh = re_shared_gu.match(k_name)
-                        if m_sh:
-                            l_i, p_kind = int(m_sh.group(1)), m_sh.group(2)
-                            ps = pending_shared.setdefault(l_i, {})
-                            ps[p_kind] = _read_safetensor_as_f32(st, sp, k_name, keys)
-                            classified_count += 1
-                            if "gate_proj" in ps and "up_proj" in ps:
-                                w13_s = np.concatenate([ps.pop("gate_proj"), ps.pop("up_proj")], axis=0)
-                                dense_tensors[f"layers.{l_i}.moe.shared_w13.weight"] = w13_s.astype(np.float16)
-                            continue
+                    sc_inv_k = f"{k_name}_scale_inv"
+                    if sc_inv_k in index_weight_map and sc_inv_k not in keys:
+                        deferred_quant.setdefault(k_name, {})["fp8_w"] = _tensor_to_f32(st, sp, k_name)
+                        _try_flush_deferred(k_name)
+                        continue
 
-                        canon = _canonicalize_dense_key(k_name)
-                        if canon is None:
-                            raise ValueError(f"100% Tensor Accounting Ledger failure: unclassified tensor {k_name!r}")
-                        arr_f32 = _read_safetensor_as_f32(st, sp, k_name, keys)
-                        dt_save = np.float32 if canon.endswith(("dt_bias", "A_log", "score_bias")) else np.float16
-                        dense_tensors[canon] = np.ascontiguousarray(arr_f32.astype(dt_save))
-                        classified_count += 1
+                    _ingest_resolved_f32(
+                        k_name, _read_safetensor_as_f32(st, sp, k_name, keys, mlx_group_size=mlx_gs_hint)
+                    )
 
             if delete_shards_after_pack:
                 sp.unlink(missing_ok=True)
@@ -614,9 +835,23 @@ def convert_hf_checkpoint_to_zmoe(
         classified_tensor_count=classified_count,
         has_native_mtp=any(k.startswith("mtp.") for k in dense_tensors),
         layer_types=layer_types,
+        hi_only=hi_only,
     )
     manifest.save(odir)
     return manifest
+
+
+def _fast_copy_slab_dir(src_slab: Path, dst_slab: Path, chunk_bytes: int = 16 * 1024 * 1024) -> None:
+    """High-throughput 16 MiB sequential stream copy (ideal for Google Drive FUSE <-> local NVMe `/content`)."""
+    import shutil
+
+    if src_slab.resolve() == dst_slab.resolve():
+        return
+    dst_slab.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_slab.iterdir()):
+        if item.is_file():
+            with open(item, "rb") as f_in, open(dst_slab / item.name, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out, length=chunk_bytes)
 
 
 def pull_and_build_hf_slab(
@@ -624,25 +859,62 @@ def pull_and_build_hf_slab(
     out_dir: str | Path,
     *,
     delete_shards_after_pack: bool = True,
+    cache_dir: str | Path | None = None,
+    hi_only: bool = False,
 ) -> ZMoeManifest:
-    """Download a HuggingFace MoE repository into a staging folder and stream-convert to `.zmoe`."""
-    from huggingface_hub import snapshot_download
+    """True shard-by-shard streaming downloader & `.zmoe` converter (`<= 1` shard temp disk overhead!)."""
+    import shutil
+
+    from huggingface_hub import HfApi, hf_hub_download
 
     odir = Path(out_dir)
+    slug = repo_id.strip("/").replace("/", "--") + ("-hi2" if hi_only else "")
+    cached_slab = (Path(cache_dir) / f"{slug}.zmoe") if cache_dir is not None else None
+
+    if cached_slab is not None and (cached_slab / "manifest.json").exists():
+        _fast_copy_slab_dir(cached_slab, odir)
+        return ZMoeManifest.load(odir)
+
     stage_dir = odir.parent / f".stage_{odir.name}"
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=str(stage_dir),
-        ignore_patterns=["*.msgpack", "*.h5", "original/*", "*visual*"],
-    )
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    api = HfApi()
+    info = api.model_info(repo_id)
+    siblings = [s.rfilename for s in info.siblings]
+
+    meta_files = [
+        fn
+        for fn in siblings
+        if not fn.endswith((".safetensors", ".bin", ".gguf", ".msgpack", ".h5")) and "visual" not in fn
+    ]
+    for fn in meta_files:
+        hf_hub_download(repo_id=repo_id, filename=fn, local_dir=str(stage_dir))
+
+    st_shards = sorted(fn for fn in siblings if fn.endswith(".safetensors") and "visual" not in fn)
+    if not st_shards:
+        raise FileNotFoundError(f"No .safetensors shards found in {repo_id}")
+
+    def _stream_shards():
+        for idx, shard_fn in enumerate(st_shards, 1):
+            print(f"[zmoe pull] Streaming shard {idx}/{len(st_shards)}: {shard_fn}", flush=True)
+            local_sp = Path(hf_hub_download(repo_id=repo_id, filename=shard_fn, local_dir=str(stage_dir)))
+            yield local_sp
+            if delete_shards_after_pack:
+                # Also remove HF local_dir `.cache/huggingface/download` blob if created inside stage_dir
+                local_sp.unlink(missing_ok=True)
+                dl_cache = stage_dir / ".cache"
+                if dl_cache.exists():
+                    shutil.rmtree(dl_cache, ignore_errors=True)
+
     manifest = convert_hf_checkpoint_to_zmoe(
         stage_dir,
         odir,
         model_id=repo_id,
         delete_shards_after_pack=delete_shards_after_pack,
+        hi_only=hi_only,
+        shard_iterator=_stream_shards(),
     )
     if delete_shards_after_pack:
-        import shutil
-
         shutil.rmtree(stage_dir, ignore_errors=True)
+    if cached_slab is not None:
+        _fast_copy_slab_dir(odir, cached_slab)
     return manifest

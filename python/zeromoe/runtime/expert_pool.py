@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,15 +62,33 @@ class TieredExpertPool:
         self.num_experts = self.manifest.num_experts
         self.policy = policy
         self.tau_ssd_turbo = tau_ssd_turbo
+        self.nocache_ssd = bool(nocache_ssd)
+        self.max_ssd_per_step_1tok = 1
+        self.max_ssd_per_step_spec = 2
 
         # Auto-guarded precision rule: <128-expert dense-ish MoEs default to 4-bit cold unless turbo requested
         self.use_4bit_everywhere = (policy == "strict-int4") or (
             policy == "auto" and self.num_experts < 128 and warm_slots_per_layer == 0
         )
 
-        self.hot_cap = min(self.num_experts, max(0, hot_slots_per_layer))
-        self.warm_cap = min(self.num_experts - self.hot_cap, max(0, warm_slots_per_layer))
-        self.stage_cap = max(8, ssd_stage_slots)
+        # Within the requested warm_slots_per_layer budget, carve out up to 8 dynamic LRU slots per layer
+        # for recently fetched SSD experts so total RSS never exceeds the declared budget!
+        raw_warm = max(0, warm_slots_per_layer)
+        self.ssd_lru_cap = (
+            min(8, raw_warm // 8) if (raw_warm >= 32 and (hot_slots_per_layer + raw_warm) < self.num_experts) else 0
+        )
+        adj_warm = raw_warm - self.ssd_lru_cap
+
+        if self.manifest.hi_only:
+            if policy == "strict-int4":
+                raise ValueError("Cannot use strict-int4 policy on a hi_only (2-bit) .zmoe slab")
+            total_res = min(self.num_experts, max(0, hot_slots_per_layer) + adj_warm)
+            self.hot_cap = 0
+            self.warm_cap = total_res
+        else:
+            self.hot_cap = min(self.num_experts, max(0, hot_slots_per_layer))
+            self.warm_cap = min(self.num_experts - self.hot_cap, adj_warm)
+        self.stage_cap = max(16, ssd_stage_slots)
 
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
@@ -85,7 +105,14 @@ class TieredExpertPool:
             nocache=nocache_ssd,
         )
         self.hi_arena = PyAlignedArena(max(self.stage_cap, self.num_experts), self.layout.hi_record_bytes)
-        self.lo_arena = PyAlignedArena(max(16, self.hot_cap, 1), self.layout.lo_record_bytes)
+        self.lo_arena = PyAlignedArena(max(self.stage_cap, self.num_experts), self.layout.lo_record_bytes)
+
+        # Permanent zero-copy NumPy view directly onto 4KB-aligned Rust AlignedArena memory (`0` PyBytes copies!)
+        self._hi_cbuf = (ctypes.c_uint8 * self.hi_arena.total_bytes()).from_address(self.hi_arena.ptr_address())
+        self._hi_arena_view = np.ctypeslib.as_array(self._hi_cbuf).reshape(
+            self.hi_arena.num_slots(), self.hi_arena.slot_stride()
+        )
+        self._ssd_lru: list[OrderedDict[int, UnpackedHiExpert]] = [OrderedDict() for _ in range(self.num_layers)]
 
         self.tier_map = np.full((self.num_layers, self.num_experts), TIER_SSD_SENTINEL, dtype=np.int32)
         self.hot_bank: list[list[UnpackedHot4Expert | None]] = [[None] * self.hot_cap for _ in range(self.num_layers)]
@@ -152,65 +179,136 @@ class TieredExpertPool:
         weights = topk_weights.astype(np.float32, copy=True)
         tmap = self.tier_map[layer_idx]
 
-        # Count occurrences across the M-token speculative batch
+        # Vectorized tier lookup across all M * top_k routed slots (0 Python loops on hot/warm hits!)
         flat_ids = ids.reshape(-1)
         valid_mask = (flat_ids >= 0) & (flat_ids < self.num_experts)
-        self.lfu.record_layer(layer_idx, flat_ids[valid_mask].tolist())
+        valid_eids = flat_ids[valid_mask]
+        self.lfu.record_layer(layer_idx, valid_eids.tolist())
 
-        occ_counts: dict[int, int] = {}
-        for eid in flat_ids[valid_mask]:
-            ie = int(eid)
-            occ_counts[ie] = occ_counts.get(ie, 0) + 1
+        codes_flat = np.where(valid_mask, tmap[np.clip(flat_ids, 0, self.num_experts - 1)], -999)
+        self.telemetry.tier0_hot_hits += int(np.count_nonzero(codes_flat >= 0))
+        self.telemetry.tier1_warm_hits += int(np.count_nonzero((codes_flat <= -2) & (codes_flat != -999)))
 
-        ssd_needed: list[int] = []
-        for m in range(ids.shape[0]):
-            pruned_any = False
-            for k_i in range(ids.shape[1]):
-                eid = int(ids[m, k_i])
-                if eid < 0 or eid >= self.num_experts:
-                    continue
-                code = int(tmap[eid])
-                if code >= 0:
-                    self.telemetry.tier0_hot_hits += 1
-                elif code <= -2:
-                    self.telemetry.tier1_warm_hits += 1
-                else:
-                    # Tier 2 Cold NVMe SSD
-                    if (
-                        self.policy == "turbo"
-                        and occ_counts.get(eid, 0) == 1
-                        and float(weights[m, k_i]) < self.tau_ssd_turbo
-                        and np.count_nonzero(ids[m] >= 0) > 1
-                    ):
+        ssd_mask_2d = codes_flat.reshape(ids.shape) == TIER_SSD_SENTINEL
+        if not np.any(ssd_mask_2d):
+            return ids, weights, {}
+
+        if self.policy == "turbo":
+            m_tok = int(ids.shape[0])
+            top_k_slots = max(1, int(ids.shape[1]))
+            eff_tau = max(self.tau_ssd_turbo, 1.15 / float(top_k_slots))
+            min_keep = max(2, top_k_slots // 3)
+            binc = np.bincount(valid_eids, minlength=self.num_experts)
+            ssd_rows = np.nonzero(np.any(ssd_mask_2d, axis=1))[0]
+            for m in ssd_rows:
+                pruned_any = False
+                orig_sum = float(weights[m].sum())
+                active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                for k_i in np.nonzero(ssd_mask_2d[m])[0]:
+                    eid = int(ids[m, k_i])
+                    if binc[eid] == 1 and float(weights[m, k_i]) < eff_tau and active_cnt > min_keep:
                         ids[m, k_i] = -1
                         weights[m, k_i] = 0.0
+                        ssd_mask_2d[m, k_i] = False
+                        active_cnt -= 1
                         pruned_any = True
                         self.telemetry.tier2_turbo_pruned += 1
-                    else:
-                        self.telemetry.tier2_ssd_hits += 1
-                        if eid not in ssd_needed:
-                            ssd_needed.append(eid)
-            if pruned_any:
-                w_sum = float(weights[m].sum())
-                if w_sum > 1e-8:
-                    weights[m] /= w_sum
+                if pruned_any:
+                    w_sum = float(weights[m].sum())
+                    if w_sum > 1e-8 and orig_sum > 1e-8:
+                        weights[m] *= orig_sum / w_sum
+
+            # SpecMoE Expert-Budgeted Verification: cap unique Cold-SSD fetches per layer verify step
+            lru_layer = self._ssd_lru[layer_idx]
+            uncached_mask = ssd_mask_2d.copy()
+            if lru_layer:
+                for cached_eid in lru_layer:
+                    uncached_mask &= ids != cached_eid
+            rem_ssd_eids = np.unique(ids[uncached_mask])
+            ssd_budget = self.max_ssd_per_step_1tok if m_tok <= 1 else self.max_ssd_per_step_spec
+            if rem_ssd_eids.size > ssd_budget:
+                # Rank uncached SSD experts by cumulative routing weight across all M tokens
+                masses = np.array([float(weights[ids == int(e)].sum()) for e in rem_ssd_eids], dtype=np.float32)
+                keep_order = np.argsort(-masses)[:ssd_budget]
+                allowed_ssd = set(int(rem_ssd_eids[i]) for i in keep_order)
+                for m in np.nonzero(np.any(uncached_mask, axis=1))[0]:
+                    pruned_row = False
+                    orig_sum = float(weights[m].sum())
+                    active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                    for k_i in np.nonzero(uncached_mask[m])[0]:
+                        eid = int(ids[m, k_i])
+                        if eid not in allowed_ssd and active_cnt > 1:
+                            ids[m, k_i] = -1
+                            weights[m, k_i] = 0.0
+                            ssd_mask_2d[m, k_i] = False
+                            active_cnt -= 1
+                            pruned_row = True
+                            self.telemetry.tier2_turbo_pruned += 1
+                    if pruned_row:
+                        w_sum = float(weights[m].sum())
+                        if w_sum > 1e-8 and orig_sum > 1e-8:
+                            weights[m] *= orig_sum / w_sum
+
+        ssd_eids_active = ids[ssd_mask_2d]
+        self.telemetry.tier2_ssd_hits += int(ssd_eids_active.size)
+        ssd_needed: list[int] = np.unique(ssd_eids_active).astype(int).tolist()
 
         staged: dict[int, UnpackedHiExpert | UnpackedHot4Expert] = {}
         if ssd_needed:
-            tasks_hi = [(layer_idx, eid, idx) for idx, eid in enumerate(ssd_needed)]
-            self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
             if self.policy == "strict-int4":
+                tasks_hi = [(layer_idx, eid, idx) for idx, eid in enumerate(ssd_needed)]
                 tasks_lo = [(layer_idx, eid, idx) for idx, eid in enumerate(ssd_needed)]
+                self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
                 self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, tasks_lo)
                 for idx, eid in enumerate(ssd_needed):
                     hi_e = parse_hi_record(self.hi_arena.read_slot_bytes(idx, self.layout.hi_record_bytes), self.layout)
                     lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
                     staged[eid] = promote_hi_and_lo_to_hot4(hi_e, lo_raw, self.layout)
             else:
-                for idx, eid in enumerate(ssd_needed):
-                    staged[eid] = parse_hi_record(
-                        self.hi_arena.read_slot_bytes(idx, self.layout.hi_record_bytes), self.layout
-                    )
+                lru = self._ssd_lru[layer_idx]
+                disk_misses: list[int] = []
+                for eid in ssd_needed:
+                    cached = lru.get(eid)
+                    if cached is not None:
+                        lru.move_to_end(eid)
+                        staged[eid] = cached
+                        self.telemetry.tier1_warm_hits += 1
+                    else:
+                        disk_misses.append(eid)
+
+                if disk_misses:
+                    tasks_hi = [(layer_idx, eid, idx) for idx, eid in enumerate(disk_misses)]
+                    self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
+                    lay = self.layout
+                    k, n = lay.hidden_dim, lay.inter_dim
+                    o1 = lay.w13_hi_bytes
+                    o2 = o1 + lay.w13_scale_bytes
+                    o3 = o2 + lay.w13_zero_bytes
+                    o4 = o3 + lay.w2_hi_bytes
+                    o5 = o4 + lay.w2_scale_bytes
+                    o6 = o5 + lay.w2_zero_bytes
+                    need_copy = self.ssd_lru_cap > 0
+                    for idx, eid in enumerate(disk_misses):
+                        row = self._hi_arena_view[idx]
+                        w13_q = row[0:o1].view(np.uint32).reshape(2 * n, k // 16)
+                        w13_s = row[o1:o2].view(np.float16).reshape(2 * n, k // 64)
+                        w13_z = row[o2:o3].view(np.float16).reshape(2 * n, k // 64)
+                        w2_q = row[o3:o4].view(np.uint32).reshape(k, n // 16)
+                        w2_s = row[o4:o5].view(np.float16).reshape(k, n // 64)
+                        w2_z = row[o5:o6].view(np.float16).reshape(k, n // 64)
+                        exp_obj = UnpackedHiExpert(
+                            w13_q_hi=w13_q.copy() if need_copy else w13_q,
+                            w13_scale=w13_s.copy() if need_copy else w13_s,
+                            w13_zero=w13_z.copy() if need_copy else w13_z,
+                            w2_q_hi=w2_q.copy() if need_copy else w2_q,
+                            w2_scale=w2_s.copy() if need_copy else w2_s,
+                            w2_zero=w2_z.copy() if need_copy else w2_z,
+                        )
+                        staged[eid] = exp_obj
+                        if self.ssd_lru_cap > 0:
+                            lru[eid] = exp_obj
+                            if len(lru) > self.ssd_lru_cap:
+                                lru.popitem(last=False)
 
         return ids, weights, staged
 

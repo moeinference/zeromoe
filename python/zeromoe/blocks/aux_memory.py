@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from zeromoe._rs import PyPleMmapTable
+from zeromoe.blocks.mixers import MLXDenseLinear
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 
 if HAS_MLX:
@@ -48,16 +49,20 @@ class PLEEngramLayer:
         if proj_w.shape[1] != self.feat_dim:
             raise ValueError(f"PLE proj_w expected in_dim={self.feat_dim}, got {proj_w.shape}")
 
-        scaled_w = (proj_w.T.astype(np.float32) * (self.ple_scale * self.row_scale)).astype(np.float16)
+        scaled_out_in = (proj_w.astype(np.float32) * (self.ple_scale * self.row_scale)).astype(np.float16)
         if backend == "mlx":
-            self.proj_wt = mx.array(scaled_w)
+            self.proj_lin: Any = MLXDenseLinear(scaled_out_in)
+            self.proj_wt = None
         else:
-            self.proj_wt = torch.as_tensor(scaled_w, device=device)
+            self.proj_lin = None
+            self.proj_wt = torch.as_tensor(np.ascontiguousarray(scaled_out_in.T), device=device)
 
     def forward(self, context_plus_tokens: list[int], m_count: int) -> Any:
-        """Gather N-gram memory features for the trailing `m_count` tokens of `context_plus_tokens`."""
-        raw = self.table.gather_batch_ngram_rows([int(t) for t in context_plus_tokens], int(m_count), self.num_heads)
+        """Gather N-gram memory features for the trailing `m_count` tokens in O(m_count) time."""
+        # Trigram hash only depends on `(t-2, t-1, t)`, so slicing the trailing `m_count + 2` tokens is exact!
+        tail_window = context_plus_tokens[-(int(m_count) + 2) :]
+        raw = self.table.gather_batch_ngram_rows(tail_window, int(m_count), self.num_heads)
         rows_i8 = np.frombuffer(raw, dtype=np.int8).reshape(m_count, self.feat_dim).astype(np.float16)
         if self.backend == "mlx":
-            return mx.matmul(mx.array(rows_i8), self.proj_wt)
+            return self.proj_lin(mx.array(rows_i8))
         return torch.as_tensor(rows_i8, device=self.device) @ self.proj_wt

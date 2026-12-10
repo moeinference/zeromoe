@@ -21,6 +21,7 @@ from zeromoe.blocks import (
     StandardGQAMixer,
     TieredMoELayer,
 )
+from zeromoe.blocks.mixers import MLXDenseLinear
 from zeromoe.hw_profile import TierAllocationPlan, plan_tier_allocation, probe_hardware
 from zeromoe.kernels import HAS_MLX, HAS_TORCH, CudaTwoStreamMoERunner
 from zeromoe.models.specs import ModelAdapterSpec, resolve_model_spec
@@ -111,10 +112,16 @@ class HybridMoEModel:
 
         if backend == "mlx":
             self.embed_w = mx.array(embed_w.astype(np.float16))
-            self.lm_head_wt = mx.array(lm_head_w.T.astype(np.float16))
+            self.lm_head_lin: Any = MLXDenseLinear(lm_head_w)
+            self.lm_head_wt = self.lm_head_lin
+            self._embed_on_cpu = False
         else:
-            self.embed_w = torch.as_tensor(embed_w.astype(np.float16), device=device)
+            # For 200B-400B giants (>1 GB embedding table), keep embed_tokens in host RAM to save >2 GB GPU VRAM
+            self._embed_on_cpu = (embed_w.shape[0] * embed_w.shape[1] * 2) > 1_000_000_000
+            emb_dev = "cpu" if self._embed_on_cpu else device
+            self.embed_w = torch.as_tensor(embed_w.astype(np.float16), device=emb_dev)
             self.lm_head_wt = torch.as_tensor(lm_head_w.T.astype(np.float16), device=device)
+            self.lm_head_lin = None
 
         self._token_history: list[int] = []
         self._spec_hist_len: int | None = None
@@ -162,6 +169,9 @@ class HybridMoEModel:
         self._token_history.extend(ids_list)
         if self.backend == "mlx":
             h = self.embed_w[mx.array(ids_list, dtype=mx.int32)]
+        elif self._embed_on_cpu:
+            idx = torch.tensor(ids_list, device="cpu", dtype=torch.int64)
+            h = self.embed_w.index_select(0, idx).to(self.device)
         else:
             idx = torch.tensor(ids_list, device=self.device, dtype=torch.int64)
             h = self.embed_w.index_select(0, idx)
@@ -174,6 +184,8 @@ class HybridMoEModel:
         normed = self.final_norm(hidden)
         wt = self.lm_head_wt if subset_wt is None else subset_wt
         if self.backend == "mlx":
+            if isinstance(wt, MLXDenseLinear):
+                return wt(normed)
             return mx.matmul(normed, wt)
         return normed @ wt
 
@@ -189,7 +201,7 @@ class HybridMoEModel:
         (`F_RDADVISE` / `POSIX_FADV_WILLNEED`) before layer `l`'s MoE dispatch so NVMe DMA overlaps compute!
         """
         h = self.embed_tokens(token_ids)
-        use_lookahead = enable_nvme_lookahead and (not self.is_mode_a)
+        use_lookahead = enable_nvme_lookahead and (not self.is_mode_a) and (not self.pool.nocache_ssd)
         n_layers = len(self.blocks)
 
         for idx, blk in enumerate(self.blocks):
@@ -236,6 +248,18 @@ class HybridMoEModel:
         sdir = Path(slab_dir)
         manifest = ZMoeManifest.load(sdir)
         spec = resolve_model_spec(manifest.model_type)
+        hf_cfg: dict[str, Any] = {}
+        if (sdir / "config.json").exists():
+            import json
+
+            raw_c = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
+            hf_cfg = raw_c.get("text_config", raw_c)
+        rms_eps = float(hf_cfg.get("rms_norm_eps", 1e-6))
+        rope_p = hf_cfg.get("rope_parameters") or {}
+        rope_theta = float(hf_cfg.get("rope_theta", rope_p.get("rope_theta", 1000000.0)))
+        cfg_hd = hf_cfg.get("head_dim")
+        cfg_nq = hf_cfg.get("num_attention_heads")
+        rot_factor = float(hf_cfg.get("partial_rotary_factor", rope_p.get("partial_rotary_factor", 1.0)))
 
         if backend is None:
             backend = "mlx" if HAS_MLX else "torch"
@@ -272,6 +296,7 @@ class HybridMoEModel:
         lm_head_w = dense.get("lm_head.weight", embed_w)
         final_norm = RMSNorm(
             dense["norm.weight"],
+            eps=rms_eps,
             unit_offset=spec.unit_offset_rmsnorm,
             backend=backend,
             device=device,
@@ -285,12 +310,14 @@ class HybridMoEModel:
             pfx = f"layers.{l_idx}."
             in_norm = RMSNorm(
                 dense[f"{pfx}input_layernorm.weight"],
+                eps=rms_eps,
                 unit_offset=spec.unit_offset_rmsnorm,
                 backend=backend,
                 device=device,
             )
             post_norm = RMSNorm(
                 dense[f"{pfx}post_attention_layernorm.weight"],
+                eps=rms_eps,
                 unit_offset=spec.unit_offset_rmsnorm,
                 backend=backend,
                 device=device,
@@ -305,13 +332,26 @@ class HybridMoEModel:
                 op_w = dense[f"{pfx}mixer.out_proj.weight"]
                 dt_b = dense.get(f"{pfx}mixer.dt_bias")
                 a_lg = dense.get(f"{pfx}mixer.A_log")
-                num_h = int(dt_b.shape[0]) if dt_b is not None else max(1, on_w.shape[0] // 64)
-                dv = int(on_w.shape[0]) // num_h
+                num_v_h = (
+                    int(hf_cfg["linear_num_value_heads"])
+                    if "linear_num_value_heads" in hf_cfg
+                    else (int(dt_b.shape[0]) if dt_b is not None else max(1, op_w.shape[1] // 64))
+                )
+                dv = int(op_w.shape[1]) // num_v_h
                 qkv_d = int(conv_w.shape[0])
-                dk = (qkv_d // num_h - dv) // 2
+                rem_qk = qkv_d - num_v_h * dv
+                if "linear_num_key_heads" in hf_cfg and "linear_key_head_dim" in hf_cfg:
+                    num_k_h = int(hf_cfg["linear_num_key_heads"])
+                    dk = int(hf_cfg["linear_key_head_dim"])
+                else:
+                    num_k_h = num_v_h
+                    dk = rem_qk // (2 * num_k_h)
+                if conv_w.ndim == 3 and conv_w.shape[1] != 1 and conv_w.shape[2] == 1:
+                    conv_w = np.moveaxis(conv_w, 2, 1)
                 mixer = GatedDeltaNetMixer(
                     hidden_dim=manifest.hidden_dim,
-                    num_heads=num_h,
+                    num_heads=num_v_h,
+                    num_k_heads=num_k_h,
                     head_k_dim=dk,
                     head_v_dim=dv,
                     in_proj_w=in_w,
@@ -320,7 +360,8 @@ class HybridMoEModel:
                     out_proj_w=op_w,
                     dt_bias=dt_b,
                     a_log=a_lg,
-                    conv_kernel=int(conv_w.shape[-1]),
+                    conv_kernel=int(conv_w.shape[-1]) if conv_w.shape[-1] > 1 else int(conv_w.shape[1]),
+                    rms_norm_eps=rms_eps,
                     backend=backend,
                     device=device,
                 )
@@ -359,13 +400,19 @@ class HybridMoEModel:
                 o_w = dense[f"{pfx}attn.o_proj.weight"]
                 qn_w = dense.get(f"{pfx}attn.q_norm.weight")
                 kn_w = dense.get(f"{pfx}attn.k_norm.weight")
-                hd = int(qn_w.shape[0]) if qn_w is not None else 64
-                if o_w.shape[1] % hd != 0:
-                    hd = 128 if o_w.shape[1] % 128 == 0 else o_w.shape[1]
+                if cfg_hd is not None:
+                    hd = int(cfg_hd)
+                elif cfg_nq is not None:
+                    hd = o_w.shape[1] // int(cfg_nq)
+                elif qn_w is not None and int(qn_w.shape[0]) <= 256 and o_w.shape[1] % int(qn_w.shape[0]) == 0:
+                    hd = int(qn_w.shape[0])
+                else:
+                    hd = 128 if o_w.shape[1] % 128 == 0 else (64 if o_w.shape[1] % 64 == 0 else o_w.shape[1])
                 has_gate = q_w.shape[0] == 2 * o_w.shape[1]
                 nq = o_w.shape[1] // hd
                 nkv = k_w.shape[0] // hd
                 sw = spec.sliding_window if mkind == "gqa_sw" else None
+                rot_dim = int(round(hd * rot_factor)) if rot_factor < 1.0 else None
                 mixer = StandardGQAMixer(
                     hidden_dim=manifest.hidden_dim,
                     num_q_heads=nq,
@@ -379,6 +426,10 @@ class HybridMoEModel:
                     k_norm_w=kn_w,
                     has_output_gate=has_gate,
                     sliding_window=sw,
+                    rope_theta=rope_theta,
+                    rotary_dim=rot_dim,
+                    rms_norm_eps=rms_eps,
+                    unit_offset_rmsnorm=spec.unit_offset_rmsnorm,
                     backend=backend,
                     device=device,
                 )

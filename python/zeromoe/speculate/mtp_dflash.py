@@ -55,8 +55,11 @@ class FRVocabHead:
             self._active_ids_np = self.subset_ids
 
         if self.model.backend == "mlx":
-            self._subset_wt = mx.take(self.model.lm_head_wt, mx.array(self._active_ids_np), axis=1)
-            mx.eval(self._subset_wt)
+            if hasattr(self.model.lm_head_wt, "take_rows"):
+                self._subset_wt = self.model.lm_head_wt.take_rows(mx.array(self._active_ids_np))
+            else:
+                self._subset_wt = mx.take(self.model.lm_head_wt, mx.array(self._active_ids_np), axis=1)
+                mx.eval(self._subset_wt)
         else:
             idx = torch.as_tensor(self._active_ids_np, device=self.model.device, dtype=torch.int64)
             self._subset_wt = self.model.lm_head_wt.index_select(1, idx)

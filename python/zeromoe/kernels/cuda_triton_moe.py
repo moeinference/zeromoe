@@ -114,6 +114,8 @@ class Cuda2Plus2LayerBank:
     cold_z2: Any  # float16 [N_cold, K, N // 64]
     hidden_dim: int
     inter_dim: int
+    has_hot: bool = True
+    has_cold: bool = True
     _pinned_refs: tuple[Any, ...] = field(default=(), repr=False)
 
 
@@ -190,10 +192,10 @@ if HAS_TRITON:
         u_scores_ptr,
         num_slots,
         M_actual,
-        NUM_E: tl.constexpr,
+        num_e,
+        u_max,
+        top_k,
         SELECT_HOT: tl.constexpr,
-        U_MAX: tl.constexpr,
-        TOP_K: tl.constexpr,
         MAX_SLOTS: tl.constexpr,
     ) -> None:
         """1-CTA zero-sync bitmask compaction for either Hot (`tier >= 0`) or Cold (`tier <= -2`) experts."""
@@ -202,7 +204,7 @@ if HAS_TRITON:
         eids = tl.load(expert_ids_ptr + offs_s, mask=valid_s, other=-1).to(tl.int32)
         scs = tl.load(scores_ptr + offs_s, mask=valid_s, other=0.0).to(tl.float32)
 
-        in_range = valid_s & (eids >= 0) & (eids < NUM_E) & (scs != 0.0)
+        in_range = valid_s & (eids >= 0) & (eids < num_e) & (scs != 0.0)
         safe_eids = tl.where(in_range, eids, 0)
         t_code = tl.where(in_range, tl.load(tier_map_ptr + safe_eids), -1)
 
@@ -221,9 +223,9 @@ if HAS_TRITON:
 
         u_rank = tl.cumsum(is_first.to(tl.int32), axis=0) - 1
         u_total = tl.sum(is_first.to(tl.int32), axis=0)
-        write_u = is_first & (u_rank < U_MAX)
+        write_u = is_first & (u_rank < u_max)
 
-        tok_j = offs_s // TOP_K
+        tok_j = offs_s // top_k
         mask_acc = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
 
         for m in range(0, M_actual):
@@ -239,7 +241,7 @@ if HAS_TRITON:
         tl.store(unique_slot_ptr + u_rank, local_s, mask=write_u)
         tl.store(tok_mask_ptr + u_rank, mask_acc, mask=write_u)
 
-        tail_mask = (offs_s >= u_total) & (offs_s < U_MAX)
+        tail_mask = (offs_s >= u_total) & (offs_s < u_max)
         tl.store(unique_slot_ptr + offs_s, -1, mask=tail_mask)
         tl.store(tok_mask_ptr + offs_s, 0, mask=tail_mask)
 
@@ -500,18 +502,18 @@ if HAS_TRITON:
             # Expand per-group effective scale (4*s4) and unbiased midpoint zero (z + 1.5*s4) across 64 cols
             sg_b = tl.broadcast_to((4.0 * sg_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
             su_b = tl.broadcast_to((4.0 * su_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
+            zg_b = tl.broadcast_to((zg_raw + 1.5 * sg_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
+            zu_b = tl.broadcast_to((zu_raw + 1.5 * su_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
             sg_exp = tl.reshape(sg_b, (BLOCK_N, GSTEP * 64))
             su_exp = tl.reshape(su_b, (BLOCK_N, GSTEP * 64))
+            zg_exp = tl.reshape(zg_b, (BLOCK_N, GSTEP * 64))
+            zu_exp = tl.reshape(zu_b, (BLOCK_N, GSTEP * 64))
 
-            wg_deq_t = tl.trans((qg_all.to(tl.float32) * sg_exp).to(tl.float16))
-            wu_deq_t = tl.trans((qu_all.to(tl.float32) * su_exp).to(tl.float16))
+            wg_deq_t = tl.trans((qg_all.to(tl.float32) * sg_exp + zg_exp).to(tl.float16))
+            wu_deq_t = tl.trans((qu_all.to(tl.float32) * su_exp + zu_exp).to(tl.float16))
 
-            x_grp_sums = tl.sum(tl.reshape(x_step.to(tl.float32), (16, GSTEP, 64)), axis=2)  # [16, GSTEP]
-            zg_eff_t = tl.trans(zg_raw + 1.5 * sg_raw)  # [GSTEP, BLOCK_N]
-            zu_eff_t = tl.trans(zu_raw + 1.5 * su_raw)
-
-            acc_g += tl.dot(x_step, wg_deq_t) + tl.dot(x_grp_sums.to(tl.float16), zg_eff_t.to(tl.float16))
-            acc_u += tl.dot(x_step, wu_deq_t) + tl.dot(x_grp_sums.to(tl.float16), zu_eff_t.to(tl.float16))
+            acc_g += tl.dot(x_step, wg_deq_t)
+            acc_u += tl.dot(x_step, wu_deq_t)
 
         act_tile = ((acc_g * tl.sigmoid(acc_g)) * acc_u).to(tl.float16)
         slot_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=tok_active, other=0)
@@ -597,12 +599,13 @@ if HAS_TRITON:
                 other=0.0,
             ).to(tl.float32)
 
-            s_exp = tl.reshape(tl.broadcast_to((4.0 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64)), (BLOCK_N, GSTEP * 64))
-            w_deq_t = tl.trans((q_all.to(tl.float32) * s_exp).to(tl.float16))
-            a_grp_sums = tl.sum(tl.reshape(a_step.to(tl.float32), (16, GSTEP, 64)), axis=2)
-            z_eff_t = tl.trans(z_raw + 1.5 * s_raw)
+            s_b = tl.broadcast_to((4.0 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
+            z_b = tl.broadcast_to((z_raw + 1.5 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
+            s_exp = tl.reshape(s_b, (BLOCK_N, GSTEP * 64))
+            z_exp = tl.reshape(z_b, (BLOCK_N, GSTEP * 64))
+            w_deq_t = tl.trans((q_all.to(tl.float32) * s_exp + z_exp).to(tl.float16))
 
-            acc += tl.dot(a_step, w_deq_t) + tl.dot(a_grp_sums.to(tl.float16), z_eff_t.to(tl.float16))
+            acc += tl.dot(a_step, w_deq_t)
 
         weighted = acc * sc_m[:, None]
         if DETERMINISTIC:
@@ -622,9 +625,10 @@ if HAS_TRITON:
 class CudaTwoStreamMoERunner:
     """CUDA-Graph-capturable 2-stream `Hot-4bit Tensor-Core || Cold-2bit 128B-UVA` Zero-Permutation runner."""
 
-    def __init__(self, device: Any = "cuda", max_slots: int = 160) -> None:
+    def __init__(self, device: Any = "cuda", max_slots: int = 160, deterministic: bool = False) -> None:
         self.device = torch.device(device)
         self.max_slots = max_slots
+        self.deterministic = deterministic
         self.cold_stream = torch.cuda.Stream(device=self.device) if (HAS_TORCH and torch.cuda.is_available()) else None
         self.fork_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
         self.join_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
@@ -647,24 +651,45 @@ class CudaTwoStreamMoERunner:
         scores: Any,
         bank: Cuda2Plus2LayerBank,
         *,
-        deterministic: bool = False,
+        deterministic: bool | None = None,
         two_stream_overlap: bool = True,
         block_n: int = 32,
     ) -> Any:
         if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank)
 
+        use_det = self.deterministic if deterministic is None else deterministic
         m_tok, k_dim = x.shape
-        top_k = expert_ids.shape[1]
         if m_tok > 16:
-            raise ValueError(f"Zero-permutation bitmask kernel requires M <= 16, got M={m_tok}")
+            # Tile prefill chunks (`M > 16`) into 16-token Tensor-Core micro-batches
+            outs = [
+                self.forward(
+                    x[s : s + 16],
+                    expert_ids[s : s + 16],
+                    scores[s : s + 16],
+                    bank,
+                    deterministic=use_det,
+                    two_stream_overlap=two_stream_overlap,
+                    block_n=block_n,
+                )
+                for s in range(0, m_tok, 16)
+            ]
+            return torch.cat(outs, dim=0)
+
+        deterministic = use_det
+        top_k = expert_ids.shape[1]
         num_slots = m_tok * top_k
-        max_pow2 = max(16, 1 << (num_slots - 1).bit_length())
+        max_pow2 = 128 if num_slots <= 128 else 256
         u_max = min(num_slots, self.max_slots)
         inter = bank.inter_dim
         num_e = bank.tier_map.shape[0]
         gstep_13 = _select_cold_gstep(k_dim // 64)
         gstep_2 = _select_cold_gstep(inter // 64)
+
+        run_hot = bank.has_hot
+        run_cold = bank.has_cold
+        if not run_hot and not run_cold:
+            return torch.zeros((m_tok, k_dim), device=x.device, dtype=x.dtype)
 
         e_flat = expert_ids.to(torch.int32).contiguous().view(-1)
         sc_flat = scores.contiguous().view(-1)
@@ -675,14 +700,67 @@ class CudaTwoStreamMoERunner:
             hot_out = slot_out
             cold_out = slot_out
         else:
-            hot_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32)
-            cold_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32)
+            hot_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32) if run_hot else None
+            cold_out = torch.zeros((m_tok, k_dim), device=x.device, dtype=torch.float32) if run_cold else None
 
+        use_2s = two_stream_overlap and run_hot and run_cold and (self.cold_stream is not None)
         main_stream = torch.cuda.current_stream(x.device)
-        if two_stream_overlap and self.cold_stream is not None:
-            self.fork_ev.record(main_stream)
-            with torch.cuda.stream(self.cold_stream):
-                self.cold_stream.wait_event(self.fork_ev)
+
+        if run_cold:
+            if use_2s:
+                self.fork_ev.record(main_stream)
+                with torch.cuda.stream(self.cold_stream):
+                    self.cold_stream.wait_event(self.fork_ev)
+                    _build_tier_bitmask_kernel[(1,)](
+                        e_flat,
+                        sc_flat,
+                        bank.tier_map,
+                        self.cold_u_slot,
+                        self.cold_tmask,
+                        self.cold_uslots,
+                        self.cold_uscores,
+                        num_slots,
+                        m_tok,
+                        num_e,
+                        u_max,
+                        top_k,
+                        SELECT_HOT=False,
+                        MAX_SLOTS=max_pow2,
+                    )
+                    _cold2_128b_uva_w13_swiglu_kernel[(u_max, triton.cdiv(inter, block_n))](
+                        x,
+                        self.cold_u_slot,
+                        self.cold_tmask,
+                        self.cold_uslots,
+                        bank.cold_w13,
+                        bank.cold_s13,
+                        bank.cold_z13,
+                        inter_buf,
+                        m_tok,
+                        INTER=inter,
+                        K=k_dim,
+                        BLOCK_N=block_n,
+                        GSTEP=gstep_13,
+                    )
+                    _cold2_128b_uva_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
+                        inter_buf,
+                        self.cold_u_slot,
+                        self.cold_tmask,
+                        self.cold_uslots,
+                        self.cold_uscores,
+                        bank.cold_w2,
+                        bank.cold_s2,
+                        bank.cold_z2,
+                        cold_out,
+                        m_tok,
+                        N=k_dim,
+                        K=inter,
+                        BLOCK_N=block_n,
+                        GSTEP=gstep_2,
+                        DETERMINISTIC=deterministic,
+                    )
+                    self.join_ev.record(self.cold_stream)
+            else:
                 _build_tier_bitmask_kernel[(1,)](
                     e_flat,
                     sc_flat,
@@ -693,10 +771,10 @@ class CudaTwoStreamMoERunner:
                     self.cold_uscores,
                     num_slots,
                     m_tok,
-                    NUM_E=num_e,
+                    num_e,
+                    u_max,
+                    top_k,
                     SELECT_HOT=False,
-                    U_MAX=u_max,
-                    TOP_K=top_k,
                     MAX_SLOTS=max_pow2,
                 )
                 _cold2_128b_uva_w13_swiglu_kernel[(u_max, triton.cdiv(inter, block_n))](
@@ -731,107 +809,168 @@ class CudaTwoStreamMoERunner:
                     GSTEP=gstep_2,
                     DETERMINISTIC=deterministic,
                 )
-                self.join_ev.record(self.cold_stream)
-        else:
+
+        if run_hot:
             _build_tier_bitmask_kernel[(1,)](
                 e_flat,
                 sc_flat,
                 bank.tier_map,
-                self.cold_u_slot,
-                self.cold_tmask,
-                self.cold_uslots,
-                self.cold_uscores,
+                self.hot_u_slot,
+                self.hot_tmask,
+                self.hot_uslots,
+                self.hot_uscores,
                 num_slots,
                 m_tok,
-                NUM_E=num_e,
-                SELECT_HOT=False,
-                U_MAX=u_max,
-                TOP_K=top_k,
+                num_e,
+                u_max,
+                top_k,
+                SELECT_HOT=True,
                 MAX_SLOTS=max_pow2,
             )
-            _cold2_128b_uva_w13_swiglu_kernel[(u_max, triton.cdiv(inter, block_n))](
+            _hot4_tc_w13_swiglu_kernel[(u_max, triton.cdiv(inter, block_n))](
                 x,
-                self.cold_u_slot,
-                self.cold_tmask,
-                self.cold_uslots,
-                bank.cold_w13,
-                bank.cold_s13,
-                bank.cold_z13,
+                self.hot_u_slot,
+                self.hot_tmask,
+                self.hot_uslots,
+                bank.hot_w13,
+                bank.hot_s13,
+                bank.hot_z13,
                 inter_buf,
                 m_tok,
                 INTER=inter,
                 K=k_dim,
                 BLOCK_N=block_n,
-                GSTEP=gstep_13,
             )
-            _cold2_128b_uva_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
+            _hot4_tc_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
                 inter_buf,
-                self.cold_u_slot,
-                self.cold_tmask,
-                self.cold_uslots,
-                self.cold_uscores,
-                bank.cold_w2,
-                bank.cold_s2,
-                bank.cold_z2,
-                cold_out,
+                self.hot_u_slot,
+                self.hot_tmask,
+                self.hot_uslots,
+                self.hot_uscores,
+                bank.hot_w2,
+                bank.hot_s2,
+                bank.hot_z2,
+                hot_out,
                 m_tok,
                 N=k_dim,
                 K=inter,
                 BLOCK_N=block_n,
-                GSTEP=gstep_2,
                 DETERMINISTIC=deterministic,
             )
 
-        _build_tier_bitmask_kernel[(1,)](
-            e_flat,
-            sc_flat,
-            bank.tier_map,
-            self.hot_u_slot,
-            self.hot_tmask,
-            self.hot_uslots,
-            self.hot_uscores,
-            num_slots,
-            m_tok,
-            NUM_E=num_e,
-            SELECT_HOT=True,
-            U_MAX=u_max,
-            TOP_K=top_k,
-            MAX_SLOTS=max_pow2,
-        )
-        _hot4_tc_w13_swiglu_kernel[(u_max, triton.cdiv(inter, block_n))](
-            x,
-            self.hot_u_slot,
-            self.hot_tmask,
-            self.hot_uslots,
-            bank.hot_w13,
-            bank.hot_s13,
-            bank.hot_z13,
-            inter_buf,
-            m_tok,
-            INTER=inter,
-            K=k_dim,
-            BLOCK_N=block_n,
-        )
-        _hot4_tc_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
-            inter_buf,
-            self.hot_u_slot,
-            self.hot_tmask,
-            self.hot_uslots,
-            self.hot_uscores,
-            bank.hot_w2,
-            bank.hot_s2,
-            bank.hot_z2,
-            hot_out,
-            m_tok,
-            N=k_dim,
-            K=inter,
-            BLOCK_N=block_n,
-            DETERMINISTIC=deterministic,
-        )
-
-        if two_stream_overlap and self.cold_stream is not None:
+        if use_2s:
             main_stream.wait_event(self.join_ev)
 
         if deterministic:
             return slot_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
-        return (hot_out + cold_out).to(x.dtype)
+        if run_hot and run_cold:
+            assert hot_out is not None and cold_out is not None
+            return (hot_out + cold_out).to(x.dtype)
+        if run_hot:
+            assert hot_out is not None
+            return hot_out.to(x.dtype)
+        assert cold_out is not None
+        return cold_out.to(x.dtype)
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _gdn_recurrent_scan_triton_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        alphas_ptr,
+        betas_ptr,
+        state_in_ptr,
+        y_out_ptr,
+        state_out_ptr,
+        ring_out_ptr,
+        T_len,
+        H: tl.constexpr,
+        DK: tl.constexpr,
+        DV: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SAVE_RING: tl.constexpr,
+    ):
+        pid_v = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        offs_v = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_v = offs_v < DV
+        mask_k = offs_k < DK
+        mask_vk = mask_v[:, None] & mask_k[None, :]
+
+        st_base = (pid_h * DV + offs_v[:, None]) * DK + offs_k[None, :]
+        st = tl.load(state_in_ptr + st_base, mask=mask_vk, other=0.0).to(tl.float32)
+
+        for t in range(T_len):
+            th = t * H + pid_h
+            alpha = tl.load(alphas_ptr + th).to(tl.float32)
+            beta = tl.load(betas_ptr + th).to(tl.float32)
+            kt = tl.load(k_ptr + th * DK + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+            qt = tl.load(q_ptr + th * DK + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+            vt = tl.load(v_ptr + th * DV + offs_v, mask=mask_v, other=0.0).to(tl.float32)
+
+            st = st * alpha
+            pred = tl.sum(st * kt[None, :], axis=1)
+            delta = beta * (vt - pred)
+            st = st + delta[:, None] * kt[None, :]
+            ot = tl.sum(st * qt[None, :], axis=1)
+
+            tl.store(y_out_ptr + th * DV + offs_v, ot, mask=mask_v)
+            if SAVE_RING:
+                ring_off = ((th * DV + offs_v[:, None]) * DK) + offs_k[None, :]
+                tl.store(ring_out_ptr + ring_off, st, mask=mask_vk)
+
+        tl.store(state_out_ptr + st_base, st, mask=mask_vk)
+
+
+def triton_gdn_recurrent_scan(
+    q_norm: Any,
+    k_norm: Any,
+    v_all: Any,
+    alphas: Any,
+    betas: Any,
+    state_in: Any,
+    *,
+    save_ring: bool = False,
+) -> tuple[Any, Any, Any | None]:
+    """Single-launch SRAM-resident CUDA Triton `GatedDeltaNet` scan (100% CUDA-Graph safe)."""
+    t_len, num_h, dk = int(q_norm.shape[0]), int(q_norm.shape[1]), int(q_norm.shape[2])
+    dv = int(v_all.shape[2])
+    q_c = q_norm.contiguous()
+    k_c = k_norm.contiguous()
+    v_c = v_all.contiguous()
+    a_c = alphas.reshape(t_len, num_h).contiguous()
+    b_c = betas.reshape(t_len, num_h).contiguous()
+    st_c = state_in.contiguous()
+
+    y_out = torch.empty((t_len, num_h, dv), device=q_c.device, dtype=torch.float32)
+    st_out = torch.empty_like(st_c)
+    ring_out = torch.empty((t_len, num_h, dv, dk), device=q_c.device, dtype=torch.float32) if save_ring else st_out
+
+    block_v = min(32, triton.next_power_of_2(dv))
+    block_k = triton.next_power_of_2(dk)
+    grid = (triton.cdiv(dv, block_v), num_h)
+    _gdn_recurrent_scan_triton_kernel[grid](
+        q_c,
+        k_c,
+        v_c,
+        a_c,
+        b_c,
+        st_c,
+        y_out,
+        st_out,
+        ring_out,
+        t_len,
+        H=num_h,
+        DK=dk,
+        DV=dv,
+        BLOCK_V=block_v,
+        BLOCK_K=block_k,
+        SAVE_RING=save_ring,
+    )
+    return y_out, st_out, (ring_out if save_ring else None)

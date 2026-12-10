@@ -17,7 +17,13 @@ from zeromoe.models.registry import HybridMoEModel
 from zeromoe.serve.mcp_stdio import run_mcp_stdio_loop
 from zeromoe.serve.raw_http import build_engine_status, serve_http
 from zeromoe.serve.tokenizer_jinja import SlabTokenizer
-from zeromoe.slab_format import ExpertRecordLayout, ZMoeManifest, convert_hf_checkpoint_to_zmoe, pull_and_build_hf_slab
+from zeromoe.slab_format import (
+    ExpertRecordLayout,
+    ZMoeManifest,
+    _fast_copy_slab_dir,
+    convert_hf_checkpoint_to_zmoe,
+    pull_and_build_hf_slab,
+)
 from zeromoe.speculate.cascade_engine import CascadedSpecEngine
 
 if HAS_MLX:
@@ -102,19 +108,33 @@ def cmd_plan(args: argparse.Namespace) -> int:
 def cmd_pull(args: argparse.Namespace) -> int:
     src = Path(args.source)
     out = Path(args.output) if args.output else Path(f"{src.name}.zmoe")
+    cdir = Path(args.cache_dir) if args.cache_dir else None
     if src.exists() and src.is_dir():
-        manifest = convert_hf_checkpoint_to_zmoe(
-            src,
-            out,
-            delete_shards_after_pack=not args.keep_shards and args.delete_local_shards,
-        )
+        cached_slab = (cdir / f"{src.name}.zmoe") if cdir is not None else None
+        if cached_slab is not None and (cached_slab / "manifest.json").exists():
+            _fast_copy_slab_dir(cached_slab, out)
+            manifest = ZMoeManifest.load(out)
+            status = "staged_from_cache"
+        else:
+            manifest = convert_hf_checkpoint_to_zmoe(
+                src,
+                out,
+                delete_shards_after_pack=not args.keep_shards and args.delete_local_shards,
+                hi_only=args.hi_only,
+            )
+            if cached_slab is not None:
+                _fast_copy_slab_dir(out, cached_slab)
+            status = "converted"
     else:
         manifest = pull_and_build_hf_slab(
             args.source,
             out,
             delete_shards_after_pack=not args.keep_shards,
+            cache_dir=cdir,
+            hi_only=args.hi_only,
         )
-    print(json.dumps({"status": "converted", "slab_dir": str(out), "manifest": asdict(manifest)}, indent=2))
+        status = "ready"
+    print(json.dumps({"status": status, "slab_dir": str(out), "manifest": asdict(manifest)}, indent=2))
     return 0
 
 
@@ -232,8 +252,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull = sub.add_parser("pull", help="Convert HuggingFace repo or local checkpoint into .zmoe 2+2 slab")
     p_pull.add_argument("source", help="HuggingFace repo_id or local checkpoint path")
     p_pull.add_argument("-o", "--output", default=None, help="Target .zmoe output path")
+    p_pull.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Persistent .zmoe cache dir (e.g. /content/drive/MyDrive/zmoe_cache) for 16 MiB sequential staging",
+    )
     p_pull.add_argument("--keep-shards", action="store_true", help="Do not delete downloaded staging shards")
     p_pull.add_argument("--delete-local-shards", action="store_true", help="Delete local source shards after packing")
+    p_pull.add_argument(
+        "--hi-only",
+        action="store_true",
+        help="Pack only 2.50-b/w experts_hi.bin (0-byte experts_lo.bin) to fit 200B-400B giants in half the SSD space",
+    )
     p_pull.set_defaults(func=cmd_pull)
 
     p_chat = sub.add_parser("chat", help="Run single-prompt or interactive CLI session")

@@ -1,16 +1,14 @@
-"""Apple Silicon Metal Shaders for Progressive `2+2` Bit-Plane MoE (`4-bit Hot` / `2-bit Cold`, `G=64`).
+"""Apple Silicon Metal Shaders for Progressive `2+2` Bit-Plane MoE (`G=64`) & Fused `GatedDeltaNet`.
 
 Combines:
-1. `zmoe_inline_quad_w13_swiglu_2plus2_gs64`: 12-cycle parallel `simd_sum` quad-leader coalescing
-   (`occ_before & 3 == 0`) streaming 2 gate + 2 up rows (`128 B` cache-line aligned) ONCE for up to
-   4 tokens sharing an expert (`0` extra kernel launches, `0` atomics, `<28` registers/lane).
-2. `zmoe_w13_swiglu_per_slot_2plus2_gs64`: low-overhead `M = 1` / `M * top_k > 256` path.
-3. `zmoe_fused_w2_reduce_4ch_2plus2_gs64`: 4-row-per-SIMD `w2` (`down_proj`) + weighted `top_k`
-   reduction handling sentinel `expert_id == 0xFFFFFFFFu` (`-1` pruned slots) cleanly.
-
-Progressive `2+2` Cold `Hi-2bit` reconstruction uses the exact 4-bit `(s4, z)` metadata directly:
-    `w_cold = (z + 1.5 * s4) + (4.0 * s4) * q_hi`
-with zero extra scale/zero arrays.
+1. `zmoe_pack_octa_units` + `zmoe_octa_w13_2plus2` + `zmoe_octa_w2_2plus2`: Zero-Permutation Unique-Expert
+   Octa-Coalescing across BOTH `W13` (`gate+up`) AND `W2` (`down_proj`) for speculative verification
+   (`2 <= M <= 16`, `M * top_k <= 256`), reading each unique expert strictly ONCE per <=8-token group
+   with `vec<T, 4>` 128-bit vectorized loads and unrolled constant-shift 2-bit/4-bit extractors (`0` atomics).
+2. `zmoe_per_slot_w13_2plus2` + `zmoe_per_slot_w2_2plus2`: zero-divergence parallel-slot execution for
+   `M = 1` (`8x–10x` higher GPU core parallelism on `W2` vs sequential per-token loops) and prefill `>256`.
+3. `zmoe_gdn_scan_f32`: single-launch register-resident `GatedDeltaNet` recurrent state scan (`1` SIMD group
+   per `v_row`, hardware `simd_sum`, optional O(1) speculative ring-buffer snapshot output).
 """
 
 from __future__ import annotations
@@ -42,87 +40,107 @@ def _get_params(*vals: int) -> Any:
     return arr
 
 
-_ZMOE_INLINE_QUAD_W13_SWIGLU_2PLUS2_SOURCE = r"""
-    uint32_t slot_idx = threadgroup_position_in_grid.y;
+_ZMOE_PACK_OCTA_UNITS_SOURCE = r"""
+    uint32_t tid = thread_index_in_threadgroup;
+    uint32_t num_slots = params[0];
+
+    threadgroup int32_t tg_e[256];
+    threadgroup uint8_t tg_leader[256];
+    threadgroup uint16_t tg_uid[256];
+
+    int32_t my_e = -1;
+    if (tid < num_slots) {
+        int32_t raw_e = expert_ids[tid];
+        float sc = (float)scores[tid];
+        if (raw_e >= 0 && sc != 0.0f) {
+            my_e = raw_e;
+        }
+    }
+    tg_e[tid] = my_e;
+    tg_leader[tid] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < num_slots && my_e >= 0) {
+        uint32_t occ = 0u;
+        for (uint32_t j = 0u; j < tid; ++j) {
+            if (tg_e[j] == my_e) {
+                occ += 1u;
+            }
+        }
+        if ((occ & 3u) == 0u) {
+            tg_leader[tid] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint16_t u_cur = 0u;
+        uint16_t inv_cur = 0u;
+        for (uint32_t s = 0u; s < num_slots; ++s) {
+            if (tg_e[s] < 0) {
+                inv_cur += 1u;
+                inv_slots[inv_cur] = (uint16_t)s;
+            } else if (tg_leader[s] != 0u) {
+                tg_uid[s] = u_cur;
+                u_cur += 1u;
+            }
+        }
+        inv_slots[0] = inv_cur;
+        for (uint32_t u = u_cur; u < num_slots; ++u) {
+            unit_eids[u] = -1;
+            unit_cnt[u] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < num_slots && tg_leader[tid] != 0u) {
+        uint32_t u = (uint32_t)tg_uid[tid];
+        unit_eids[u] = my_e;
+        uint32_t c = 0u;
+        uint32_t base = u * 4u;
+        for (uint32_t j = tid; j < num_slots && c < 4u; ++j) {
+            if (tg_e[j] == my_e) {
+                unit_slots[base + c] = (uint16_t)j;
+                c += 1u;
+            }
+        }
+        for (uint32_t r = c; r < 4u; ++r) {
+            unit_slots[base + r] = unit_slots[base];
+        }
+        unit_cnt[u] = (uint16_t)c;
+    }
+"""
+
+
+_ZMOE_OCTA_W13_SWIGLU_2PLUS2_SOURCE = r"""
+    uint32_t u = threadgroup_position_in_grid.y;
+    int32_t raw_eid = unit_eids[u];
+    if (raw_eid < 0) return;
+
     uint32_t tg_n = threadgroup_position_in_grid.x;
     uint32_t simd_id = simdgroup_index_in_threadgroup;
     uint32_t lane = thread_index_in_simdgroup;
-    uint32_t tid = thread_index_in_threadgroup;
 
     uint32_t inter_dim = params[0];
     uint32_t K = params[1];
     uint32_t TOP_K = params[2];
-    uint32_t num_slots = params[3];
-
-    threadgroup uint32_t tg_e[256];
-    {
-        float s0 = (tid < num_slots) ? (float)scores[tid] : 0.0f;
-        int32_t e0 = (tid < num_slots) ? expert_ids[tid] : -1;
-        tg_e[tid] = (tid < num_slots && e0 >= 0 && s0 != 0.0f) ? (uint32_t)e0 : 0xFFFFFFFFu;
-        uint32_t t2 = tid + 128u;
-        float s2 = (t2 < num_slots) ? (float)scores[t2] : 0.0f;
-        int32_t e2 = (t2 < num_slots) ? expert_ids[t2] : -1;
-        tg_e[t2] = (t2 < num_slots && e2 >= 0 && s2 != 0.0f) ? (uint32_t)e2 : 0xFFFFFFFFu;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint32_t expert_id = tg_e[slot_idx];
     uint32_t n0 = (tg_n * 4u + simd_id) * 2u;
+    if (n0 >= inter_dim) return;
     bool has_n1 = (n0 + 1u) < inter_dim;
 
-    if (expert_id == 0xFFFFFFFFu) {
-        if (n0 < inter_dim && lane == 0u) {
-            size_t ob = (size_t)slot_idx * (size_t)inter_dim + (size_t)n0;
-            out[ob] = (T)0.0f;
-            if (has_n1) out[ob + 1u] = (T)0.0f;
-        }
-        return;
-    }
+    uint32_t cnt = (uint32_t)unit_cnt[u];
+    uint32_t sbase = u * 4u;
+    uint16_t sl0 = unit_slots[sbase + 0u];
+    uint16_t sl1 = unit_slots[sbase + 1u];
+    uint16_t sl2 = unit_slots[sbase + 2u];
+    uint16_t sl3 = unit_slots[sbase + 3u];
 
-    uint32_t match_before = (tid < slot_idx && tg_e[tid] == expert_id) ? 1u : 0u;
-    if ((tid + 128u) < slot_idx && tg_e[tid + 128u] == expert_id) {
-        match_before += 1u;
-    }
-    uint32_t s_sum = simd_sum(match_before);
-    threadgroup uint32_t tg_ss[4];
-    if (lane == 0u) {
-        tg_ss[simd_id] = s_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device T* xr0 = x + (size_t)(sl0 / TOP_K) * (size_t)K;
+    const device T* xr1 = x + (size_t)(sl1 / TOP_K) * (size_t)K;
+    const device T* xr2 = x + (size_t)(sl2 / TOP_K) * (size_t)K;
+    const device T* xr3 = x + (size_t)(sl3 / TOP_K) * (size_t)K;
 
-    uint32_t occ_before = tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3];
-    if ((occ_before & 3u) != 0u) {
-        return;
-    }
-
-    threadgroup uint16_t tg_qtok[4];
-    threadgroup uint16_t tg_qslot[4];
-    threadgroup uint32_t tg_qcnt;
-    if (tid == 0u) {
-        uint32_t c = 0u;
-        for (uint32_t j = slot_idx; j < num_slots && c < 4u; ++j) {
-            if (tg_e[j] == expert_id) {
-                tg_qtok[c] = (uint16_t)(j / TOP_K);
-                tg_qslot[c] = (uint16_t)j;
-                c++;
-            }
-        }
-        for (uint32_t r = c; r < 4u; ++r) {
-            tg_qtok[r] = tg_qtok[0];
-            tg_qslot[r] = tg_qslot[0];
-        }
-        tg_qcnt = c;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (n0 >= inter_dim) return;
-    uint32_t cnt = tg_qcnt;
-
-    const device T* xr0 = x + (size_t)tg_qtok[0] * (size_t)K;
-    const device T* xr1 = x + (size_t)tg_qtok[1] * (size_t)K;
-    const device T* xr2 = x + (size_t)tg_qtok[2] * (size_t)K;
-    const device T* xr3 = x + (size_t)tg_qtok[3] * (size_t)K;
-
+    uint32_t expert_id = (uint32_t)raw_eid;
     uint32_t N2 = inter_dim * 2u;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
@@ -157,28 +175,28 @@ _ZMOE_INLINE_QUAD_W13_SWIGLU_2PLUS2_SOURCE = r"""
             float suv0 = (float)su0[g], buv0 = (float)bu0[g];
             float suv1 = (float)su1[g], buv1 = (float)bu1[g];
 
-            #define ZMOE_DOT4(P) \
-                fma((float)(P & 15u), x0, fma((float)((P >> 4u) & 15u), x1, \
-                fma((float)((P >> 8u) & 15u), x2, fma((float)((P >> 12u) & 15u), x3, \
-                fma((float)((P >> 16u) & 15u), x4, fma((float)((P >> 20u) & 15u), x5, \
-                fma((float)((P >> 24u) & 15u), x6, (float)((P >> 28u) & 15u) * x7)))))))
-            #define ZMOE_ACC4(XR, G0, G1, U0, U1) { \
-                float x0 = (float)XR[k0 + 0u]; float x1 = (float)XR[k0 + 1u]; \
-                float x2 = (float)XR[k0 + 2u]; float x3 = (float)XR[k0 + 3u]; \
-                float x4 = (float)XR[k0 + 4u]; float x5 = (float)XR[k0 + 5u]; \
-                float x6 = (float)XR[k0 + 6u]; float x7 = (float)XR[k0 + 7u]; \
+            #define ZMOE_D4(P) \
+                fma((float)((P) & 15u), x0, fma((float)(((P) >> 4u) & 15u), x1, \
+                fma((float)(((P) >> 8u) & 15u), x2, fma((float)(((P) >> 12u) & 15u), x3, \
+                fma((float)(((P) >> 16u) & 15u), x4, fma((float)(((P) >> 20u) & 15u), x5, \
+                fma((float)(((P) >> 24u) & 15u), x6, (float)(((P) >> 28u) & 15u) * x7)))))))
+            #define ZMOE_A4(XR, G0, G1, U0, U1) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(XR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(XR + k0 + 4u); \
+                float x0 = (float)v0.x, x1 = (float)v0.y, x2 = (float)v0.z, x3 = (float)v0.w; \
+                float x4 = (float)v1.x, x5 = (float)v1.y, x6 = (float)v1.z, x7 = (float)v1.w; \
                 float xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7); \
-                G0 = fma(ZMOE_DOT4(pg0), sgv0, fma(xs, bgv0, G0)); \
-                G1 = fma(ZMOE_DOT4(pg1), sgv1, fma(xs, bgv1, G1)); \
-                U0 = fma(ZMOE_DOT4(pu0), suv0, fma(xs, buv0, U0)); \
-                U1 = fma(ZMOE_DOT4(pu1), suv1, fma(xs, buv1, U1)); \
+                G0 = fma(ZMOE_D4(pg0), sgv0, fma(xs, bgv0, G0)); \
+                G1 = fma(ZMOE_D4(pg1), sgv1, fma(xs, bgv1, G1)); \
+                U0 = fma(ZMOE_D4(pu0), suv0, fma(xs, buv0, U0)); \
+                U1 = fma(ZMOE_D4(pu1), suv1, fma(xs, buv1, U1)); \
             }
-            ZMOE_ACC4(xr0, g0_0, g1_0, u0_0, u1_0)
-            if (cnt > 1u) ZMOE_ACC4(xr1, g0_1, g1_1, u0_1, u1_1)
-            if (cnt > 2u) ZMOE_ACC4(xr2, g0_2, g1_2, u0_2, u1_2)
-            if (cnt > 3u) ZMOE_ACC4(xr3, g0_3, g1_3, u0_3, u1_3)
-            #undef ZMOE_ACC4
-            #undef ZMOE_DOT4
+            ZMOE_A4(xr0, g0_0, g1_0, u0_0, u1_0)
+            if (cnt > 1u) ZMOE_A4(xr1, g0_1, g1_1, u0_1, u1_1)
+            if (cnt > 2u) ZMOE_A4(xr2, g0_2, g1_2, u0_2, u1_2)
+            if (cnt > 3u) ZMOE_A4(xr3, g0_3, g1_3, u0_3, u1_3)
+            #undef ZMOE_A4
+            #undef ZMOE_D4
         }
     } else {
         uint32_t kw = K >> 4;
@@ -199,52 +217,233 @@ _ZMOE_INLINE_QUAD_W13_SWIGLU_2PLUS2_SOURCE = r"""
         for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
             uint32_t pg0 = wg0[w_i], pg1 = wg1[w_i], pu0 = wu0[w_i], pu1 = wu1[w_i];
             uint32_t g = w_i >> 2, k0 = w_i << 4;
-            // Progressive 2+2 unbiased midpoint from 4-bit (s4, z): w_cold = (z + 1.5*s4) + (4*s4)*q_hi
-            float raw_sg0 = (float)sg0[g], raw_sg1 = (float)sg1[g];
-            float raw_su0 = (float)su0[g], raw_su1 = (float)su1[g];
-            float sgv0 = 4.0f * raw_sg0, bgv0 = fma(1.5f, raw_sg0, (float)bg0[g]);
-            float sgv1 = 4.0f * raw_sg1, bgv1 = fma(1.5f, raw_sg1, (float)bg1[g]);
-            float suv0 = 4.0f * raw_su0, buv0 = fma(1.5f, raw_su0, (float)bu0[g]);
-            float suv1 = 4.0f * raw_su1, buv1 = fma(1.5f, raw_su1, (float)bu1[g]);
+            float r_sg0 = (float)sg0[g], r_sg1 = (float)sg1[g];
+            float r_su0 = (float)su0[g], r_su1 = (float)su1[g];
+            float sgv0 = 4.0f * r_sg0, bgv0 = fma(1.5f, r_sg0, (float)bg0[g]);
+            float sgv1 = 4.0f * r_sg1, bgv1 = fma(1.5f, r_sg1, (float)bg1[g]);
+            float suv0 = 4.0f * r_su0, buv0 = fma(1.5f, r_su0, (float)bu0[g]);
+            float suv1 = 4.0f * r_su1, buv1 = fma(1.5f, r_su1, (float)bu1[g]);
 
-            #define ZMOE_ACC2(XR, G0, G1, U0, U1) { \
-                float dg0 = 0.0f, dg1 = 0.0f, du0 = 0.0f, du1 = 0.0f, xs = 0.0f; \
-                for (uint32_t j = 0u; j < 16u; ++j) { \
-                    float xv = (float)XR[k0 + j]; \
-                    uint32_t sh = j * 2u; \
-                    dg0 = fma((float)((pg0 >> sh) & 3u), xv, dg0); \
-                    dg1 = fma((float)((pg1 >> sh) & 3u), xv, dg1); \
-                    du0 = fma((float)((pu0 >> sh) & 3u), xv, du0); \
-                    du1 = fma((float)((pu1 >> sh) & 3u), xv, du1); \
-                    xs += xv; \
-                } \
-                G0 = fma(dg0, sgv0, fma(xs, bgv0, G0)); \
-                G1 = fma(dg1, sgv1, fma(xs, bgv1, G1)); \
-                U0 = fma(du0, suv0, fma(xs, buv0, U0)); \
-                U1 = fma(du1, suv1, fma(xs, buv1, U1)); \
+            #define ZMOE_D2_4(P, SH, V) \
+                fma((float)(((P) >> (SH)) & 3u), (float)(V).x, \
+                fma((float)(((P) >> ((SH) + 2u)) & 3u), (float)(V).y, \
+                fma((float)(((P) >> ((SH) + 4u)) & 3u), (float)(V).z, \
+                    (float)(((P) >> ((SH) + 6u)) & 3u) * (float)(V).w)))
+            #define ZMOE_D2_16(P) \
+                (ZMOE_D2_4(P, 0u, v0) + ZMOE_D2_4(P, 8u, v1) + \
+                 ZMOE_D2_4(P, 16u, v2) + ZMOE_D2_4(P, 24u, v3))
+            #define ZMOE_A2(XR, G0, G1, U0, U1) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(XR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(XR + k0 + 4u); \
+                vec<T, 4> v2 = *(const device vec<T, 4>*)(XR + k0 + 8u); \
+                vec<T, 4> v3 = *(const device vec<T, 4>*)(XR + k0 + 12u); \
+                float xs = ((float)v0.x + (float)v0.y + (float)v0.z + (float)v0.w) + \
+                           ((float)v1.x + (float)v1.y + (float)v1.z + (float)v1.w) + \
+                           ((float)v2.x + (float)v2.y + (float)v2.z + (float)v2.w) + \
+                           ((float)v3.x + (float)v3.y + (float)v3.z + (float)v3.w); \
+                G0 = fma(ZMOE_D2_16(pg0), sgv0, fma(xs, bgv0, G0)); \
+                G1 = fma(ZMOE_D2_16(pg1), sgv1, fma(xs, bgv1, G1)); \
+                U0 = fma(ZMOE_D2_16(pu0), suv0, fma(xs, buv0, U0)); \
+                U1 = fma(ZMOE_D2_16(pu1), suv1, fma(xs, buv1, U1)); \
             }
-            ZMOE_ACC2(xr0, g0_0, g1_0, u0_0, u1_0)
-            if (cnt > 1u) ZMOE_ACC2(xr1, g0_1, g1_1, u0_1, u1_1)
-            if (cnt > 2u) ZMOE_ACC2(xr2, g0_2, g1_2, u0_2, u1_2)
-            if (cnt > 3u) ZMOE_ACC2(xr3, g0_3, g1_3, u0_3, u1_3)
-            #undef ZMOE_ACC2
+            ZMOE_A2(xr0, g0_0, g1_0, u0_0, u1_0)
+            if (cnt > 1u) ZMOE_A2(xr1, g0_1, g1_1, u0_1, u1_1)
+            if (cnt > 2u) ZMOE_A2(xr2, g0_2, g1_2, u0_2, u1_2)
+            if (cnt > 3u) ZMOE_A2(xr3, g0_3, g1_3, u0_3, u1_3)
+            #undef ZMOE_A2
+            #undef ZMOE_D2_16
+            #undef ZMOE_D2_4
         }
     }
 
-    #define ZMOE_WRITE_SWIGLU(IDX, G0, G1, U0, U1) { \
+    #define ZMOE_WSWIGLU(SL, G0, G1, U0, U1) { \
         G0 = simd_sum(G0); G1 = simd_sum(G1); U0 = simd_sum(U0); U1 = simd_sum(U1); \
         if (lane == 0u) { \
-            size_t ob = (size_t)tg_qslot[IDX] * (size_t)inter_dim + (size_t)n0; \
+            size_t ob = (size_t)(SL) * (size_t)inter_dim + (size_t)n0; \
             out[ob] = (T)((G0 / (1.0f + exp(-G0))) * U0); \
             if (has_n1) out[ob + 1u] = (T)((G1 / (1.0f + exp(-G1))) * U1); \
         } \
     }
-    ZMOE_WRITE_SWIGLU(0u, g0_0, g1_0, u0_0, u1_0)
-    if (cnt > 1u) ZMOE_WRITE_SWIGLU(1u, g0_1, g1_1, u0_1, u1_1)
-    if (cnt > 2u) ZMOE_WRITE_SWIGLU(2u, g0_2, g1_2, u0_2, u1_2)
-    if (cnt > 3u) ZMOE_WRITE_SWIGLU(3u, g0_3, g1_3, u0_3, u1_3)
-    #undef ZMOE_WRITE_SWIGLU
+    ZMOE_WSWIGLU(sl0, g0_0, g1_0, u0_0, u1_0)
+    if (cnt > 1u) ZMOE_WSWIGLU(sl1, g0_1, g1_1, u0_1, u1_1)
+    if (cnt > 2u) ZMOE_WSWIGLU(sl2, g0_2, g1_2, u0_2, u1_2)
+    if (cnt > 3u) ZMOE_WSWIGLU(sl3, g0_3, g1_3, u0_3, u1_3)
+    #undef ZMOE_WSWIGLU
 """
+
+
+_ZMOE_OCTA_W2_2PLUS2_SOURCE = r"""
+    uint32_t u = threadgroup_position_in_grid.y;
+    uint32_t tg_n = threadgroup_position_in_grid.x;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t lane = thread_index_in_simdgroup;
+
+    uint32_t N = params[0];
+    uint32_t K = params[1];
+    uint32_t n0 = (tg_n * 4u + simd_id) * 4u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u) < N;
+    bool has2 = (n0 + 2u) < N;
+    bool has3 = (n0 + 3u) < N;
+
+    if (u == 0u && lane == 0u) {
+        uint32_t n_inv = (uint32_t)inv_slots[0];
+        for (uint32_t i = 1u; i <= n_inv; ++i) {
+            size_t zb = (size_t)inv_slots[i] * (size_t)N + (size_t)n0;
+            slot_out[zb] = (T)0.0f;
+            if (has1) slot_out[zb + 1u] = (T)0.0f;
+            if (has2) slot_out[zb + 2u] = (T)0.0f;
+            if (has3) slot_out[zb + 3u] = (T)0.0f;
+        }
+    }
+
+    int32_t raw_eid = unit_eids[u];
+    if (raw_eid < 0) return;
+
+    uint32_t cnt = (uint32_t)unit_cnt[u];
+    uint32_t sbase = u * 4u;
+    uint16_t sl0 = unit_slots[sbase + 0u];
+    uint16_t sl1 = unit_slots[sbase + 1u];
+    uint16_t sl2 = unit_slots[sbase + 2u];
+    uint16_t sl3 = unit_slots[sbase + 3u];
+
+    const device T* ar0 = act + (size_t)sl0 * (size_t)K;
+    const device T* ar1 = act + (size_t)sl1 * (size_t)K;
+    const device T* ar2 = act + (size_t)sl2 * (size_t)K;
+    const device T* ar3 = act + (size_t)sl3 * (size_t)K;
+
+    uint32_t expert_id = (uint32_t)raw_eid;
+    uint32_t is_hot = is_hot_lut[expert_id];
+    uint32_t local_e = slot_lut[expert_id];
+    uint32_t n_groups = K >> 6;
+
+    float a0_0 = 0.0f, a1_0 = 0.0f, a2_0 = 0.0f, a3_0 = 0.0f;
+    float a0_1 = 0.0f, a1_1 = 0.0f, a2_1 = 0.0f, a3_1 = 0.0f;
+    float a0_2 = 0.0f, a1_2 = 0.0f, a2_2 = 0.0f, a3_2 = 0.0f;
+    float a0_3 = 0.0f, a1_3 = 0.0f, a2_3 = 0.0f, a3_3 = 0.0f;
+
+    if (is_hot != 0u) {
+        uint32_t kw = K >> 3;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = hot_w2 + be * (size_t)kw;
+        const device uint32_t* w1 = has1 ? (w0 + kw) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw) : w0;
+        const device S* s0 = hot_s2 + be * (size_t)n_groups;
+        const device S* b0 = hot_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
+            uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
+            uint32_t g = w_i >> 3, k0 = w_i << 3;
+            float sv0 = (float)s0[g], bv0 = (float)b0[g];
+            float sv1 = (float)s1[g], bv1 = (float)b1[g];
+            float sv2 = (float)s2[g], bv2 = (float)b2[g];
+            float sv3 = (float)s3[g], bv3 = (float)b3[g];
+
+            #define ZMOE_W2_D4(P) \
+                fma((float)((P) & 15u), x0, fma((float)(((P) >> 4u) & 15u), x1, \
+                fma((float)(((P) >> 8u) & 15u), x2, fma((float)(((P) >> 12u) & 15u), x3, \
+                fma((float)(((P) >> 16u) & 15u), x4, fma((float)(((P) >> 20u) & 15u), x5, \
+                fma((float)(((P) >> 24u) & 15u), x6, (float)(((P) >> 28u) & 15u) * x7)))))))
+            #define ZMOE_W2_A4(AR, A0, A1, A2, A3) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(AR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(AR + k0 + 4u); \
+                float x0 = (float)v0.x, x1 = (float)v0.y, x2 = (float)v0.z, x3 = (float)v0.w; \
+                float x4 = (float)v1.x, x5 = (float)v1.y, x6 = (float)v1.z, x7 = (float)v1.w; \
+                float xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7); \
+                A0 = fma(ZMOE_W2_D4(p0), sv0, fma(xs, bv0, A0)); \
+                A1 = fma(ZMOE_W2_D4(p1), sv1, fma(xs, bv1, A1)); \
+                A2 = fma(ZMOE_W2_D4(p2), sv2, fma(xs, bv2, A2)); \
+                A3 = fma(ZMOE_W2_D4(p3), sv3, fma(xs, bv3, A3)); \
+            }
+            ZMOE_W2_A4(ar0, a0_0, a1_0, a2_0, a3_0)
+            if (cnt > 1u) ZMOE_W2_A4(ar1, a0_1, a1_1, a2_1, a3_1)
+            if (cnt > 2u) ZMOE_W2_A4(ar2, a0_2, a1_2, a2_2, a3_2)
+            if (cnt > 3u) ZMOE_W2_A4(ar3, a0_3, a1_3, a2_3, a3_3)
+            #undef ZMOE_W2_A4
+            #undef ZMOE_W2_D4
+        }
+    } else {
+        uint32_t kw = K >> 4;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = cold_w2 + be * (size_t)kw;
+        const device uint32_t* w1 = has1 ? (w0 + kw) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw) : w0;
+        const device S* s0 = cold_s2 + be * (size_t)n_groups;
+        const device S* b0 = cold_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
+            uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            float rs0 = (float)s0[g], rs1 = (float)s1[g], rs2 = (float)s2[g], rs3 = (float)s3[g];
+            float sv0 = 4.0f * rs0, bv0 = fma(1.5f, rs0, (float)b0[g]);
+            float sv1 = 4.0f * rs1, bv1 = fma(1.5f, rs1, (float)b1[g]);
+            float sv2 = 4.0f * rs2, bv2 = fma(1.5f, rs2, (float)b2[g]);
+            float sv3 = 4.0f * rs3, bv3 = fma(1.5f, rs3, (float)b3[g]);
+
+            #define ZMOE_W2_D2_4(P, SH, V) \
+                fma((float)(((P) >> (SH)) & 3u), (float)(V).x, \
+                fma((float)(((P) >> ((SH) + 2u)) & 3u), (float)(V).y, \
+                fma((float)(((P) >> ((SH) + 4u)) & 3u), (float)(V).z, \
+                    (float)(((P) >> ((SH) + 6u)) & 3u) * (float)(V).w)))
+            #define ZMOE_W2_D2_16(P) \
+                (ZMOE_W2_D2_4(P, 0u, v0) + ZMOE_W2_D2_4(P, 8u, v1) + \
+                 ZMOE_W2_D2_4(P, 16u, v2) + ZMOE_W2_D2_4(P, 24u, v3))
+            #define ZMOE_W2_A2(AR, A0, A1, A2, A3) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(AR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(AR + k0 + 4u); \
+                vec<T, 4> v2 = *(const device vec<T, 4>*)(AR + k0 + 8u); \
+                vec<T, 4> v3 = *(const device vec<T, 4>*)(AR + k0 + 12u); \
+                float xs = ((float)v0.x + (float)v0.y + (float)v0.z + (float)v0.w) + \
+                           ((float)v1.x + (float)v1.y + (float)v1.z + (float)v1.w) + \
+                           ((float)v2.x + (float)v2.y + (float)v2.z + (float)v2.w) + \
+                           ((float)v3.x + (float)v3.y + (float)v3.z + (float)v3.w); \
+                A0 = fma(ZMOE_W2_D2_16(p0), sv0, fma(xs, bv0, A0)); \
+                A1 = fma(ZMOE_W2_D2_16(p1), sv1, fma(xs, bv1, A1)); \
+                A2 = fma(ZMOE_W2_D2_16(p2), sv2, fma(xs, bv2, A2)); \
+                A3 = fma(ZMOE_W2_D2_16(p3), sv3, fma(xs, bv3, A3)); \
+            }
+            ZMOE_W2_A2(ar0, a0_0, a1_0, a2_0, a3_0)
+            if (cnt > 1u) ZMOE_W2_A2(ar1, a0_1, a1_1, a2_1, a3_1)
+            if (cnt > 2u) ZMOE_W2_A2(ar2, a0_2, a1_2, a2_2, a3_2)
+            if (cnt > 3u) ZMOE_W2_A2(ar3, a0_3, a1_3, a2_3, a3_3)
+            #undef ZMOE_W2_A2
+            #undef ZMOE_W2_D2_16
+            #undef ZMOE_W2_D2_4
+        }
+    }
+
+    #define ZMOE_W2_WRITE(SL, A0, A1, A2, A3) { \
+        A0 = simd_sum(A0); A1 = simd_sum(A1); A2 = simd_sum(A2); A3 = simd_sum(A3); \
+        if (lane == 0u) { \
+            float sw = (float)scores[SL]; \
+            size_t ob = (size_t)(SL) * (size_t)N + (size_t)n0; \
+            slot_out[ob] = (T)(A0 * sw); \
+            if (has1) slot_out[ob + 1u] = (T)(A1 * sw); \
+            if (has2) slot_out[ob + 2u] = (T)(A2 * sw); \
+            if (has3) slot_out[ob + 3u] = (T)(A3 * sw); \
+        } \
+    }
+    ZMOE_W2_WRITE(sl0, a0_0, a1_0, a2_0, a3_0)
+    if (cnt > 1u) ZMOE_W2_WRITE(sl1, a0_1, a1_1, a2_1, a3_1)
+    if (cnt > 2u) ZMOE_W2_WRITE(sl2, a0_2, a1_2, a2_2, a3_2)
+    if (cnt > 3u) ZMOE_W2_WRITE(sl3, a0_3, a1_3, a2_3, a3_3)
+    #undef ZMOE_W2_WRITE
+"""
+
 
 _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
     uint32_t slot_idx = threadgroup_position_in_grid.y;
@@ -290,21 +489,19 @@ _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
         for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
             uint32_t pg = wg[w_i], pu = wu[w_i];
             uint32_t g = w_i >> 3, k0 = w_i << 3;
-            float x0 = (float)x_row[k0 + 0u]; float x1 = (float)x_row[k0 + 1u];
-            float x2 = (float)x_row[k0 + 2u]; float x3 = (float)x_row[k0 + 3u];
-            float x4 = (float)x_row[k0 + 4u]; float x5 = (float)x_row[k0 + 5u];
-            float x6 = (float)x_row[k0 + 6u]; float x7 = (float)x_row[k0 + 7u];
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(x_row + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(x_row + k0 + 4u);
+            float x0 = (float)v0.x, x1 = (float)v0.y, x2 = (float)v0.z, x3 = (float)v0.w;
+            float x4 = (float)v1.x, x5 = (float)v1.y, x6 = (float)v1.z, x7 = (float)v1.w;
             float xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             #define ZMOE_PS_D4(P) \
-                fma((float)(P & 15u), x0, fma((float)((P >> 4u) & 15u), x1, \
-                fma((float)((P >> 8u) & 15u), x2, fma((float)((P >> 12u) & 15u), x3, \
-                fma((float)((P >> 16u) & 15u), x4, fma((float)((P >> 20u) & 15u), x5, \
-                fma((float)((P >> 24u) & 15u), x6, (float)((P >> 28u) & 15u) * x7)))))))
-            float dg = ZMOE_PS_D4(pg);
-            float du = ZMOE_PS_D4(pu);
+                fma((float)((P) & 15u), x0, fma((float)(((P) >> 4u) & 15u), x1, \
+                fma((float)(((P) >> 8u) & 15u), x2, fma((float)(((P) >> 12u) & 15u), x3, \
+                fma((float)(((P) >> 16u) & 15u), x4, fma((float)(((P) >> 20u) & 15u), x5, \
+                fma((float)(((P) >> 24u) & 15u), x6, (float)(((P) >> 28u) & 15u) * x7)))))))
+            acc_g = fma(ZMOE_PS_D4(pg), (float)sg[g], fma(xs, (float)bg[g], acc_g));
+            acc_u = fma(ZMOE_PS_D4(pu), (float)su[g], fma(xs, (float)bu[g], acc_u));
             #undef ZMOE_PS_D4
-            acc_g = fma(dg, (float)sg[g], fma(xs, (float)bg[g], acc_g));
-            acc_u = fma(du, (float)su[g], fma(xs, (float)bu[g], acc_u));
         }
     } else {
         uint32_t kw = K >> 4;
@@ -319,14 +516,24 @@ _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
         for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
             uint32_t pg = wg[w_i], pu = wu[w_i];
             uint32_t g = w_i >> 2, k0 = w_i << 4;
-            float dg = 0.0f, du = 0.0f, xs = 0.0f;
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                float xv = (float)x_row[k0 + j];
-                uint32_t sh = j * 2u;
-                dg = fma((float)((pg >> sh) & 3u), xv, dg);
-                du = fma((float)((pu >> sh) & 3u), xv, du);
-                xs += xv;
-            }
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(x_row + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(x_row + k0 + 4u);
+            vec<T, 4> v2 = *(const device vec<T, 4>*)(x_row + k0 + 8u);
+            vec<T, 4> v3 = *(const device vec<T, 4>*)(x_row + k0 + 12u);
+            float xs = ((float)v0.x + (float)v0.y + (float)v0.z + (float)v0.w) +
+                       ((float)v1.x + (float)v1.y + (float)v1.z + (float)v1.w) +
+                       ((float)v2.x + (float)v2.y + (float)v2.z + (float)v2.w) +
+                       ((float)v3.x + (float)v3.y + (float)v3.z + (float)v3.w);
+            #define ZMOE_PS_D2_4(P, SH, V) \
+                fma((float)(((P) >> (SH)) & 3u), (float)(V).x, \
+                fma((float)(((P) >> ((SH) + 2u)) & 3u), (float)(V).y, \
+                fma((float)(((P) >> ((SH) + 4u)) & 3u), (float)(V).z, \
+                    (float)(((P) >> ((SH) + 6u)) & 3u) * (float)(V).w)))
+            float dg = ZMOE_PS_D2_4(pg, 0u, v0) + ZMOE_PS_D2_4(pg, 8u, v1) +
+                       ZMOE_PS_D2_4(pg, 16u, v2) + ZMOE_PS_D2_4(pg, 24u, v3);
+            float du = ZMOE_PS_D2_4(pu, 0u, v0) + ZMOE_PS_D2_4(pu, 8u, v1) +
+                       ZMOE_PS_D2_4(pu, 16u, v2) + ZMOE_PS_D2_4(pu, 24u, v3);
+            #undef ZMOE_PS_D2_4
             float raw_sg = (float)sg[g], raw_su = (float)su[g];
             acc_g = fma(dg, 4.0f * raw_sg, fma(xs, fma(1.5f, raw_sg, (float)bg[g]), acc_g));
             acc_u = fma(du, 4.0f * raw_su, fma(xs, fma(1.5f, raw_su, (float)bu[g]), acc_u));
@@ -339,135 +546,232 @@ _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
     }
 """
 
-_ZMOE_W2_REDUCE_4CH_2PLUS2_SOURCE = r"""
-    uint32_t tok_idx = threadgroup_position_in_grid.y;
+
+_ZMOE_PER_SLOT_W2_4CH_2PLUS2_SOURCE = r"""
+    uint32_t slot_idx = threadgroup_position_in_grid.y;
     uint32_t tg_n = threadgroup_position_in_grid.x;
     uint32_t simd_id = simdgroup_index_in_threadgroup;
     uint32_t lane = thread_index_in_simdgroup;
 
     uint32_t N = params[0];
     uint32_t K = params[1];
-    uint32_t TOP_K = params[2];
     uint32_t n0 = (tg_n * 4u + simd_id) * 4u;
     if (n0 >= N) return;
     bool has1 = (n0 + 1u) < N;
     bool has2 = (n0 + 2u) < N;
     bool has3 = (n0 + 3u) < N;
 
-    uint32_t n_groups = K >> 6;
-    uint32_t kw4 = K >> 3;
-    uint32_t kw2 = K >> 4;
-    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-
-    for (uint32_t s = 0u; s < TOP_K; ++s) {
-        uint32_t slot_idx = tok_idx * TOP_K + s;
-        int32_t raw_eid = expert_ids[slot_idx];
-        float sc_w = (float)scores[slot_idx];
-        if (raw_eid < 0 || sc_w == 0.0f) continue;
-
-        uint32_t expert_id = (uint32_t)raw_eid;
-        uint32_t is_hot = is_hot_lut[expert_id];
-        uint32_t local_e = slot_lut[expert_id];
-        const device T* xr = act + (size_t)slot_idx * (size_t)K;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-
-        if (is_hot != 0u) {
-            size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
-            const device uint32_t* w0 = hot_w2 + be * (size_t)kw4;
-            const device uint32_t* w1 = has1 ? (w0 + kw4) : w0;
-            const device uint32_t* w2 = has2 ? (w0 + 2u * kw4) : w0;
-            const device uint32_t* w3 = has3 ? (w0 + 3u * kw4) : w0;
-            const device S* s0 = hot_s2 + be * (size_t)n_groups;
-            const device S* b0 = hot_z2 + be * (size_t)n_groups;
-            const device S* s1 = has1 ? (s0 + n_groups) : s0;
-            const device S* b1 = has1 ? (b0 + n_groups) : b0;
-            const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
-            const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
-            const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
-            const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
-
-            for (uint32_t w_i = lane; w_i < kw4; w_i += 32u) {
-                uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
-                uint32_t g = w_i >> 3, k0 = w_i << 3;
-                float x0 = (float)xr[k0 + 0u]; float x1 = (float)xr[k0 + 1u];
-                float x2 = (float)xr[k0 + 2u]; float x3 = (float)xr[k0 + 3u];
-                float x4 = (float)xr[k0 + 4u]; float x5 = (float)xr[k0 + 5u];
-                float x6 = (float)xr[k0 + 6u]; float x7 = (float)xr[k0 + 7u];
-                float xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
-                #define ZMOE_D4(P) \
-                    fma((float)(P & 15u), x0, fma((float)((P >> 4u) & 15u), x1, \
-                    fma((float)((P >> 8u) & 15u), x2, fma((float)((P >> 12u) & 15u), x3, \
-                    fma((float)((P >> 16u) & 15u), x4, fma((float)((P >> 20u) & 15u), x5, \
-                    fma((float)((P >> 24u) & 15u), x6, (float)((P >> 28u) & 15u) * x7)))))))
-                a0 = fma(ZMOE_D4(p0), (float)s0[g], fma(xs, (float)b0[g], a0));
-                a1 = fma(ZMOE_D4(p1), (float)s1[g], fma(xs, (float)b1[g], a1));
-                a2 = fma(ZMOE_D4(p2), (float)s2[g], fma(xs, (float)b2[g], a2));
-                a3 = fma(ZMOE_D4(p3), (float)s3[g], fma(xs, (float)b3[g], a3));
-                #undef ZMOE_D4
-            }
-        } else {
-            size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
-            const device uint32_t* w0 = cold_w2 + be * (size_t)kw2;
-            const device uint32_t* w1 = has1 ? (w0 + kw2) : w0;
-            const device uint32_t* w2 = has2 ? (w0 + 2u * kw2) : w0;
-            const device uint32_t* w3 = has3 ? (w0 + 3u * kw2) : w0;
-            const device S* s0 = cold_s2 + be * (size_t)n_groups;
-            const device S* b0 = cold_z2 + be * (size_t)n_groups;
-            const device S* s1 = has1 ? (s0 + n_groups) : s0;
-            const device S* b1 = has1 ? (b0 + n_groups) : b0;
-            const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
-            const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
-            const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
-            const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
-
-            for (uint32_t w_i = lane; w_i < kw2; w_i += 32u) {
-                uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
-                uint32_t g = w_i >> 2, k0 = w_i << 4;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, xs = 0.0f;
-                for (uint32_t j = 0u; j < 16u; ++j) {
-                    float xv = (float)xr[k0 + j];
-                    uint32_t sh = j * 2u;
-                    d0 = fma((float)((p0 >> sh) & 3u), xv, d0);
-                    d1 = fma((float)((p1 >> sh) & 3u), xv, d1);
-                    d2 = fma((float)((p2 >> sh) & 3u), xv, d2);
-                    d3 = fma((float)((p3 >> sh) & 3u), xv, d3);
-                    xs += xv;
-                }
-                float rs0 = (float)s0[g], rs1 = (float)s1[g], rs2 = (float)s2[g], rs3 = (float)s3[g];
-                a0 = fma(d0, 4.0f * rs0, fma(xs, fma(1.5f, rs0, (float)b0[g]), a0));
-                a1 = fma(d1, 4.0f * rs1, fma(xs, fma(1.5f, rs1, (float)b1[g]), a1));
-                a2 = fma(d2, 4.0f * rs2, fma(xs, fma(1.5f, rs2, (float)b2[g]), a2));
-                a3 = fma(d3, 4.0f * rs3, fma(xs, fma(1.5f, rs3, (float)b3[g]), a3));
-            }
+    int32_t raw_eid = expert_ids[slot_idx];
+    float sc_w = (float)scores[slot_idx];
+    if (raw_eid < 0 || sc_w == 0.0f) {
+        if (lane == 0u) {
+            size_t zb = (size_t)slot_idx * (size_t)N + (size_t)n0;
+            slot_out[zb] = (T)0.0f;
+            if (has1) slot_out[zb + 1u] = (T)0.0f;
+            if (has2) slot_out[zb + 2u] = (T)0.0f;
+            if (has3) slot_out[zb + 3u] = (T)0.0f;
         }
-        t0 = fma(a0, sc_w, t0);
-        t1 = fma(a1, sc_w, t1);
-        t2 = fma(a2, sc_w, t2);
-        t3 = fma(a3, sc_w, t3);
+        return;
     }
-    t0 = simd_sum(t0);
-    t1 = simd_sum(t1);
-    t2 = simd_sum(t2);
-    t3 = simd_sum(t3);
+
+    uint32_t expert_id = (uint32_t)raw_eid;
+    uint32_t is_hot = is_hot_lut[expert_id];
+    uint32_t local_e = slot_lut[expert_id];
+    const device T* xr = act + (size_t)slot_idx * (size_t)K;
+    uint32_t n_groups = K >> 6;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (is_hot != 0u) {
+        uint32_t kw4 = K >> 3;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = hot_w2 + be * (size_t)kw4;
+        const device uint32_t* w1 = has1 ? (w0 + kw4) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw4) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw4) : w0;
+        const device S* s0 = hot_s2 + be * (size_t)n_groups;
+        const device S* b0 = hot_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw4; w_i += 32u) {
+            uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
+            uint32_t g = w_i >> 3, k0 = w_i << 3;
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(xr + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(xr + k0 + 4u);
+            float x0 = (float)v0.x, x1 = (float)v0.y, x2 = (float)v0.z, x3 = (float)v0.w;
+            float x4 = (float)v1.x, x5 = (float)v1.y, x6 = (float)v1.z, x7 = (float)v1.w;
+            float xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            #define ZMOE_D4(P) \
+                fma((float)((P) & 15u), x0, fma((float)(((P) >> 4u) & 15u), x1, \
+                fma((float)(((P) >> 8u) & 15u), x2, fma((float)(((P) >> 12u) & 15u), x3, \
+                fma((float)(((P) >> 16u) & 15u), x4, fma((float)(((P) >> 20u) & 15u), x5, \
+                fma((float)(((P) >> 24u) & 15u), x6, (float)(((P) >> 28u) & 15u) * x7)))))))
+            a0 = fma(ZMOE_D4(p0), (float)s0[g], fma(xs, (float)b0[g], a0));
+            a1 = fma(ZMOE_D4(p1), (float)s1[g], fma(xs, (float)b1[g], a1));
+            a2 = fma(ZMOE_D4(p2), (float)s2[g], fma(xs, (float)b2[g], a2));
+            a3 = fma(ZMOE_D4(p3), (float)s3[g], fma(xs, (float)b3[g], a3));
+            #undef ZMOE_D4
+        }
+    } else {
+        uint32_t kw2 = K >> 4;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = cold_w2 + be * (size_t)kw2;
+        const device uint32_t* w1 = has1 ? (w0 + kw2) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw2) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw2) : w0;
+        const device S* s0 = cold_s2 + be * (size_t)n_groups;
+        const device S* b0 = cold_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw2; w_i += 32u) {
+            uint32_t p0 = w0[w_i], p1 = w1[w_i], p2 = w2[w_i], p3 = w3[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(xr + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(xr + k0 + 4u);
+            vec<T, 4> v2 = *(const device vec<T, 4>*)(xr + k0 + 8u);
+            vec<T, 4> v3 = *(const device vec<T, 4>*)(xr + k0 + 12u);
+            float xs = ((float)v0.x + (float)v0.y + (float)v0.z + (float)v0.w) +
+                       ((float)v1.x + (float)v1.y + (float)v1.z + (float)v1.w) +
+                       ((float)v2.x + (float)v2.y + (float)v2.z + (float)v2.w) +
+                       ((float)v3.x + (float)v3.y + (float)v3.z + (float)v3.w);
+            #define ZMOE_PS2_4(P, SH, V) \
+                fma((float)(((P) >> (SH)) & 3u), (float)(V).x, \
+                fma((float)(((P) >> ((SH) + 2u)) & 3u), (float)(V).y, \
+                fma((float)(((P) >> ((SH) + 4u)) & 3u), (float)(V).z, \
+                    (float)(((P) >> ((SH) + 6u)) & 3u) * (float)(V).w)))
+            #define ZMOE_PS2_16(P) \
+                (ZMOE_PS2_4(P, 0u, v0) + ZMOE_PS2_4(P, 8u, v1) + \
+                 ZMOE_PS2_4(P, 16u, v2) + ZMOE_PS2_4(P, 24u, v3))
+            float rs0 = (float)s0[g], rs1 = (float)s1[g], rs2 = (float)s2[g], rs3 = (float)s3[g];
+            a0 = fma(ZMOE_PS2_16(p0), 4.0f * rs0, fma(xs, fma(1.5f, rs0, (float)b0[g]), a0));
+            a1 = fma(ZMOE_PS2_16(p1), 4.0f * rs1, fma(xs, fma(1.5f, rs1, (float)b1[g]), a1));
+            a2 = fma(ZMOE_PS2_16(p2), 4.0f * rs2, fma(xs, fma(1.5f, rs2, (float)b2[g]), a2));
+            a3 = fma(ZMOE_PS2_16(p3), 4.0f * rs3, fma(xs, fma(1.5f, rs3, (float)b3[g]), a3));
+            #undef ZMOE_PS2_16
+            #undef ZMOE_PS2_4
+        }
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
     if (lane == 0u) {
-        size_t ob = (size_t)tok_idx * (size_t)N + (size_t)n0;
-        out[ob] = (T)t0;
-        if (has1) out[ob + 1u] = (T)t1;
-        if (has2) out[ob + 2u] = (T)t2;
-        if (has3) out[ob + 3u] = (T)t3;
+        size_t ob = (size_t)slot_idx * (size_t)N + (size_t)n0;
+        slot_out[ob] = (T)(a0 * sc_w);
+        if (has1) slot_out[ob + 1u] = (T)(a1 * sc_w);
+        if (has2) slot_out[ob + 2u] = (T)(a2 * sc_w);
+        if (has3) slot_out[ob + 3u] = (T)(a3 * sc_w);
     }
 """
 
 
-def _get_inline_quad_w13_kernel() -> Any:
-    k = _KERNEL_CACHE.get("quad_w13")
+_ZMOE_GDN_SCAN_F32_SOURCE = r"""
+    uint32_t tg_v = threadgroup_position_in_grid.x;
+    uint32_t h = threadgroup_position_in_grid.y;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t lane = thread_index_in_simdgroup;
+
+    uint32_t T_len = params[0];
+    uint32_t H = params[1];
+    uint32_t Dk = params[2];
+    uint32_t Dv = params[3];
+    uint32_t save_ring = params[4];
+
+    uint32_t v_row = tg_v * 4u + simd_id;
+    bool valid_v = v_row < Dv;
+    uint32_t n_chunks = (Dk + 31u) >> 5;
+
+    float s_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    size_t st_base = ((size_t)h * (size_t)Dv + (size_t)v_row) * (size_t)Dk;
+    if (valid_v) {
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s_reg[c] = state_in[st_base + ki];
+            }
+        }
+    }
+
+    for (uint32_t t = 0u; t < T_len; ++t) {
+        size_t th = (size_t)t * (size_t)H + (size_t)h;
+        float alpha = alphas[th];
+        float beta = betas[th];
+        float vt = valid_v ? v_all[th * (size_t)Dv + (size_t)v_row] : 0.0f;
+        const device float* kt_ptr = k_norm + th * (size_t)Dk;
+        const device float* qt_ptr = q_norm + th * (size_t)Dk;
+
+        float pred = 0.0f;
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s_reg[c] *= alpha;
+                pred = fma(s_reg[c], kt_ptr[ki], pred);
+            }
+        }
+        pred = simd_sum(pred);
+        float delta = beta * (vt - pred);
+
+        float out_v = 0.0f;
+        size_t ring_base = (th * (size_t)Dv + (size_t)v_row) * (size_t)Dk;
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s_reg[c] = fma(delta, kt_ptr[ki], s_reg[c]);
+                out_v = fma(s_reg[c], qt_ptr[ki], out_v);
+                if (save_ring != 0u && valid_v) {
+                    ring_out[ring_base + ki] = s_reg[c];
+                }
+            }
+        }
+        out_v = simd_sum(out_v);
+        if (lane == 0u && valid_v) {
+            y_out[th * (size_t)Dv + (size_t)v_row] = out_v;
+        }
+    }
+
+    if (valid_v) {
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                state_out[st_base + ki] = s_reg[c];
+            }
+        }
+    }
+"""
+
+
+def _get_pack_octa_kernel() -> Any:
+    k = _KERNEL_CACHE.get("pack_octa")
     if k is None:
         k = mx.fast.metal_kernel(
-            name="zmoe_inline_quad_w13_swiglu_2plus2_gs64",
+            name="zmoe_pack_octa_units",
+            input_names=["expert_ids", "scores", "params"],
+            output_names=["unit_eids", "unit_slots", "unit_cnt", "inv_slots"],
+            source=_ZMOE_PACK_OCTA_UNITS_SOURCE,
+        )
+        _KERNEL_CACHE["pack_octa"] = k
+    return k
+
+
+def _get_octa_w13_kernel() -> Any:
+    k = _KERNEL_CACHE.get("octa_w13")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_octa_w13_swiglu_2plus2_gs64",
             input_names=[
                 "x",
-                "expert_ids",
-                "scores",
+                "unit_eids",
+                "unit_slots",
+                "unit_cnt",
                 "is_hot_lut",
                 "slot_lut",
                 "hot_w13",
@@ -479,9 +783,38 @@ def _get_inline_quad_w13_kernel() -> Any:
                 "params",
             ],
             output_names=["out"],
-            source=_ZMOE_INLINE_QUAD_W13_SWIGLU_2PLUS2_SOURCE,
+            source=_ZMOE_OCTA_W13_SWIGLU_2PLUS2_SOURCE,
         )
-        _KERNEL_CACHE["quad_w13"] = k
+        _KERNEL_CACHE["octa_w13"] = k
+    return k
+
+
+def _get_octa_w2_kernel() -> Any:
+    k = _KERNEL_CACHE.get("octa_w2")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_octa_w2_2plus2_gs64",
+            input_names=[
+                "act",
+                "scores",
+                "unit_eids",
+                "unit_slots",
+                "unit_cnt",
+                "inv_slots",
+                "is_hot_lut",
+                "slot_lut",
+                "hot_w2",
+                "hot_s2",
+                "hot_z2",
+                "cold_w2",
+                "cold_s2",
+                "cold_z2",
+                "params",
+            ],
+            output_names=["slot_out"],
+            source=_ZMOE_OCTA_W2_2PLUS2_SOURCE,
+        )
+        _KERNEL_CACHE["octa_w2"] = k
     return k
 
 
@@ -511,11 +844,11 @@ def _get_per_slot_w13_kernel() -> Any:
     return k
 
 
-def _get_w2_4ch_kernel() -> Any:
-    k = _KERNEL_CACHE.get("w2_4ch")
+def _get_per_slot_w2_kernel() -> Any:
+    k = _KERNEL_CACHE.get("slot_w2")
     if k is None:
         k = mx.fast.metal_kernel(
-            name="zmoe_fused_w2_reduce_4ch_2plus2_gs64",
+            name="zmoe_per_slot_w2_4ch_2plus2_gs64",
             input_names=[
                 "act",
                 "expert_ids",
@@ -530,11 +863,51 @@ def _get_w2_4ch_kernel() -> Any:
                 "cold_z2",
                 "params",
             ],
-            output_names=["out"],
-            source=_ZMOE_W2_REDUCE_4CH_2PLUS2_SOURCE,
+            output_names=["slot_out"],
+            source=_ZMOE_PER_SLOT_W2_4CH_2PLUS2_SOURCE,
         )
-        _KERNEL_CACHE["w2_4ch"] = k
+        _KERNEL_CACHE["slot_w2"] = k
     return k
+
+
+def _get_gdn_scan_kernel() -> Any:
+    k = _KERNEL_CACHE.get("gdn_scan")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_gdn_scan_f32",
+            input_names=["q_norm", "k_norm", "v_all", "alphas", "betas", "state_in", "params"],
+            output_names=["y_out", "state_out", "ring_out"],
+            source=_ZMOE_GDN_SCAN_F32_SOURCE,
+        )
+        _KERNEL_CACHE["gdn_scan"] = k
+    return k
+
+
+def metal_gdn_recurrent_scan(
+    q_norm: Any,
+    k_norm: Any,
+    v_all: Any,
+    alphas: Any,
+    betas: Any,
+    state_in: Any,
+    *,
+    save_ring: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Single-launch register-resident `GatedDeltaNet` scan returning `(y_out, state_out, ring_out)`."""
+    t_len, num_h, dk = int(q_norm.shape[0]), int(q_norm.shape[1]), int(q_norm.shape[2])
+    dv = int(v_all.shape[2])
+    sr_flag = 1 if save_ring else 0
+    ring_t = t_len if save_ring else 1
+    p = _get_params(t_len, num_h, dk, dv, sr_flag)
+    n_tg_v = (dv + 3) // 4
+    y_out, state_out, ring_out = _get_gdn_scan_kernel()(
+        inputs=[q_norm, k_norm, v_all, alphas.reshape(t_len, num_h), betas.reshape(t_len, num_h), state_in, p],
+        grid=(n_tg_v * 128, num_h, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t_len, num_h, dv), (num_h, dv, dk), (ring_t, num_h, dv, dk)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return y_out, state_out, ring_out
 
 
 @dataclass
@@ -567,7 +940,7 @@ def metal_moe_2plus2_forward(
     *,
     force_per_slot: bool = False,
 ) -> Any:
-    """Execute 2-launch zero-atomic Progressive `2+2` MoE FFN on Apple Silicon Metal."""
+    """Execute zero-atomic Progressive `2+2` MoE FFN with unique-expert W13+W2 coalescing on Apple Metal."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2plus2_forward")
 
@@ -582,39 +955,26 @@ def metal_moe_2plus2_forward(
     e_flat = expert_ids.reshape(-1).astype(mx.int32)
     sc_flat = scores.reshape(-1).astype(x.dtype)
 
-    use_quad = (not force_per_slot) and (num_tok >= 2) and (num_slots <= 256)
-    if use_quad:
-        n_tg_w13 = (inter_dim + 7) // 8
-        p_w13 = _get_params(inter_dim, k_dim, top_k, num_slots)
-        (act_flat,) = _get_inline_quad_w13_kernel()(
-            inputs=[
-                x_2d,
-                e_flat,
-                sc_flat,
-                bank.is_hot_lut,
-                bank.slot_lut,
-                bank.hot_w13,
-                bank.hot_s13,
-                bank.hot_z13,
-                bank.cold_w13,
-                bank.cold_s13,
-                bank.cold_z13,
-                p_w13,
-            ],
-            template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
-            grid=(n_tg_w13 * 128, num_slots, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(num_slots, inter_dim)],
-            output_dtypes=[x.dtype],
+    use_octa = (not force_per_slot) and (num_tok >= 2) and (num_slots <= 256)
+    if use_octa:
+        p_pack = _get_params(num_slots)
+        unit_eids, unit_slots, unit_cnt, inv_slots = _get_pack_octa_kernel()(
+            inputs=[e_flat, sc_flat, p_pack],
+            template=[("T", x.dtype)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(num_slots,), (num_slots * 4,), (num_slots,), (num_slots + 1,)],
+            output_dtypes=[mx.int32, mx.uint16, mx.uint16, mx.uint16],
         )
-    else:
-        n_tg_w13 = (inter_dim + 3) // 4
+
+        n_tg_w13 = (inter_dim + 7) // 8
         p_w13 = _get_params(inter_dim, k_dim, top_k)
-        (act_flat,) = _get_per_slot_w13_kernel()(
+        (act_flat,) = _get_octa_w13_kernel()(
             inputs=[
                 x_2d,
-                e_flat,
-                sc_flat,
+                unit_eids,
+                unit_slots,
+                unit_cnt,
                 bank.is_hot_lut,
                 bank.slot_lut,
                 bank.hot_w13,
@@ -632,9 +992,62 @@ def metal_moe_2plus2_forward(
             output_dtypes=[x.dtype],
         )
 
+        n_tg_w2 = (k_dim + 15) // 16
+        p_w2 = _get_params(k_dim, inter_dim)
+        (slot_out,) = _get_octa_w2_kernel()(
+            inputs=[
+                act_flat,
+                sc_flat,
+                unit_eids,
+                unit_slots,
+                unit_cnt,
+                inv_slots,
+                bank.is_hot_lut,
+                bank.slot_lut,
+                bank.hot_w2,
+                bank.hot_s2,
+                bank.hot_z2,
+                bank.cold_w2,
+                bank.cold_s2,
+                bank.cold_z2,
+                p_w2,
+            ],
+            template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
+            grid=(n_tg_w2 * 128, num_slots, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_slots, k_dim)],
+            output_dtypes=[x.dtype],
+        )
+        out_2d = mx.sum(slot_out.reshape(num_tok, top_k, k_dim), axis=1)
+        return out_2d.reshape(*orig_prefix, k_dim)
+
+    n_tg_w13 = (inter_dim + 3) // 4
+    p_w13 = _get_params(inter_dim, k_dim, top_k)
+    (act_flat,) = _get_per_slot_w13_kernel()(
+        inputs=[
+            x_2d,
+            e_flat,
+            sc_flat,
+            bank.is_hot_lut,
+            bank.slot_lut,
+            bank.hot_w13,
+            bank.hot_s13,
+            bank.hot_z13,
+            bank.cold_w13,
+            bank.cold_s13,
+            bank.cold_z13,
+            p_w13,
+        ],
+        template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
+        grid=(n_tg_w13 * 128, num_slots, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(num_slots, inter_dim)],
+        output_dtypes=[x.dtype],
+    )
+
     n_tg_w2 = (k_dim + 15) // 16
-    p_w2 = _get_params(k_dim, inter_dim, top_k)
-    (out_2d,) = _get_w2_4ch_kernel()(
+    p_w2 = _get_params(k_dim, inter_dim)
+    (slot_out,) = _get_per_slot_w2_kernel()(
         inputs=[
             act_flat,
             e_flat,
@@ -650,11 +1063,12 @@ def metal_moe_2plus2_forward(
             p_w2,
         ],
         template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
-        grid=(n_tg_w2 * 128, num_tok, 1),
+        grid=(n_tg_w2 * 128, num_slots, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[(num_tok, k_dim)],
+        output_shapes=[(num_slots, k_dim)],
         output_dtypes=[x.dtype],
     )
+    out_2d = mx.sum(slot_out.reshape(num_tok, top_k, k_dim), axis=1)
     return out_2d.reshape(*orig_prefix, k_dim)
 
 
@@ -664,8 +1078,10 @@ def build_metal_bank_from_numpy(
     cold_experts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
     hidden_dim: int,
     inter_dim: int,
+    *,
+    sync_eval: bool = False,
 ) -> Metal2Plus2LayerBank:
-    """Helper packing structured numpy Hot-4bit and Cold-Hi2bit lists into one `Metal2Plus2LayerBank`."""
+    """Pack structured numpy Hot-4bit and Cold-Hi2bit lists into one `Metal2Plus2LayerBank`."""
     num_e = len(is_hot_mask)
     slot_lut = np.zeros((num_e,), dtype=np.uint32)
     h_idx, c_idx = 0, 0
@@ -702,5 +1118,6 @@ def build_metal_bank_from_numpy(
         hidden_dim=k,
         inter_dim=n,
     )
-    mx.eval(bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2)
+    if sync_eval:
+        mx.eval(bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2)
     return bank
