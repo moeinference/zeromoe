@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from zeromoe.blocks.mixers import MLXDenseLinear
+from zeromoe.blocks.mixers import MLXDenseLinear, preferred_torch_dtype
 from zeromoe.kernels import (
     HAS_MLX,
     HAS_TORCH,
@@ -61,7 +61,8 @@ class MoERouter:
             self.wt = mx.array(weight.T.astype(np.float16))
             self.bias = mx.array(score_bias.astype(np.float32)) if score_bias is not None else None
         else:
-            self.wt = torch.as_tensor(weight.T.astype(np.float16), device=device)
+            dt = preferred_torch_dtype(device)
+            self.wt = torch.as_tensor(weight.T, device=device, dtype=dt)
             self.bias = (
                 torch.as_tensor(score_bias.astype(np.float32), device=device) if score_bias is not None else None
             )
@@ -166,9 +167,10 @@ class SharedExpertFFN:
             self.w2_lin = MLXDenseLinear(w2)
             self.gate_wt = mx.array(gate_w.T.astype(np.float16)) if gate_w is not None else None
         else:
-            self.w13_t = torch.as_tensor(w13.T.astype(np.float16), device=device)
-            self.w2_t = torch.as_tensor(w2.T.astype(np.float16), device=device)
-            self.gate_wt = torch.as_tensor(gate_w.T.astype(np.float16), device=device) if gate_w is not None else None
+            dt = preferred_torch_dtype(device)
+            self.w13_t = torch.as_tensor(w13.T, device=device, dtype=dt)
+            self.w2_t = torch.as_tensor(w2.T, device=device, dtype=dt)
+            self.gate_wt = torch.as_tensor(gate_w.T, device=device, dtype=dt) if gate_w is not None else None
 
     def __call__(self, x: Any) -> Any:
         if self.backend == "mlx":
@@ -180,8 +182,10 @@ class SharedExpertFFN:
             return out
         gu = x @ self.w13_t
         g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
-        act = (F.silu(g.to(torch.float32)) * u.to(torch.float32)).clamp(-65000.0, 65000.0).to(x.dtype)
-        out = act @ self.w2_t
+        act_f32 = F.silu(g.to(torch.float32)) * u.to(torch.float32)
+        if x.dtype == torch.float16:
+            act_f32 = act_f32.clamp(-65000.0, 65000.0)
+        out = act_f32.to(x.dtype) @ self.w2_t
         if self.gate_wt is not None:
             out = out * torch.sigmoid(x @ self.gate_wt)
         return out
@@ -200,7 +204,7 @@ class HyperConnectionResidual:
         elif backend == "mlx":
             self.scale = mx.array(alpha_w.astype(np.float16))
         else:
-            self.scale = torch.as_tensor(alpha_w.astype(np.float16), device=device)
+            self.scale = torch.as_tensor(alpha_w, device=device, dtype=preferred_torch_dtype(device))
 
     def apply(self, residual: Any, sublayer_out: Any) -> Any:
         if self.scale is None:
@@ -353,6 +357,27 @@ class TieredMoELayer:
         self.is_mode_a = bool(np.all(tmap_np != TIER_SSD_SENTINEL))
         self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
 
+    def apply_warm_slot_updates(self, swapped_slots: list[tuple[int, UnpackedHiExpert]]) -> None:
+        """In-place update of promoted `Tier 1 Warm-2bit` slots (zero reallocation, UVA/HBM & CUDAGraph safe)."""
+        if not swapped_slots:
+            return
+        tmap_np = self.pool.tier_map[self.layer_idx]
+        if self.backend == "mlx":
+            self.sync_resident_device_bank()
+            return
+
+        assert self.cuda_bank is not None
+        dev = self.device
+        for w_slot, ce in swapped_slots:
+            self.cuda_bank.cold_w13[w_slot].copy_(torch.from_numpy(ce.w13_q_hi.view(np.int32)))
+            self.cuda_bank.cold_s13[w_slot].copy_(torch.from_numpy(ce.w13_scale))
+            self.cuda_bank.cold_z13[w_slot].copy_(torch.from_numpy(ce.w13_zero))
+            self.cuda_bank.cold_w2[w_slot].copy_(torch.from_numpy(ce.w2_q_hi.view(np.int32)))
+            self.cuda_bank.cold_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
+            self.cuda_bank.cold_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
+        self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
+        self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+
     def predict_expert_ids(self, normed_x: Any) -> list[int]:
         """Lightweight router lookahead used by `HybridMoEModel` (`l -> l+1` async NVMe `F_RDADVISE`)."""
         topk_ids, _ = self.router(normed_x)
@@ -361,7 +386,13 @@ class TieredMoELayer:
             return np.array(topk_ids, dtype=np.int32).reshape(-1).tolist()
         return topk_ids.detach().cpu().numpy().reshape(-1).tolist()
 
-    def forward(self, x: Any) -> Any:
+    def forward(
+        self,
+        x: Any,
+        *,
+        next_pred_ids_dev: Any | None = None,
+        next_layer_idx: int | None = None,
+    ) -> Any:
         use_cache_route = (not self.is_mode_a) and (self.pool.policy == "turbo")
         topk_ids, topk_weights = self.router(
             x,
@@ -377,21 +408,44 @@ class TieredMoELayer:
                 assert self.cuda_bank is not None and self.cuda_runner is not None
                 routed_out = self.cuda_runner.forward(x, topk_ids, topk_weights, self.cuda_bank)
         else:
-            routed_out = self._forward_mode_b_with_nvme_stage(x, topk_ids, topk_weights)
+            routed_out = self._forward_mode_b_with_nvme_stage(
+                x,
+                topk_ids,
+                topk_weights,
+                next_pred_ids_dev=next_pred_ids_dev,
+                next_layer_idx=next_layer_idx,
+            )
 
         if self.shared_expert is not None:
             routed_out = routed_out + self.shared_expert(x)
         return routed_out
 
-    def _forward_mode_b_with_nvme_stage(self, x: Any, topk_ids: Any, topk_weights: Any) -> Any:
+    def _forward_mode_b_with_nvme_stage(
+        self,
+        x: Any,
+        topk_ids: Any,
+        topk_weights: Any,
+        *,
+        next_pred_ids_dev: Any | None = None,
+        next_layer_idx: int | None = None,
+    ) -> Any:
         """Mode B: resolve resident hits + batch-pread `Tier 2` NVMe SSD misses via Rust `TieredExpertPool`."""
         if self.backend == "mlx":
-            mx.eval(topk_ids, topk_weights)
+            if next_pred_ids_dev is not None and next_layer_idx is not None:
+                # Single fused GPU barrier for BOTH layer l router AND layer l+1 lookahead (halves Metal stalls!)
+                mx.eval(topk_ids, topk_weights, next_pred_ids_dev)
+                pred_eids = np.array(next_pred_ids_dev, dtype=np.int32).reshape(-1).tolist()
+                self.pool.prefetch_layer_hints(next_layer_idx, pred_eids)
+            else:
+                mx.eval(topk_ids, topk_weights)
             ids_np = np.array(topk_ids, dtype=np.int32)
             w_np = np.array(topk_weights, dtype=np.float32)
         else:
+            if next_pred_ids_dev is not None and next_layer_idx is not None:
+                pred_eids = next_pred_ids_dev.detach().cpu().numpy().reshape(-1).tolist()
+                self.pool.prefetch_layer_hints(next_layer_idx, pred_eids)
             ids_np = topk_ids.detach().cpu().numpy().astype(np.int32)
-            w_np = topk_weights.detach().cpu().numpy().astype(np.float32)
+            w_np = topk_weights.detach().float().cpu().numpy()
 
         res_ids, res_w, staged = self.pool.resolve_step_experts(self.layer_idx, ids_np, w_np)
         tmap_np = self.pool.tier_map[self.layer_idx]

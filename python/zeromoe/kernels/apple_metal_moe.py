@@ -1072,6 +1072,19 @@ def metal_moe_2plus2_forward(
     return out_2d.reshape(*orig_prefix, k_dim)
 
 
+_DUMMY_TENSOR_CACHE: dict[tuple[tuple[int, ...], Any], Any] = {}
+
+
+def _get_cached_dummy(shape: tuple[int, ...], dtype: Any) -> Any:
+    key = (shape, dtype)
+    arr = _DUMMY_TENSOR_CACHE.get(key)
+    if arr is None:
+        arr = mx.zeros(shape, dtype=dtype)
+        mx.eval(arr)
+        _DUMMY_TENSOR_CACHE[key] = arr
+    return arr
+
+
 def build_metal_bank_from_numpy(
     is_hot_mask: np.ndarray,
     hot_experts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
@@ -1095,9 +1108,10 @@ def build_metal_bank_from_numpy(
 
     def _stack_or_dummy(items: list[Any], idx: int, dummy_shape: tuple[int, ...], dtype: Any) -> Any:
         if not items:
-            return mx.zeros((1, *dummy_shape), dtype=dtype)
-        arr = np.stack([it[idx] for it in items], axis=0)
-        return mx.array(arr)
+            return _get_cached_dummy((1, *dummy_shape), dtype)
+        if len(items) == 1:
+            return mx.array(items[0][idx][None, ...])
+        return mx.array(np.stack([it[idx] for it in items], axis=0))
 
     k, n = hidden_dim, inter_dim
     bank = Metal2Plus2LayerBank(

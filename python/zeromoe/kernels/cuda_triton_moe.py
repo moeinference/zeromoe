@@ -259,7 +259,9 @@ if HAS_TRITON:
         INTER: tl.constexpr,
         K: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        USE_BF16: tl.constexpr,
     ) -> None:
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -295,7 +297,7 @@ if HAS_TRITON:
                 x_ptr + safe_m[:, None] * K + (g * 64 + offs_k)[None, :],
                 mask=tok_active[:, None],
                 other=0.0,
-            ).to(tl.float16)
+            ).to(COMPUTE_DT)
             x_sum = tl.sum(x_tile.to(tl.float32), axis=1)
 
             col_w = (g * 8 + offs_w4)[None, :]
@@ -303,10 +305,10 @@ if HAS_TRITON:
             pu = tl.load(hot_w_ptr + w_base + offs_u[:, None] * k_words + col_w, mask=mask_n[:, None], other=0)
 
             qg_t = tl.trans(
-                tl.reshape(((pg[:, :, None] >> shifts4[None, None, :]) & 0xF).to(tl.float16), (BLOCK_N, 64))
+                tl.reshape(((pg[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
             )
             qu_t = tl.trans(
-                tl.reshape(((pu[:, :, None] >> shifts4[None, None, :]) & 0xF).to(tl.float16), (BLOCK_N, 64))
+                tl.reshape(((pu[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
             )
 
             dg = tl.dot(x_tile, qg_t)
@@ -321,7 +323,10 @@ if HAS_TRITON:
             acc_u += du * su[None, :] + x_sum[:, None] * zu[None, :]
 
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
-        act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
+        if USE_BF16:
+            act_tile = act_f32.to(tl.bfloat16)
+        else:
+            act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
         slot_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=tok_active, other=0)
         tl.store(
             inter_out_ptr + slot_m[:, None] * INTER + offs_n[None, :],
@@ -345,7 +350,9 @@ if HAS_TRITON:
         K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         DETERMINISTIC: tl.constexpr,
+        USE_BF16: tl.constexpr,
     ) -> None:
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -378,7 +385,7 @@ if HAS_TRITON:
                 act_ptr + slot_m[:, None] * K + (g * 64 + offs_k)[None, :],
                 mask=tok_active[:, None],
                 other=0.0,
-            ).to(tl.float16)
+            ).to(COMPUTE_DT)
             a_sum = tl.sum(a_tile.to(tl.float32), axis=1)
 
             packed = tl.load(
@@ -387,7 +394,7 @@ if HAS_TRITON:
                 other=0,
             )
             q_t = tl.trans(
-                tl.reshape(((packed[:, :, None] >> shifts4[None, None, :]) & 0xF).to(tl.float16), (BLOCK_N, 64))
+                tl.reshape(((packed[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
             )
             dot_q = tl.dot(a_tile, q_t)
 
@@ -424,8 +431,10 @@ if HAS_TRITON:
         K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
+        USE_BF16: tl.constexpr,
     ) -> None:
         """128-byte PCIe-TLP-coalesced unique-expert Cold `Hi-2bit` SwiGLU (`w_cold = (z + 1.5*s4) + 4*s4*q_hi`)."""
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -470,13 +479,13 @@ if HAS_TRITON:
                 x_ptr + safe_m[:, None] * K + (g0 * 64 + offs_x)[None, :],
                 mask=tok_active[:, None],
                 other=0.0,
-            ).to(tl.float16)
+            ).to(COMPUTE_DT)
 
             qg_all = tl.reshape(
-                ((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float16), (BLOCK_N, GSTEP * 64)
+                ((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP * 64)
             )
             qu_all = tl.reshape(
-                ((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float16), (BLOCK_N, GSTEP * 64)
+                ((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP * 64)
             )
 
             sg_raw = tl.load(
@@ -510,14 +519,17 @@ if HAS_TRITON:
             zg_exp = tl.reshape(zg_b, (BLOCK_N, GSTEP * 64))
             zu_exp = tl.reshape(zu_b, (BLOCK_N, GSTEP * 64))
 
-            wg_deq_t = tl.trans((qg_all.to(tl.float32) * sg_exp + zg_exp).to(tl.float16))
-            wu_deq_t = tl.trans((qu_all.to(tl.float32) * su_exp + zu_exp).to(tl.float16))
+            wg_deq_t = tl.trans((qg_all.to(tl.float32) * sg_exp + zg_exp).to(COMPUTE_DT))
+            wu_deq_t = tl.trans((qu_all.to(tl.float32) * su_exp + zu_exp).to(COMPUTE_DT))
 
             acc_g += tl.dot(x_step, wg_deq_t)
             acc_u += tl.dot(x_step, wu_deq_t)
 
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
-        act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
+        if USE_BF16:
+            act_tile = act_f32.to(tl.bfloat16)
+        else:
+            act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
         slot_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=tok_active, other=0)
         tl.store(
             inter_out_ptr + slot_m[:, None] * INTER + offs_n[None, :],
@@ -542,7 +554,9 @@ if HAS_TRITON:
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         DETERMINISTIC: tl.constexpr,
+        USE_BF16: tl.constexpr,
     ) -> None:
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -585,10 +599,10 @@ if HAS_TRITON:
                 act_ptr + slot_m[:, None] * K + (g0 * 64 + offs_x)[None, :],
                 mask=tok_active[:, None],
                 other=0.0,
-            ).to(tl.float16)
+            ).to(COMPUTE_DT)
 
             q_all = tl.reshape(
-                ((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float16), (BLOCK_N, GSTEP * 64)
+                ((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP * 64)
             )
             s_raw = tl.load(
                 cold_s_ptr + s_base + offs_n[:, None] * n_groups + (g0 + offs_gs)[None, :],
@@ -605,7 +619,7 @@ if HAS_TRITON:
             z_b = tl.broadcast_to((z_raw + 1.5 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
             s_exp = tl.reshape(s_b, (BLOCK_N, GSTEP * 64))
             z_exp = tl.reshape(z_b, (BLOCK_N, GSTEP * 64))
-            w_deq_t = tl.trans((q_all.to(tl.float32) * s_exp + z_exp).to(tl.float16))
+            w_deq_t = tl.trans((q_all.to(tl.float32) * s_exp + z_exp).to(COMPUTE_DT))
 
             acc += tl.dot(a_step, w_deq_t)
 
@@ -697,6 +711,7 @@ class CudaTwoStreamMoERunner:
         if not run_hot and not run_cold:
             return torch.zeros((m_tok, k_dim), device=x.device, dtype=x.dtype)
 
+        use_bf16 = x.dtype == torch.bfloat16
         e_flat = expert_ids.to(torch.int32).contiguous().view(-1)
         sc_flat = scores.contiguous().view(-1)
 
@@ -704,9 +719,10 @@ class CudaTwoStreamMoERunner:
             self._scratch_inter is None
             or self._scratch_inter.shape[0] < num_slots
             or self._scratch_inter.shape[1] != inter
+            or self._scratch_inter.dtype != x.dtype
         ):
             self._scratch_inter = torch.empty(
-                (max(num_slots, self.max_slots), inter), device=x.device, dtype=torch.float16
+                (max(num_slots, self.max_slots), inter), device=x.device, dtype=x.dtype
             )
         inter_buf = self._scratch_inter[:num_slots]
 
@@ -777,6 +793,7 @@ class CudaTwoStreamMoERunner:
                         K=k_dim,
                         BLOCK_N=block_n,
                         GSTEP=gstep_13,
+                        USE_BF16=use_bf16,
                     )
                     _cold2_128b_uva_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
                         inter_buf,
@@ -794,6 +811,7 @@ class CudaTwoStreamMoERunner:
                         BLOCK_N=block_n,
                         GSTEP=gstep_2,
                         DETERMINISTIC=deterministic,
+                        USE_BF16=use_bf16,
                     )
                     self.join_ev.record(self.cold_stream)
             else:
@@ -827,6 +845,7 @@ class CudaTwoStreamMoERunner:
                     K=k_dim,
                     BLOCK_N=block_n,
                     GSTEP=gstep_13,
+                    USE_BF16=use_bf16,
                 )
                 _cold2_128b_uva_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
                     inter_buf,
@@ -844,6 +863,7 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=block_n,
                     GSTEP=gstep_2,
                     DETERMINISTIC=deterministic,
+                    USE_BF16=use_bf16,
                 )
 
         if run_hot:
@@ -876,6 +896,7 @@ class CudaTwoStreamMoERunner:
                 INTER=inter,
                 K=k_dim,
                 BLOCK_N=block_n,
+                USE_BF16=use_bf16,
             )
             _hot4_tc_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, block_n))](
                 inter_buf,
@@ -892,6 +913,7 @@ class CudaTwoStreamMoERunner:
                 K=inter,
                 BLOCK_N=block_n,
                 DETERMINISTIC=deterministic,
+                USE_BF16=use_bf16,
             )
 
         if use_2s:

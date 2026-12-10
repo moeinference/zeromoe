@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from zeromoe._rs import PyPleMmapTable
-from zeromoe.blocks.mixers import MLXDenseLinear
+from zeromoe.blocks.mixers import MLXDenseLinear, preferred_torch_dtype
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 
 if HAS_MLX:
@@ -55,7 +55,10 @@ class PLEEngramLayer:
             self.proj_wt = None
         else:
             self.proj_lin = None
-            self.proj_wt = torch.as_tensor(np.ascontiguousarray(scaled_out_in.T), device=device)
+            self._torch_dtype = preferred_torch_dtype(device)
+            self.proj_wt = torch.as_tensor(
+                np.ascontiguousarray(scaled_out_in.T), device=device, dtype=self._torch_dtype
+            )
 
     def forward(self, context_plus_tokens: list[int], m_count: int) -> Any:
         """Gather N-gram memory features for the trailing `m_count` tokens in O(m_count) time."""
@@ -65,4 +68,4 @@ class PLEEngramLayer:
         rows_i8 = np.frombuffer(raw, dtype=np.int8).reshape(m_count, self.feat_dim).astype(np.float16)
         if self.backend == "mlx":
             return self.proj_lin(mx.array(rows_i8))
-        return torch.as_tensor(rows_i8, device=self.device) @ self.proj_wt
+        return torch.as_tensor(rows_i8, device=self.device, dtype=self._torch_dtype) @ self.proj_wt

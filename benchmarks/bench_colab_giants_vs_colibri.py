@@ -243,7 +243,9 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
     p36_ids = tok36.encode(chat_formatted)
     seed36_ids = tok36.encode(LRU_SOURCE_CODE)
 
-    # Warm up Triton kernels for both M=1 and M=16 before timing!
+    # Warm up Triton kernels and enable Whole-Model CUDAGraph for Mode A 1-tok decoding!
+    cg_ok = m_z36.enable_cuda_graph_decode(max_seq_len=2048)
+    print(f"[Phase 2B] Whole-Model CUDAGraph enabled: {cg_ok}", flush=True)
     eng_1tok = CascadedSpecEngine(m_z36, max_draft_tokens=0)
     _ = eng_1tok.generate(p36_ids[:32], max_new_tokens=4, use_radix_cache=False)
     torch.cuda.synchronize()
@@ -269,28 +271,29 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
     del m_z36, eng_1tok, eng_spec
     torch.cuda.empty_cache()
 
-    # 2) ZeroMoE Constrained Cold-SSD (`Mode B`: matching Colibri's `cap=16` + ~2 GB VRAM expert tier with `O_DIRECT`!)
+    # 2) ZeroMoE Constrained Cold-SSD (`Mode B` v0.3.0: `policy=nucleus` + `ExpertFlow-SSD` + Session-LFU Warm!)
     print(
-        "[Phase 2B] Running ZeroMoE Qwen3.6-35B-A3B Cold-SSD Mode B (O_DIRECT, 16 Hot-4bit + 32 Warm-2bit in HBM)...",
+        "[Phase 2B] Running ZeroMoE Qwen3.6-35B-A3B Cold-SSD Mode B (O_DIRECT, nucleus p=0.88 + ExpertFlow-SSD)...",
         flush=True,
     )
     _evict_dir_page_cache(zmoe_36_dir)
     m_z36_ssd = HybridMoEModel.from_zmoe(
         zmoe_36_dir,
-        memory_budget_gb=12.0,
-        policy="turbo",
+        cold_ssd=True,
+        policy="nucleus",
         nocache_ssd=True,
         backend="torch",
         device=dev,
         use_cuda_uva_for_warm=False,
     )
-    # In the exact same ~2 GB expert VRAM budget where Colibri fits ~36 4-bit experts (+16 in RAM = 52),
-    # ZeroMoE's 2+2 `Hi-2bit` (1.8x smaller!) fits 16 Hot-4bit + 32 Warm-2bit = 48 experts/layer directly in HBM!
+    # 16 Hot-4bit + 32 Warm-2bit = 48 experts/layer (~2.4 GB VRAM) + Dynamic Session-LFU promotion + Nucleus p=0.88!
     m_z36_ssd.pool = TieredExpertPool(
         zmoe_36_dir,
         hot_slots_per_layer=16,
         warm_slots_per_layer=32,
-        policy="turbo",
+        policy="nucleus",
+        nucleus_p=0.88,
+        min_ssd_weight=0.035,
         nocache_ssd=True,
     )
     for b in m_z36_ssd.blocks:
@@ -298,11 +301,22 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
         b.moe.use_cuda_uva_for_warm = False
         b.moe.sync_resident_device_bank()
 
-    ppl_36_turbo = compute_sequence_ppl(m_z36_ssd, eval_ids36[:128])
+    ppl_36_nucleus = compute_sequence_ppl(m_z36_ssd, eval_ids36[:128])
     m_z36_ssd.pool.telemetry.nvme_bytes_read = 0
     eng_ssd = CascadedSpecEngine(m_z36_ssd, state_cache=HybridStateCache(block_size=64), max_draft_tokens=15)
     res36_ssd = eng_ssd.generate(p36_ids, max_new_tokens=128, seed_reference_tokens=seed36_ids)
     nvme36_mib = m_z36_ssd.pool.telemetry.nvme_bytes_read / (1024**2)
+    ssd36_tele = {
+        "async_prefetch_hits": m_z36_ssd.pool.telemetry.async_prefetch_hits,
+        "async_prefetch_misses": m_z36_ssd.pool.telemetry.async_prefetch_misses,
+        "lfu_promotions_to_warm": m_z36_ssd.pool.telemetry.lfu_promotions_to_warm,
+        "tier2_nucleus_pruned": m_z36_ssd.pool.telemetry.tier2_nucleus_pruned,
+    }
+    print(
+        f"[Phase 2B] Qwen3.6 Cold-SSD (nucleus p=0.88): {res36_ssd.tok_per_sec} tok/s "
+        f"| PPL={ppl_36_nucleus:.2f} | tele={ssd36_tele}",
+        flush=True,
+    )
 
     del m_z36_ssd, eng_ssd
     torch.cuda.empty_cache()
@@ -311,8 +325,9 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
     phase2["zeromoe_qwen36_35b_l4"] = {
         "conversion_seconds": conv_s,
         "mode_a_vram_allocated_gib": vram_mode_a_gib,
+        "mode_a_cudagraph_enabled": cg_ok,
         "perplexity_2plus2_mode_a": ppl_36_2p2,
-        "perplexity_turbo_mode_b": ppl_36_turbo,
+        "perplexity_nucleus_mode_b": ppl_36_nucleus,
         "mode_a_1tok": asdict(res36_1tok),
         "mode_a_cascaded_spec": {
             **asdict(res36_spec),
@@ -321,9 +336,10 @@ def run_phase2_qwen36_35b_colibri_vs_zeromoe(
         },
         "mode_a_multiturn_fork_ttft_ms": res36_fork.prefill_ms,
         "mode_a_multiturn_matched_tokens": res36_fork.prefill_matched_tokens,
-        "mode_b_cold_ssd_odirect_turbo": {
+        "mode_b_cold_ssd_odirect_nucleus": {
             **asdict(res36_ssd),
             "nvme_mib_per_tok": round(nvme36_mib / max(1, len(res36_ssd.output_tokens)), 2),
+            "telemetry": ssd36_tele,
         },
     }
     return phase2
@@ -357,21 +373,21 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         flush=True,
     )
 
-    # Dense trunk (~16.3 GiB FP16 with CPU embed_tokens) lives in 24 GB L4 VRAM;
-    # Load dense first with cold_ssd=True so the 18.25 GiB host dense dict is freed before pinning Warm-2bit UVA!
-    # 64 Warm-2bit experts/layer (60 * 64 * 3.375 MiB = 13.0 GiB) live in Zero-Copy Pinned PCIe UVA RAM;
-    # Remaining 448 Cold-2bit experts/layer stream via Linux O_DIRECT parallel pread from NVMe SSD!
+    # Dense trunk (~16.9 GiB BF16 with CPU embed_tokens) lives in 24 GB L4 VRAM;
+    # Stream-populate 144 Warm-2bit experts/layer (60 * 144 * 3.375 MiB = 29.2 GiB) into Zero-Copy Pinned UVA
+    # one layer at a time (peak host RAM ~32 GiB / 52 GiB, zero duplicate copy!).
+    # Dynamic Session-LFU promotes real prompt-hot experts from SSD into these 144 UVA slots right after prefill!
     import gc
 
     print(
-        "[Phase 3] Loading 397B (~400B) HybridMoEModel (60L x 512E top-10) onto 1x 24GB L4 + Pinned UVA + NVMe SSD...",
+        "[Phase 3] Loading 397B (~400B) HybridMoEModel BF16 (60L x 512E top-10, 144 Warm-UVA + ExpertFlow-SSD)...",
         flush=True,
     )
     t_load0 = time.perf_counter()
     m_397 = HybridMoEModel.from_zmoe(
         zmoe_397_dir,
         cold_ssd=True,
-        policy="auto",
+        policy="nucleus",
         nocache_ssd=True,
         backend="torch",
         device=dev,
@@ -381,11 +397,15 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     m_397.pool = TieredExpertPool(
         zmoe_397_dir,
         hot_slots_per_layer=0,
-        warm_slots_per_layer=64,
-        policy="auto",
+        warm_slots_per_layer=80,
+        policy="nucleus",
+        nucleus_p=0.88,
+        min_ssd_weight=0.035,
         nocache_ssd=True,
+        defer_warm_load=True,
     )
     for b in m_397.blocks:
+        m_397.pool.populate_layer_warm(b.layer_idx)
         b.moe.pool = m_397.pool
         b.moe.use_cuda_uva_for_warm = True
         b.moe.sync_resident_device_bank()
@@ -393,52 +413,65 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
     gc.collect()
     load_sec = round(time.perf_counter() - t_load0, 2)
     vram_alloc_gib = round(torch.cuda.memory_allocated(dev) / (1024**3), 2)
-    print(f"[Phase 3] 397B loaded in {load_sec}s! GPU VRAM allocated: {vram_alloc_gib} GiB / 22.5 GiB", flush=True)
+    print(
+        f"[Phase 3] 397B BF16 loaded in {load_sec}s! GPU VRAM: {vram_alloc_gib} GiB / 22.5 GiB "
+        f"| Warm UVA: {m_397.pool.warm_cap}/512 per layer | dtype={m_397.embed_w.dtype}",
+        flush=True,
+    )
 
     tok397 = SlabTokenizer(zmoe_397_dir, vocab_size=m_397.vocab_size)
     chat_397 = f"<|im_start|>user\n{GIANT_397B_PROMPT}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n"
     p397_ids = tok397.encode(chat_397)
 
-    # Run 1: Fresh open-ended Python code generation on 397B (`policy=auto`, 0 pruning)!
+    # Run 1: Open-ended Python code generation on 397B BF16 (`nucleus p=0.88` + Session-LFU Warm + ExpertFlow-SSD)!
     m_397.pool.telemetry.nvme_bytes_read = 0
     cache_397 = HybridStateCache(block_size=64, max_slots=8)
     eng_397 = CascadedSpecEngine(m_397, state_cache=cache_397, max_draft_tokens=7)
-    print(f"[Phase 3] Generating 64 tokens from 397B (~400B) model (prompt={len(p397_ids)} tokens)...", flush=True)
+    print(f"[Phase 3] Generating 64 tokens from 397B (~400B) BF16 model (prompt={len(p397_ids)} tokens)...", flush=True)
     res_397_open = eng_397.generate(
         p397_ids, max_new_tokens=64, eos_token_ids=tok397.eos_token_ids, use_radix_cache=False
     )
     text_397_open = tok397.decode(res_397_open.output_tokens)
     nvme_open_mib = m_397.pool.telemetry.nvme_bytes_read / (1024**2)
+    open_tele = {
+        "tier1_warm_hits": m_397.pool.telemetry.tier1_warm_hits,
+        "tier2_ssd_hits": m_397.pool.telemetry.tier2_ssd_hits,
+        "async_prefetch_hits": m_397.pool.telemetry.async_prefetch_hits,
+        "async_prefetch_misses": m_397.pool.telemetry.async_prefetch_misses,
+        "lfu_promotions_to_warm": m_397.pool.telemetry.lfu_promotions_to_warm,
+        "tier2_nucleus_pruned": m_397.pool.telemetry.tier2_nucleus_pruned,
+    }
     print(
-        f"[Phase 3] 397B Open Code Gen: TTFT={res_397_open.prefill_ms:.1f} ms | {res_397_open.tok_per_sec} tok/s!",
+        f"[Phase 3] 397B BF16 Open Code Gen: TTFT={res_397_open.prefill_ms:.1f} ms | {res_397_open.tok_per_sec} tok/s "
+        f"| tele={open_tele}",
         flush=True,
     )
-    print(f"[Phase 3] 397B LIVE TEXT:\n{text_397_open}\n", flush=True)
+    print(f"[Phase 3] 397B LIVE PYTHON CODE:\n{text_397_open}\n", flush=True)
     torch.cuda.empty_cache()
 
-    # Run 2: Multi-turn code refactoring on 397B (`HybridStateCache` TTFT + `SuffixAutomaton` coalesced SSD verify!)
+    # Run 2: Multi-turn code refactoring on 397B BF16 (`HybridStateCache` + `SuffixAutomaton` + Session-LFU Warm!)
     edit_397 = f"<|im_start|>user\n{PROMPT_USER}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n"
     p397_edit = tok397.encode(edit_397)
     seed397 = tok397.encode(LRU_SOURCE_CODE)
     m_397.pool.telemetry.nvme_bytes_read = 0
     res_397_edit = eng_397.generate(
         p397_edit,
-        max_new_tokens=64,
+        max_new_tokens=96,
         seed_reference_tokens=seed397,
         eos_token_ids=tok397.eos_token_ids,
     )
     text_397_edit = tok397.decode(res_397_edit.output_tokens)
     nvme_edit_mib = m_397.pool.telemetry.nvme_bytes_read / (1024**2)
     print(
-        f"[Phase 3] 397B File Edit: TTFT={res_397_edit.prefill_ms:.1f} ms | {res_397_edit.tok_per_sec} tok/s "
+        f"[Phase 3] 397B BF16 File Edit: TTFT={res_397_edit.prefill_ms:.1f} ms | {res_397_edit.tok_per_sec} tok/s "
         f"| tok/verify={res_397_edit.mean_tokens_per_verify}",
         flush=True,
     )
-    print(f"[Phase 3] 397B EDIT TEXT:\n{text_397_edit[:400]}\n", flush=True)
+    print(f"[Phase 3] 397B EDIT CODE:\n{text_397_edit[:500]}\n", flush=True)
 
     # Run 3: Multi-turn follow-up hitting 397B HybridStateCache!
     follow_397 = [*p397_edit, *tok397.encode("\nAdd a `clear(self)` method:\n")]
-    res_397_turn2 = eng_397.generate(follow_397, max_new_tokens=32, seed_reference_tokens=seed397)
+    res_397_turn2 = eng_397.generate(follow_397, max_new_tokens=48, seed_reference_tokens=seed397)
 
     warm_cap_397 = m_397.pool.warm_cap
     cold_ssd_397 = 512 - warm_cap_397
@@ -449,6 +482,7 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         "model_id": "mlx-community/Qwen3.5-397B-A17B-4bit",
         "total_parameters_billions": 397,
         "active_parameters_billions": 17,
+        "dtype": "bfloat16",
         "architecture": "60 layers (45 GatedDeltaNet + 15 Gated GQA), 512 experts top-10 + shared expert",
         "colibri_fp8_size_gib": 378.26,
         "colibri_fits_on_231gib_nvme": False,
@@ -461,6 +495,7 @@ def run_phase3_real_qwen35_397b_giant_on_single_24gb_l4(dev: torch.device) -> di
         "open_code_generation": {
             **asdict(res_397_open),
             "nvme_mib_per_tok": round(nvme_open_mib / max(1, len(res_397_open.output_tokens)), 2),
+            "telemetry": open_tele,
             "generated_text": text_397_open,
         },
         "agentic_file_refactoring": {

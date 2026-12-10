@@ -8,6 +8,8 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 pub const PAGE_ALIGN: usize = 4096;
 
@@ -253,6 +255,239 @@ impl Drop for NvmeSlabFile {
     }
 }
 
+struct PrefetchJob {
+    layer_idx: usize,
+    buf_idx: usize,
+    expert_ids: Vec<usize>,
+}
+
+struct PrefetchSlotState {
+    in_flight: bool,
+    ready_layer: Option<usize>,
+    ready_experts: Vec<usize>,
+    bytes_read: usize,
+    last_error: Option<String>,
+}
+
+struct SharedPrefetchState {
+    pending: Option<PrefetchJob>,
+    shutdown: bool,
+    slots: [PrefetchSlotState; 2],
+}
+
+/// True double-buffered `O_DIRECT` / `F_NOCACHE` background NVMe prefetcher (`ExpertFlow-SSD`).
+///
+/// Overlaps `Layer l+1` parallel `rayon` `pread` directly behind `Layer l` GPU MoE compute using
+/// alternating 4KB-aligned `AlignedArena[0..1]` buffers with zero thread-spawn overhead per layer.
+pub struct AsyncSlabPrefetcher {
+    arenas: [Arc<AlignedArena>; 2],
+    state: Arc<(Mutex<SharedPrefetchState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    direct_active: bool,
+    stride_bytes: usize,
+}
+
+impl AsyncSlabPrefetcher {
+    pub fn open(
+        path: &Path,
+        num_layers: usize,
+        num_experts: usize,
+        record_bytes: usize,
+        num_slots: usize,
+        nocache: bool,
+    ) -> io::Result<Self> {
+        let slab = Arc::new(NvmeSlabFile::open(
+            path,
+            num_layers,
+            num_experts,
+            record_bytes,
+            nocache,
+        )?);
+        let direct_active = slab.direct_active();
+        let stride_bytes = slab.stride_bytes();
+        let arenas = [
+            Arc::new(AlignedArena::new(num_slots, record_bytes)),
+            Arc::new(AlignedArena::new(num_slots, record_bytes)),
+        ];
+        let state = Arc::new((
+            Mutex::new(SharedPrefetchState {
+                pending: None,
+                shutdown: false,
+                slots: [
+                    PrefetchSlotState {
+                        in_flight: false,
+                        ready_layer: None,
+                        ready_experts: Vec::new(),
+                        bytes_read: 0,
+                        last_error: None,
+                    },
+                    PrefetchSlotState {
+                        in_flight: false,
+                        ready_layer: None,
+                        ready_experts: Vec::new(),
+                        bytes_read: 0,
+                        last_error: None,
+                    },
+                ],
+            }),
+            Condvar::new(),
+        ));
+
+        let w_slab = Arc::clone(&slab);
+        let w_arenas = [Arc::clone(&arenas[0]), Arc::clone(&arenas[1])];
+        let w_state = Arc::clone(&state);
+
+        let worker = thread::spawn(move || loop {
+            let job = {
+                let (lock, cv) = &*w_state;
+                let mut st = lock.lock().unwrap();
+                while st.pending.is_none() && !st.shutdown {
+                    st = cv.wait(st).unwrap();
+                }
+                if st.shutdown && st.pending.is_none() {
+                    return;
+                }
+                st.pending.take().unwrap()
+            };
+
+            let max_slots = w_arenas[job.buf_idx].num_slots();
+            let capped: Vec<usize> = job.expert_ids.into_iter().take(max_slots).collect();
+            let tasks: Vec<(usize, usize, usize)> = capped
+                .iter()
+                .enumerate()
+                .map(|(slot, &eid)| (job.layer_idx, eid, slot))
+                .collect();
+
+            let res = if tasks.is_empty() {
+                Ok(0usize)
+            } else {
+                w_slab.pread_batch_into_arena(&w_arenas[job.buf_idx], &tasks)
+            };
+
+            let (lock, cv) = &*w_state;
+            let mut st = lock.lock().unwrap();
+            let slot_st = &mut st.slots[job.buf_idx];
+            slot_st.in_flight = false;
+            match res {
+                Ok(nbytes) => {
+                    slot_st.ready_layer = Some(job.layer_idx);
+                    slot_st.ready_experts = capped;
+                    slot_st.bytes_read = nbytes;
+                    slot_st.last_error = None;
+                }
+                Err(e) => {
+                    slot_st.ready_layer = None;
+                    slot_st.ready_experts.clear();
+                    slot_st.bytes_read = 0;
+                    slot_st.last_error = Some(e.to_string());
+                }
+            }
+            cv.notify_all();
+        });
+
+        Ok(Self {
+            arenas,
+            state,
+            worker: Some(worker),
+            direct_active,
+            stride_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn direct_active(&self) -> bool {
+        self.direct_active
+    }
+
+    #[inline]
+    pub fn stride_bytes(&self) -> usize {
+        self.stride_bytes
+    }
+
+    #[inline]
+    pub fn arena_ptr(&self, buf_idx: usize) -> usize {
+        self.arenas[buf_idx & 1].as_ptr()
+    }
+
+    #[inline]
+    pub fn arena_slot_stride(&self, buf_idx: usize) -> usize {
+        self.arenas[buf_idx & 1].slot_stride()
+    }
+
+    #[inline]
+    pub fn arena_num_slots(&self, buf_idx: usize) -> usize {
+        self.arenas[buf_idx & 1].num_slots()
+    }
+
+    #[inline]
+    pub fn arena_total_bytes(&self, buf_idx: usize) -> usize {
+        self.arenas[buf_idx & 1].total_bytes()
+    }
+
+    /// Enqueue a non-blocking `O_DIRECT` / `F_NOCACHE` prefetch for `layer_idx` into `buf_idx = layer_idx & 1`.
+    pub fn submit(&self, layer_idx: usize, expert_ids: Vec<usize>) {
+        let buf_idx = layer_idx & 1;
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while st.slots[buf_idx].in_flight {
+            st = cv.wait(st).unwrap();
+        }
+        st.slots[buf_idx].in_flight = true;
+        st.slots[buf_idx].ready_layer = None;
+        st.slots[buf_idx].ready_experts.clear();
+        st.slots[buf_idx].bytes_read = 0;
+        st.slots[buf_idx].last_error = None;
+        st.pending = Some(PrefetchJob {
+            layer_idx,
+            buf_idx,
+            expert_ids,
+        });
+        cv.notify_all();
+    }
+
+    /// Wait for any in-flight prefetch on `layer_idx` and return `(buf_idx, ready_expert_ids, bytes_read)`.
+    pub fn wait_layer(&self, layer_idx: usize) -> io::Result<(usize, Vec<usize>, usize)> {
+        let buf_idx = layer_idx & 1;
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while st.slots[buf_idx].in_flight
+            || st
+                .pending
+                .as_ref()
+                .map(|j| j.buf_idx == buf_idx)
+                .unwrap_or(false)
+        {
+            st = cv.wait(st).unwrap();
+        }
+        let slot_st = &mut st.slots[buf_idx];
+        if let Some(err) = slot_st.last_error.take() {
+            return Err(io::Error::new(io::ErrorKind::Other, err));
+        }
+        if slot_st.ready_layer == Some(layer_idx) {
+            slot_st.ready_layer = None;
+            let eids = std::mem::take(&mut slot_st.ready_experts);
+            let nbytes = slot_st.bytes_read;
+            slot_st.bytes_read = 0;
+            return Ok((buf_idx, eids, nbytes));
+        }
+        Ok((buf_idx, Vec::new(), 0))
+    }
+}
+
+impl Drop for AsyncSlabPrefetcher {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            st.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +531,43 @@ mod tests {
             assert_eq!(sl[0], tag);
             assert_eq!(sl[record_bytes - 1], tag.wrapping_add(((record_bytes - 1) & 0x7F) as u8));
         }
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_async_double_buffered_prefetcher_parity() {
+        let tmp_path = std::env::temp_dir().join("zeromoe_test_async_prefetch.bin");
+        let num_layers = 4;
+        let num_experts = 8;
+        let record_bytes = 4096;
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            for l in 0..num_layers {
+                for e in 0..num_experts {
+                    let tag = ((l * 17 + e * 5 + 3) & 0xFF) as u8;
+                    let buf = vec![tag; record_bytes];
+                    f.write_all(&buf).unwrap();
+                }
+            }
+            f.sync_all().unwrap();
+        }
+
+        let pf = AsyncSlabPrefetcher::open(&tmp_path, num_layers, num_experts, record_bytes, 8, true).unwrap();
+        pf.submit(0, vec![2, 5]);
+        let (b0, e0, n0) = pf.wait_layer(0).unwrap();
+        assert_eq!(b0, 0);
+        assert_eq!(e0, vec![2, 5]);
+        assert_eq!(n0, 2 * record_bytes);
+        // Submit layer 1 while reading layer 0's arena (double-buffered, zero race!)
+        pf.submit(1, vec![0, 7, 3]);
+        assert_eq!(pf.arenas[0].slot_slice(0, 1)[0], ((0 * 17 + 2 * 5 + 3) & 0xFF) as u8);
+        assert_eq!(pf.arenas[0].slot_slice(1, 1)[0], ((0 * 17 + 5 * 5 + 3) & 0xFF) as u8);
+        let (b1, e1, n1) = pf.wait_layer(1).unwrap();
+        assert_eq!(b1, 1);
+        assert_eq!(e1, vec![0, 7, 3]);
+        assert_eq!(n1, 3 * record_bytes);
+        assert_eq!(pf.arenas[1].slot_slice(1, 1)[0], ((1 * 17 + 7 * 5 + 3) & 0xFF) as u8);
 
         let _ = std::fs::remove_file(&tmp_path);
     }

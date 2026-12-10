@@ -28,6 +28,17 @@ if HAS_TORCH:
     import torch.nn.functional as F
 
 
+def preferred_torch_dtype(device: Any = None) -> Any:
+    """Return `torch.bfloat16` on CUDA `sm_80+` (prevents 400B FP16 overflow at 0 speed cost), else `float16`."""
+    if not HAS_TORCH:
+        return None
+    if device is not None and str(device).startswith("cuda") and torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability(device)
+        if major >= 8:
+            return torch.bfloat16
+    return torch.float16
+
+
 class MLXDenseLinear:
     """Fast MLX linear layer auto-using 4-bit `mx.quantized_matmul` on real models (`in_dim >= 512`)."""
 
@@ -106,7 +117,7 @@ class RMSNorm:
         if backend == "mlx":
             self.weight = mx.array(w_f32.astype(np.float16))
         else:
-            self.weight = torch.as_tensor(w_f32.astype(np.float16), device=device)
+            self.weight = torch.as_tensor(w_f32, device=device, dtype=preferred_torch_dtype(device))
 
     def __call__(self, x: Any) -> Any:
         if self.backend == "mlx":
@@ -251,10 +262,12 @@ class GatedDeltaNetMixer(SequenceMixer):
             self.dt_bias = mx.array(dt_b)
             self.neg_exp_a = mx.array(-np.exp(a_lg))
         else:
-            self.in_proj_wt = torch.as_tensor(in_proj_w.T.astype(np.float16), device=device)
-            self.conv_w = torch.as_tensor(conv_w.reshape(self.qkv_dim, conv_kernel).astype(np.float16), device=device)
+            dt = preferred_torch_dtype(device)
+            self._torch_dtype = dt
+            self.in_proj_wt = torch.as_tensor(in_proj_w.T, device=device, dtype=dt)
+            self.conv_w = torch.as_tensor(conv_w.reshape(self.qkv_dim, conv_kernel), device=device, dtype=dt)
             self.out_norm = RMSNorm(out_norm_w, eps=rms_norm_eps, backend="torch", device=device)
-            self.out_proj_wt = torch.as_tensor(out_proj_w.T.astype(np.float16), device=device)
+            self.out_proj_wt = torch.as_tensor(out_proj_w.T, device=device, dtype=dt)
             self.dt_bias = torch.as_tensor(dt_b, device=device, dtype=torch.float32)
             self.neg_exp_a = torch.as_tensor(-np.exp(a_lg), device=device, dtype=torch.float32)
 
@@ -270,8 +283,14 @@ class GatedDeltaNetMixer(SequenceMixer):
             self._state = mx.zeros((self.num_heads, self.dv, self.dk), dtype=mx.float32)
             self._conv_buf = mx.zeros((self.conv_kernel - 1, self.qkv_dim), dtype=mx.float16)
         else:
-            self._state = torch.zeros((self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32)
-            self._conv_buf = torch.zeros((self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=torch.float16)
+            if hasattr(self, "_state") and self._state is not None and self._state.device == self.device:
+                self._state.zero_()
+                self._conv_buf.zero_()
+            else:
+                self._state = torch.zeros((self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32)
+                self._conv_buf = torch.zeros(
+                    (self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
+                )
 
     def seq_len(self) -> int:
         return self._pos
@@ -539,10 +558,12 @@ class StandardGQAMixer(SequenceMixer):
             )
             self._inv_freq: Any = None
         else:
-            self.q_wt = torch.as_tensor(q_proj_w.T.astype(np.float16), device=device)
-            self.k_wt = torch.as_tensor(k_proj_w.T.astype(np.float16), device=device)
-            self.v_wt = torch.as_tensor(v_proj_w.T.astype(np.float16), device=device)
-            self.o_wt = torch.as_tensor(o_proj_w.T.astype(np.float16), device=device)
+            dt = preferred_torch_dtype(device)
+            self._torch_dtype = dt
+            self.q_wt = torch.as_tensor(q_proj_w.T, device=device, dtype=dt)
+            self.k_wt = torch.as_tensor(k_proj_w.T, device=device, dtype=dt)
+            self.v_wt = torch.as_tensor(v_proj_w.T, device=device, dtype=dt)
+            self.o_wt = torch.as_tensor(o_proj_w.T, device=device, dtype=dt)
             self.q_norm = (
                 RMSNorm(q_norm_w, eps=rms_norm_eps, unit_offset=unit_offset_rmsnorm, backend="torch", device=device)
                 if q_norm_w is not None
@@ -583,8 +604,8 @@ class StandardGQAMixer(SequenceMixer):
         if self.backend != "torch":
             return
         cap = int(max_seq_len)
-        nk = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=torch.float16)
-        nv = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=torch.float16)
+        nk = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=self._torch_dtype)
+        nv = torch.zeros((cap, self.num_kv_heads, self.head_dim), device=self.device, dtype=self._torch_dtype)
         if self._k_cache is not None and self._kv_len > 0:
             n_copy = min(self._kv_len, cap)
             nk[:n_copy].copy_(self._k_cache[:n_copy])
@@ -891,8 +912,9 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
             self.idx_q_wt = mx.array(idx_q_w.T.astype(np.float16))
             self.idx_k_wt = mx.array(idx_k_w.T.astype(np.float16))
         else:
-            self.idx_q_wt = torch.as_tensor(idx_q_w.T.astype(np.float16), device=device)
-            self.idx_k_wt = torch.as_tensor(idx_k_w.T.astype(np.float16), device=device)
+            dt = preferred_torch_dtype(device)
+            self.idx_q_wt = torch.as_tensor(idx_q_w.T, device=device, dtype=dt)
+            self.idx_k_wt = torch.as_tensor(idx_k_w.T, device=device, dtype=dt)
         self._idx_k_cache: Any = None
 
     def reset_state(self) -> None:

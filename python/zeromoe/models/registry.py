@@ -21,7 +21,7 @@ from zeromoe.blocks import (
     StandardGQAMixer,
     TieredMoELayer,
 )
-from zeromoe.blocks.mixers import MLXDenseLinear
+from zeromoe.blocks.mixers import MLXDenseLinear, preferred_torch_dtype
 from zeromoe.hw_profile import TierAllocationPlan, plan_tier_allocation, probe_hardware
 from zeromoe.kernels import HAS_MLX, HAS_TORCH, CudaTwoStreamMoERunner
 from zeromoe.models.specs import ModelAdapterSpec, resolve_model_spec
@@ -73,8 +73,18 @@ class HybridMoEBlock:
         m_out = self.mixer.forward(self.input_norm(h))
         return self.attn_res.apply(h, m_out)
 
-    def forward_moe_stage(self, h_mid: Any) -> Any:
-        moe_out = self.moe.forward(self.post_attn_norm(h_mid))
+    def forward_moe_stage(
+        self,
+        h_mid: Any,
+        *,
+        next_pred_ids_dev: Any | None = None,
+        next_layer_idx: int | None = None,
+    ) -> Any:
+        moe_out = self.moe.forward(
+            self.post_attn_norm(h_mid),
+            next_pred_ids_dev=next_pred_ids_dev,
+            next_layer_idx=next_layer_idx,
+        )
         return self.moe_res.apply(h_mid, moe_out)
 
 
@@ -117,10 +127,11 @@ class HybridMoEModel:
             self._embed_on_cpu = False
         else:
             # For 200B-400B giants (>1 GB embedding table), keep embed_tokens in host RAM to save >2 GB GPU VRAM
+            dt = preferred_torch_dtype(device)
             self._embed_on_cpu = (embed_w.shape[0] * embed_w.shape[1] * 2) > 1_000_000_000
             emb_dev = "cpu" if self._embed_on_cpu else device
-            self.embed_w = torch.as_tensor(embed_w.astype(np.float16), device=emb_dev)
-            self.lm_head_wt = torch.as_tensor(lm_head_w.T.astype(np.float16), device=device)
+            self.embed_w = torch.as_tensor(embed_w, device=emb_dev, dtype=dt)
+            self.lm_head_wt = torch.as_tensor(lm_head_w.T, device=device, dtype=dt)
             self.lm_head_lin = None
 
         self._token_history: list[int] = []
@@ -128,7 +139,7 @@ class HybridMoEModel:
         self._cg_enabled: bool = False
         self._cg_max_seq_len: int = 0
         self._cg_graph_1tok: Any = None
-        self._cg_in_ids_1tok: Any = None
+        self._cg_in_h_1tok: Any = None
         self._cg_out_logits_1tok: Any = None
         self._cg_out_hidden_1tok: Any = None
 
@@ -202,7 +213,6 @@ class HybridMoEModel:
             or not HAS_TORCH
             or not torch.cuda.is_available()
             or not self.is_mode_a
-            or self._embed_on_cpu
             or self.ple_layer is not None
         ):
             return False
@@ -217,10 +227,11 @@ class HybridMoEModel:
     def _capture_cuda_graph_1tok(self) -> None:
         assert HAS_TORCH and self.device is not None
         saved_state = self.export_prefix_state()
-        self._cg_in_ids_1tok = torch.zeros((1,), device=self.device, dtype=torch.int64)
+        dt = preferred_torch_dtype(self.device)
+        self._cg_in_h_1tok = torch.zeros((1, self.hidden_dim), device=self.device, dtype=dt)
 
         def _body() -> tuple[Any, Any]:
-            h = self.embed_w.index_select(0, self._cg_in_ids_1tok)
+            h = self._cg_in_h_1tok
             for blk in self.blocks:
                 h_mid = blk.forward_mixer_stage(h)
                 h = blk.forward_moe_stage(h_mid)
@@ -260,9 +271,8 @@ class HybridMoEModel:
         ):
             if self._cg_graph_1tok is None:
                 self._capture_cuda_graph_1tok()
-            tid = int(token_ids[0])
-            self._token_history.append(tid)
-            self._cg_in_ids_1tok.fill_(tid)
+            h_in = self.embed_tokens(token_ids)
+            self._cg_in_h_1tok.copy_(h_in)
             self._cg_graph_1tok.replay()
             for blk in self.blocks:
                 if hasattr(blk.mixer, "_pos"):
@@ -274,16 +284,22 @@ class HybridMoEModel:
             return self._cg_out_logits_1tok, self._cg_out_hidden_1tok
 
         h = self.embed_tokens(token_ids)
-        use_lookahead = enable_nvme_lookahead and (not self.is_mode_a) and (not self.pool.nocache_ssd)
+        use_lookahead = (
+            enable_nvme_lookahead
+            and (not self.is_mode_a)
+            and (self.pool.async_prefetcher is not None or not self.pool.nocache_ssd)
+        )
         n_layers = len(self.blocks)
 
         for idx, blk in enumerate(self.blocks):
             h_mid = blk.forward_mixer_stage(h)
+            next_pred_dev = None
+            next_l = None
             if use_lookahead and (idx + 1) < n_layers:
                 nxt = self.blocks[idx + 1]
-                pred_eids = nxt.moe.predict_expert_ids(nxt.post_attn_norm(h_mid))
-                self.pool.prefetch_layer_hints(idx + 1, pred_eids)
-            h = blk.forward_moe_stage(h_mid)
+                next_pred_dev, _ = nxt.moe.router(nxt.post_attn_norm(h_mid))
+                next_l = idx + 1
+            h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
 
         logits = self.project_logits(h)
         if self.pool.lfu.step_and_maybe_decay():
@@ -293,6 +309,27 @@ class HybridMoEModel:
     def forward(self, token_ids: list[int] | np.ndarray) -> Any:
         logits, _ = self.forward_with_hidden(token_ids)
         return logits
+
+    def warm_session_experts(
+        self,
+        *,
+        min_hits: int = 1,
+        max_swaps: int | None = None,
+        keep_cpu_copy: bool = True,
+    ) -> int:
+        """Promote session-hot `Tier 2 SSD` experts into `Tier 1 Warm-2bit` RAM/UVA across all layers."""
+        total_swaps = 0
+        for idx, blk in enumerate(self.blocks):
+            swapped = self.pool.promote_session_lfu_to_warm(
+                idx,
+                min_hits=min_hits,
+                max_swaps=max_swaps,
+                keep_cpu_copy=keep_cpu_copy,
+            )
+            if swapped:
+                blk.moe.apply_warm_slot_updates(swapped)
+                total_swaps += len(swapped)
+        return total_swaps
 
     def rebalance_hot_experts(self, hysteresis: int = 2) -> int:
         """Promote newly hot experts across all layers into `Tier 0 4-bit` by fetching `experts_lo.bin`."""

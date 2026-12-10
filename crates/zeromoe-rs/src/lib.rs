@@ -15,7 +15,7 @@ use bitplane_simd::{
     dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_hi_lo_words_to_int4, pack_2plus2_g64_f32,
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
-use nvme_pool::{AlignedArena, NvmeSlabFile};
+use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, NvmeSlabFile};
 use ple_mmap::PleMmapTable;
 use suffix_automaton::TokenSuffixAutomaton;
 
@@ -253,6 +253,69 @@ impl PyNvmeSlabReader {
 }
 
 #[pyclass]
+pub struct PyAsyncSlabPrefetcher {
+    inner: AsyncSlabPrefetcher,
+}
+
+#[pymethods]
+impl PyAsyncSlabPrefetcher {
+    #[new]
+    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, num_slots=160, nocache=true))]
+    fn new(
+        path: String,
+        num_layers: usize,
+        num_experts: usize,
+        record_bytes: usize,
+        num_slots: usize,
+        nocache: bool,
+    ) -> PyResult<Self> {
+        let inner = AsyncSlabPrefetcher::open(
+            &PathBuf::from(path),
+            num_layers,
+            num_experts,
+            record_bytes,
+            num_slots,
+            nocache,
+        )
+        .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn direct_active(&self) -> bool {
+        self.inner.direct_active()
+    }
+
+    fn stride_bytes(&self) -> usize {
+        self.inner.stride_bytes()
+    }
+
+    fn arena_ptr(&self, buf_idx: usize) -> usize {
+        self.inner.arena_ptr(buf_idx)
+    }
+
+    fn arena_slot_stride(&self, buf_idx: usize) -> usize {
+        self.inner.arena_slot_stride(buf_idx)
+    }
+
+    fn arena_num_slots(&self, buf_idx: usize) -> usize {
+        self.inner.arena_num_slots(buf_idx)
+    }
+
+    fn arena_total_bytes(&self, buf_idx: usize) -> usize {
+        self.inner.arena_total_bytes(buf_idx)
+    }
+
+    fn submit(&self, py: Python<'_>, layer_idx: usize, expert_ids: Vec<usize>) {
+        py.allow_threads(|| self.inner.submit(layer_idx, expert_ids));
+    }
+
+    fn wait_layer(&self, py: Python<'_>, layer_idx: usize) -> PyResult<(usize, Vec<usize>, usize)> {
+        py.allow_threads(|| self.inner.wait_layer(layer_idx))
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+}
+
+#[pyclass]
 pub struct PySuffixAutomaton {
     inner: TokenSuffixAutomaton,
 }
@@ -417,6 +480,7 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
     m.add_class::<PyAlignedArena>()?;
     m.add_class::<PyNvmeSlabReader>()?;
+    m.add_class::<PyAsyncSlabPrefetcher>()?;
     m.add_class::<PySuffixAutomaton>()?;
     m.add_class::<PyPleMmapTable>()?;
     m.add_class::<PyOnlineLfuTracker>()?;

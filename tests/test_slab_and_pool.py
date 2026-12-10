@@ -124,3 +124,65 @@ def test_block_fp8_e4m3_dequantizer() -> None:
     scale = np.array([[0.25]], dtype=np.float32)
     deq = dequantize_block_fp8(raw, scale, block=128)
     assert np.allclose(deq, 0.5)
+
+
+def test_expertflow_ssd_async_prefetch_session_lfu_and_nucleus(tmp_path: Path) -> None:
+    rng = np.random.default_rng(77)
+    num_layers, num_experts, k_dim, n_dim = 2, 16, 128, 64
+    slab_dir = tmp_path / "ef_ssd.zmoe"
+
+    def _gen():
+        for l_idx in range(num_layers):
+            for e_idx in range(num_experts):
+                yield (
+                    l_idx,
+                    e_idx,
+                    rng.standard_normal((2 * n_dim, k_dim)).astype(np.float32) * 0.05,
+                    rng.standard_normal((k_dim, n_dim)).astype(np.float32) * 0.05,
+                )
+
+    build_zmoe_slab_from_experts(
+        slab_dir,
+        model_id="test-ef-ssd",
+        model_type="qwen4_moe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=4,
+        hidden_dim=k_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_gen(),
+        dense_tensors={"model.embed_tokens.weight": np.ones((16, k_dim), dtype=np.float16)},
+    )
+
+    pool = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=0,
+        warm_slots_per_layer=4,
+        policy="nucleus",
+        nucleus_p=0.88,
+        min_ssd_weight=0.04,
+        nocache_ssd=True,
+    )
+    assert pool.async_prefetcher is not None
+
+    # 1) Async double-buffered prefetch hits cleanly with zero extra disk miss!
+    n_sub = pool.submit_async_prefetch(0, [10, 12])
+    assert n_sub == 2
+    ids = np.array([[10, 12, 14, 15]], dtype=np.int32)
+    # 10 (0.55) + 12 (0.35) already reach 0.90 >= 0.88; 14 (0.08) and 15 (0.02) are uncached SSD tails -> pruned!
+    ws = np.array([[0.55, 0.35, 0.08, 0.02]], dtype=np.float32)
+    res_ids, res_ws, staged = pool.resolve_step_experts(0, ids, ws)
+    assert pool.telemetry.async_prefetch_hits == 2
+    assert pool.telemetry.async_prefetch_misses == 0
+    assert pool.telemetry.tier2_nucleus_pruned == 2
+    assert res_ids[0, 2] == -1 and res_ids[0, 3] == -1
+    assert abs(float(res_ws[0].sum()) - 1.0) < 1e-5
+    assert 10 in staged and 12 in staged and 14 not in staged
+
+    # 2) Dynamic Session-LFU SSD -> Warm promotion replaces static 0..3 with actual session-hot 10, 12!
+    for _ in range(5):
+        pool.lfu.record_layer(0, [10, 12])
+    swapped = pool.promote_session_lfu_to_warm(0, min_hits=2)
+    assert len(swapped) >= 2
+    assert pool.tier_map[0, 10] <= -2 and pool.tier_map[0, 12] <= -2
+    assert pool.telemetry.lfu_promotions_to_warm >= 2

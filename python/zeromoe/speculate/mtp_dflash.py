@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from zeromoe.blocks.mixers import RMSNorm
+from zeromoe.blocks.mixers import RMSNorm, preferred_torch_dtype
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models.registry import HybridMoEModel
 
@@ -108,7 +108,7 @@ class NativeMTPRunner:
         if model.backend == "mlx":
             self.fc_wt = mx.array(mw.fc_w.T.astype(np.float16))
         else:
-            self.fc_wt = torch.as_tensor(mw.fc_w.T.astype(np.float16), device=model.device)
+            self.fc_wt = torch.as_tensor(mw.fc_w.T, device=model.device, dtype=preferred_torch_dtype(model.device))
 
     def prepare_prompt(self, prompt_tokens: list[int]) -> None:
         self.fr_head.refresh_with_prompt(prompt_tokens)

@@ -161,6 +161,8 @@ class CascadedSpecEngine:
             logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens)
             last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
         prefill_ms = (time.perf_counter() - t0) * 1000.0
+        if not self.model.is_mode_a and self.model.pool.warm_cap > 0 and len(prompt_tokens) >= 8:
+            self.model.warm_session_experts(min_hits=1, keep_cpu_copy=(self.model.backend == "mlx"))
 
         t_dec0 = time.perf_counter()
         first_tok = self._select_token(last_logits[0], temperature=temperature, allowed_token_ids=allowed_token_ids)
