@@ -127,20 +127,21 @@ maturin develop --release
 ### CLI usage
 
 ```bash
-# 1. Stream-pull and pack a HuggingFace or MLX MoE checkpoint
+# One-command run (auto-pulls, Zipf-calibrates once, and opens streaming chat)
+zmoe run qwen3.6-35b
+
+# Serve OpenAI-compatible /v1 HTTP and watch live tok/s + tier hit-rates in another terminal
+zmoe run qwen3.6-35b --serve --port 8000
+zmoe top --url http://127.0.0.1:8000
+
+# List cached local .zmoe slabs and built-in model aliases
+zmoe list
+
+# Manual pull, calibration, tier planning, and standard benchmark suites
 zmoe pull mlx-community/Qwen3.6-35B-A3B-4bit --out ./qwen36_35b.zmoe --mtp-repo Qwen/Qwen3.6-35B-A3B
-
-# 2. Run offline Zipf calibration (persists zipf_order into manifest.json)
 zmoe calibrate ./qwen36_35b.zmoe
-
-# 3. Inspect tier allocation (Mode A vs Mode B) before loading
 zmoe plan ./qwen36_35b.zmoe --vram-budget-gb 13.5
-
-# 4. Run standard verifiable benchmark suites (humaneval, mt-bench, zeta-edit, swe-multiturn)
-zmoe bench ./qwen36_35b.zmoe --suites humaneval,mt-bench,zeta-edit,swe-multiturn
-
-# 5. Serve OpenAI-compatible /v1 HTTP or native MCP stdio
-zmoe serve ./qwen36_35b.zmoe --port 8080 --profile M
+zmoe bench ./qwen36_35b.zmoe --suite all
 zmoe mcp ./qwen36_35b.zmoe
 ```
 

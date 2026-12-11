@@ -4,22 +4,55 @@ from __future__ import annotations
 
 import asyncio
 import json
+import resource
+import sys
 import time
 import uuid
 from typing import Any
 
+from zeromoe.kernels import HAS_TORCH
 from zeromoe.serve.tokenizer_jinja import MultimodalNotSupportedError, SlabTokenizer
 from zeromoe.speculate.cascade_engine import CascadedSpecEngine
 
 
-def build_engine_status(engine: CascadedSpecEngine) -> dict[str, Any]:
+def _current_rss_gb() -> float:
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports bytes; Linux reports KiB
+    rss_bytes = float(ru) if sys.platform == "darwin" else float(ru) * 1024.0
+    return round(rss_bytes / (1024.0**3), 2)
+
+
+def _current_vram_gb(backend: str) -> tuple[float, float]:
+    if backend != "torch" or not HAS_TORCH:
+        return 0.0, 0.0
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    alloc = torch.cuda.memory_allocated() / (1024.0**3)
+    total = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+    return round(alloc, 2), round(total, 2)
+
+
+def build_engine_status(
+    engine: CascadedSpecEngine,
+    *,
+    server_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     pool_t = engine.model.pool.telemetry
     rad_t = engine.state_cache.telemetry
-    return {
+    vram_alloc, vram_total = _current_vram_gb(engine.model.backend)
+    pol = getattr(engine, "survival_policy", None)
+    status: dict[str, Any] = {
         "model_id": engine.model.manifest.model_id,
         "model_type": engine.model.manifest.model_type,
+        "profile": engine.model.manifest.profile,
         "backend": engine.model.backend,
         "execution_mode": "mode_a_whole_graph" if engine.model.is_mode_a else "mode_b_nvme_stream",
+        "spec_regime": getattr(pol, "regime", "default"),
+        "num_layers": engine.model.manifest.num_layers,
+        "num_experts": engine.model.manifest.num_experts,
+        "top_k": engine.model.manifest.top_k,
         "hot_4bit_slots_per_layer": engine.model.pool.hot_cap,
         "warm_2bit_slots_per_layer": engine.model.pool.warm_cap,
         "tier0_hot_hits": pool_t.tier0_hot_hits,
@@ -30,7 +63,13 @@ def build_engine_status(engine: CascadedSpecEngine) -> dict[str, Any]:
         "nvme_bytes_read": pool_t.nvme_bytes_read,
         "radix_matched_tokens": rad_t.matched_tokens,
         "radix_computed_tokens": rad_t.computed_tokens,
+        "rss_gb": _current_rss_gb(),
+        "vram_allocated_gb": vram_alloc,
+        "vram_total_gb": vram_total,
     }
+    if server_metrics is not None:
+        status.update(server_metrics)
+    return status
 
 
 class RawAsyncHttpServer:
@@ -40,6 +79,32 @@ class RawAsyncHttpServer:
         self.engine = engine
         self.tokenizer = tokenizer
         self._lock = asyncio.Lock()
+        self._started_at = time.monotonic()
+        self._requests_served = 0
+        self._total_tokens_generated = 0
+        self._last_tok_per_sec = 0.0
+        self._last_prefill_ms = 0.0
+        self._last_tokens_per_verify = 1.0
+
+    def _record_result(self, res: Any) -> None:
+        self._requests_served += 1
+        self._total_tokens_generated += len(getattr(res, "output_tokens", ()))
+        self._last_tok_per_sec = float(getattr(res, "tok_per_sec", 0.0))
+        self._last_prefill_ms = float(getattr(res, "prefill_ms", 0.0))
+        self._last_tokens_per_verify = float(getattr(res, "mean_tokens_per_verify", 1.0))
+
+    def _metrics_snapshot(self) -> dict[str, Any]:
+        return build_engine_status(
+            self.engine,
+            server_metrics={
+                "uptime_s": round(time.monotonic() - self._started_at, 1),
+                "requests_served": self._requests_served,
+                "total_tokens_generated": self._total_tokens_generated,
+                "last_tok_per_sec": round(self._last_tok_per_sec, 2),
+                "last_prefill_ms": round(self._last_prefill_ms, 1),
+                "last_tokens_per_verify": round(self._last_tokens_per_verify, 2),
+            },
+        )
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         headers_sent = False
@@ -87,8 +152,8 @@ class RawAsyncHttpServer:
         await writer.drain()
 
     async def _dispatch(self, method: str, path: str, raw_body: bytes, writer: asyncio.StreamWriter) -> bool:
-        if method == "GET" and path == "/health":
-            await self._send_json(writer, 200, {"status": "ok", **build_engine_status(self.engine)})
+        if method == "GET" and path in ("/health", "/v1/metrics"):
+            await self._send_json(writer, 200, {"status": "ok", **self._metrics_snapshot()})
             return True
 
         if method == "GET" and path == "/v1/models":
@@ -169,6 +234,7 @@ class RawAsyncHttpServer:
                         allowed_token_ids=allowed_ids,
                         on_tokens=_emit_live_chunk,
                     )
+                self._record_result(res)
                 stream_opts = req.get("stream_options") or {}
                 if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
                     u_ev = {
@@ -197,6 +263,7 @@ class RawAsyncHttpServer:
                     seed_reference_tokens=seed_ids,
                     allowed_token_ids=allowed_ids,
                 )
+            self._record_result(res)
 
             out_text = self.tokenizer.decode(res.output_tokens)
             choice = (

@@ -1,4 +1,4 @@
-"""`zmoe` / `zeromoe` Command-Line Interface (`plan | pull | calibrate | chat | serve | mcp | bench`)."""
+"""`zmoe` / `zeromoe` CLI (`run | list | top | plan | pull | calibrate | chat | serve | mcp | bench`)."""
 
 from __future__ import annotations
 
@@ -23,11 +23,13 @@ from zeromoe.checkpoints import (
 )
 from zeromoe.hw_profile import plan_tier_allocation, probe_hardware
 from zeromoe.kernels import HAS_MLX
+from zeromoe.model_hub import MODEL_ALIASES, ensure_model_ready, list_local_slabs
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.serve.mcp_stdio import run_mcp_stdio_loop
 from zeromoe.serve.raw_http import build_engine_status, serve_http
 from zeromoe.serve.tokenizer_jinja import SlabTokenizer
 from zeromoe.speculate import MoESpecEngine
+from zeromoe.tui_top import run_top_loop
 
 if HAS_MLX:
     import mlx.core as mx
@@ -218,6 +220,138 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     return engine, tok
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """One-command Ollama-style MoE entrypoint: auto-pull, auto-calibrate, then stream chat or serve."""
+    slab_path = ensure_model_ready(
+        args.model,
+        profile=getattr(args, "profile", None),
+        mtp_repo=getattr(args, "mtp_repo", None),
+        auto_calibrate=not bool(getattr(args, "no_calibrate", False)),
+        status_cb=lambda msg: sys.stderr.write(f"[ZeroMoE] {msg}\n"),
+    )
+    args.slab = str(slab_path)
+    engine, tok = _load_engine_and_tok(args)
+
+    if getattr(args, "serve", False):
+        sys.stderr.write(
+            f"[ZeroMoE] Serving {engine.model.manifest.model_id} at http://{args.host}:{args.port}/v1\n"
+            f"[ZeroMoE] Run `zmoe top --url http://{args.host}:{args.port}` for live telemetry.\n"
+        )
+        asyncio.run(serve_http(engine, tok, host=args.host, port=args.port))
+        return 0
+
+    def _stream_reply(messages: list[dict[str, str]]) -> str:
+        rendered = tok.render_chat_prompt(messages)
+        p_ids = tok.encode(rendered)
+        emitted: list[int] = []
+        prev_len = 0
+
+        def _on_tokens(new_ids: list[int]) -> None:
+            nonlocal prev_len
+            emitted.extend(new_ids)
+            full = tok.decode(emitted)
+            delta = full[prev_len:]
+            if delta:
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                prev_len = len(full)
+
+        res = engine.generate(
+            p_ids,
+            max_new_tokens=args.max_tokens,
+            temperature=float(getattr(args, "temperature", 0.0)),
+            eos_token_ids=tok.eos_token_ids,
+            on_tokens=_on_tokens,
+        )
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        sys.stderr.write(
+            f"[ZeroMoE] {res.tok_per_sec:.1f} tok/s · TTFT {res.prefill_ms:.0f} ms · "
+            f"{res.mean_tokens_per_verify:.2f} tok/verify ({res.spec_regime})\n"
+        )
+        return tok.decode(res.output_tokens)
+
+    if args.prompt:
+        _stream_reply([{"role": "user", "content": args.prompt}])
+        return 0
+
+    sys.stderr.write(
+        f"[ZeroMoE] Ready: {engine.model.manifest.model_id} "
+        f"(profile={engine.model.manifest.profile}, backend={engine.model.backend})\n"
+        "[ZeroMoE] Commands: /stats, /clear, /exit\n"
+    )
+    messages: list[dict[str, str]] = []
+    while True:
+        try:
+            sys.stderr.write("\n>>> ")
+            sys.stderr.flush()
+            line = sys.stdin.readline()
+        except KeyboardInterrupt:
+            break
+        if not line:
+            break
+        user_q = line.strip()
+        if not user_q:
+            continue
+        if user_q in ("/exit", "/quit"):
+            break
+        if user_q == "/clear":
+            messages.clear()
+            engine.state_cache.clear()
+            sys.stderr.write("[ZeroMoE] Conversation cleared.\n")
+            continue
+        if user_q == "/stats":
+            print(json.dumps(build_engine_status(engine), indent=2))
+            continue
+        messages.append({"role": "user", "content": user_q})
+        reply = _stream_reply(messages)
+        messages.append({"role": "assistant", "content": reply})
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    slabs = list_local_slabs()
+    if getattr(args, "json", False):
+        seen: dict[str, dict[str, Any]] = {}
+        for k, spec in sorted(MODEL_ALIASES.items()):
+            seen.setdefault(
+                spec.slug,
+                {
+                    "aliases": [],
+                    "hf_repo": spec.hf_repo,
+                    "default_profile": spec.default_profile,
+                    "description": spec.description,
+                },
+            )["aliases"].append(k)
+        print(json.dumps({"cached_models": slabs, "aliases": seen}, indent=2))
+        return 0
+
+    print("Cached local .zmoe models:")
+    if slabs:
+        for s in slabs:
+            cal = "Zipf" if s["calibrated"] else "uncalibrated"
+            mtp = "+MTP" if s["has_native_mtp"] else ""
+            print(
+                f"  {s['name']:<28s}  profile={s['profile']}  "
+                f"{s['layers']}L×{s['experts']}E  {s['size_gb']:5.1f} GB  [{cal}{mtp}]"
+            )
+    else:
+        print("  (none yet — try `zmoe run qwen3.6-35b`)")
+
+    print("\nBuilt-in model aliases (use with `zmoe run <alias>`):")
+    printed: set[str] = set()
+    for name, spec in sorted(MODEL_ALIASES.items()):
+        if spec.slug in printed:
+            continue
+        printed.add(spec.slug)
+        print(f"  {name:<18s} -> {spec.hf_repo}  (profile={spec.default_profile})  {spec.description}")
+    return 0
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    return run_top_loop(url=args.url, interval_s=args.interval, once=bool(args.once))
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
     engine, tok = _load_engine_and_tok(args)
     if args.prompt:
@@ -349,6 +483,29 @@ def cmd_bench_agentic(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zmoe", description="ZeroMoE standalone hierarchical MoE inference engine")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="One-command MoE run: auto-pull, auto-calibrate, and chat or serve")
+    p_run.add_argument("model", help="Model alias (e.g. qwen3.6-35b), HF repo (org/model), or local .zmoe path")
+    p_run.add_argument("-p", "--prompt", default=None, help="Single prompt to run and exit")
+    p_run.add_argument("--serve", action="store_true", help="Serve OpenAI-compatible /v1 HTTP instead of CLI chat")
+    p_run.add_argument("--host", default="127.0.0.1")
+    p_run.add_argument("--port", type=int, default=8000)
+    p_run.add_argument("--max-tokens", type=int, default=512)
+    p_run.add_argument("--temperature", type=float, default=0.0)
+    p_run.add_argument("--mtp-repo", default=None, help="Optional HF repo_id for official MTP weights")
+    p_run.add_argument("--no-calibrate", action="store_true", help="Skip one-time offline Zipf calibration")
+    _add_runtime_flags(p_run)
+    p_run.set_defaults(func=cmd_run)
+
+    p_list = sub.add_parser("list", help="List cached local .zmoe models and curated model aliases")
+    p_list.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_top = sub.add_parser("top", help="Live ANSI telemetry monitor for ZeroMoE servers and local slabs")
+    p_top.add_argument("--url", default="http://127.0.0.1:8000", help="Target ZeroMoE HTTP server URL")
+    p_top.add_argument("--interval", type=float, default=0.5, help="Refresh interval in seconds")
+    p_top.add_argument("--once", action="store_true", help="Render a single frame and exit")
+    p_top.set_defaults(func=cmd_top)
 
     p_plan = sub.add_parser("plan", help="Probe hardware NVMe/VRAM and compute 3-tier 2+2 expert allocation")
     p_plan.add_argument("slab", nargs="?", default=None, help="Optional .zmoe directory")

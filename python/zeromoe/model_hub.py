@@ -1,0 +1,195 @@
+"""Model alias registry, cache resolution, and one-command `zmoe run` bootstrap."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from zeromoe.checkpoints import (
+    ZMoeManifest,
+    calibrate_slab_zipf,
+    normalize_checkpoint_profile,
+    pull_and_build_hf_slab,
+)
+
+
+@dataclass(frozen=True)
+class ModelAliasSpec:
+    """Curated model alias mapping a short user-friendly name to an HF repo and optimal defaults."""
+
+    slug: str
+    hf_repo: str
+    mtp_repo: str | None = None
+    default_profile: str = "M"
+    hi_only: bool = False
+    description: str = ""
+
+
+MODEL_ALIASES: dict[str, ModelAliasSpec] = {
+    "qwen3.6-35b": ModelAliasSpec(
+        slug="qwen3.6-35b-a3b",
+        hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
+        mtp_repo="Qwen/Qwen3.6-35B-A3B",
+        default_profile="M",
+        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, NativeMTP)",
+    ),
+    "qwen3.6-35b-a3b": ModelAliasSpec(
+        slug="qwen3.6-35b-a3b",
+        hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
+        mtp_repo="Qwen/Qwen3.6-35B-A3B",
+        default_profile="M",
+        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, NativeMTP)",
+    ),
+    "qwen3.8-200b": ModelAliasSpec(
+        slug="qwen3.8-flash-next-200b",
+        hf_repo="mlx-community/Qwen3.8-Flash-Next-4bit",
+        mtp_repo=None,
+        default_profile="S",
+        description="Qwen3.8-Flash-Next ~200B giant (48L x 512E top-10, NVMe SSD ready)",
+    ),
+    "qwen3.8-flash-next": ModelAliasSpec(
+        slug="qwen3.8-flash-next-200b",
+        hf_repo="mlx-community/Qwen3.8-Flash-Next-4bit",
+        mtp_repo=None,
+        default_profile="S",
+        description="Qwen3.8-Flash-Next ~200B giant (48L x 512E top-10, NVMe SSD ready)",
+    ),
+    "qwen3.5-397b": ModelAliasSpec(
+        slug="qwen3.5-397b-a17b",
+        hf_repo="mlx-community/Qwen3.5-397B-A17B-4bit",
+        mtp_repo=None,
+        default_profile="S",
+        hi_only=True,
+        description="Qwen3.5 397B-A17B frontier MoE (60L x 512E, Hi-2bit SSD)",
+    ),
+    "olmoe": ModelAliasSpec(
+        slug="olmoe-1b-7b",
+        hf_repo="mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+        mtp_repo=None,
+        default_profile="L",
+        description="OLMoE 1B-7B compact test MoE (16L x 64E top-8)",
+    ),
+    "olmoe-1b-7b": ModelAliasSpec(
+        slug="olmoe-1b-7b",
+        hf_repo="mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+        mtp_repo=None,
+        default_profile="L",
+        description="OLMoE 1B-7B compact test MoE (16L x 64E top-8)",
+    ),
+}
+
+
+def default_models_dir() -> Path:
+    """Return the local ZeroMoE slab cache directory (`$ZEROMOE_HOME/models` or `~/.cache/zeromoe/models`)."""
+    override = os.environ.get("ZEROMOE_HOME")
+    if override:
+        return Path(override).expanduser() / "models"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "zeromoe" / "models"
+
+
+def resolve_model_target(
+    target: str,
+    *,
+    models_dir: Path | None = None,
+) -> tuple[Path, ModelAliasSpec | None, str | None]:
+    """Resolve a user model specifier (local `.zmoe` path, alias, or HF `org/repo`).
+
+    Returns `(slab_path, matched_alias, hf_repo_to_pull)`.
+    """
+    raw = target.strip()
+    local_p = Path(raw).expanduser()
+    if local_p.exists() and (local_p / "manifest.json").exists():
+        return local_p, None, None
+
+    key = raw.lower()
+    alias = MODEL_ALIASES.get(key)
+    root = models_dir if models_dir is not None else default_models_dir()
+    if alias is not None:
+        return root / f"{alias.slug}.zmoe", alias, alias.hf_repo
+
+    # Support direct Hugging Face repo IDs (`org/model-name`)
+    if "/" in raw and not raw.startswith(("/", "./", "../", "~")):
+        safe_name = raw.replace("/", "__").lower()
+        return root / f"{safe_name}.zmoe", None, raw
+
+    raise FileNotFoundError(
+        f"Unknown model or missing .zmoe directory: {target!r}. "
+        f"Use a local .zmoe path, a Hugging Face repo (`org/repo`), or an alias: "
+        f"{', '.join(sorted(set(MODEL_ALIASES.keys())))}"
+    )
+
+
+def ensure_model_ready(
+    target: str,
+    *,
+    profile: str | None = None,
+    mtp_repo: str | None = None,
+    auto_calibrate: bool = True,
+    models_dir: Path | None = None,
+    status_cb: Any | None = None,
+) -> Path:
+    """Ensure a model slab exists locally (auto-pulling and optionally Zipf-calibrating if missing)."""
+    slab_path, alias, hf_repo = resolve_model_target(target, models_dir=models_dir)
+    if not (slab_path / "manifest.json").exists():
+        if hf_repo is None:
+            raise FileNotFoundError(f"Slab directory not found: {slab_path}")
+        slab_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_prof = normalize_checkpoint_profile(
+            profile or (alias.default_profile if alias else "M"),
+            hi_only=bool(alias.hi_only) if alias else False,
+        )
+        eff_mtp = mtp_repo if mtp_repo is not None else (alias.mtp_repo if alias else None)
+        if status_cb is not None:
+            status_cb(f"Pulling {hf_repo} -> {slab_path} (profile={eff_prof})...")
+        pull_and_build_hf_slab(
+            hf_repo,
+            slab_path,
+            delete_shards_after_pack=True,
+            hi_only=bool(alias.hi_only) if alias else False,
+            profile=eff_prof,
+            mtp_repo_id=eff_mtp,
+        )
+
+    if auto_calibrate:
+        manifest = ZMoeManifest.load(slab_path)
+        if not manifest.zipf_order:
+            if status_cb is not None:
+                status_cb(f"Running one-time offline Zipf calibration on {slab_path.name}...")
+            calibrate_slab_zipf(slab_path)
+
+    return slab_path
+
+
+def list_local_slabs(models_dir: Path | None = None) -> list[dict[str, Any]]:
+    """List cached `.zmoe` slabs in `models_dir` with size and calibration metadata."""
+    root = models_dir if models_dir is not None else default_models_dir()
+    if not root.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or not (child / "manifest.json").exists():
+            continue
+        try:
+            m = ZMoeManifest.load(child)
+            total_b = sum(f.stat().st_size for f in child.rglob("*") if f.is_file())
+            items.append(
+                {
+                    "name": child.name,
+                    "path": str(child),
+                    "model_id": m.model_id,
+                    "profile": m.profile,
+                    "layers": m.num_layers,
+                    "experts": m.num_experts,
+                    "top_k": m.top_k,
+                    "calibrated": bool(m.zipf_order),
+                    "has_native_mtp": bool(m.has_native_mtp),
+                    "size_gb": round(total_b / (1024**3), 2),
+                }
+            )
+        except Exception:
+            continue
+    return items

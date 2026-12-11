@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install maturin pytest ruff numpy safetensors tokenizers huggingface_hub jinja2
+
+      - name: Ruff lint
+        run: ruff check python/ tests/
+
+      - name: Build Rust extension (maturin)
+        run: |
+          maturin build --release -i "$(which python)"
+          pip install --force-reinstall --no-deps target/wheels/zeromoe-*.whl
+
+      - name: Run Rust unit tests
+        run: |
+          LIBDIR="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          DYLD_LIBRARY_PATH="$LIBDIR" LD_LIBRARY_PATH="$LIBDIR" cargo test --manifest-path crates/zeromoe-rs/Cargo.toml --release
+
+      - name: Run Python unit tests
+        run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/ -v
