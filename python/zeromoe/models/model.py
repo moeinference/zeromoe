@@ -204,6 +204,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_last_bucket_m: int = 0
         self._mtp_pending_hidden: Any = None
         self._mtp_observer: Any = None
+        self._dflash_capture_ids: tuple[int, ...] = ()
+        self._dflash_captured_layers: list[Any] = []
         self._cg_enabled: bool = False
         self._cg_max_seq_len: int = 0
         self._cg_max_spec_m: int = 12
@@ -222,6 +224,17 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
     def attach_mtp_observer(self, runner: Any) -> None:
         """Attach `NativeMTPRunner` so verified `(hidden_p, token_{p+1})` pairs keep MTP KV state synchronized."""
         self._mtp_observer = runner
+
+    def set_dflash_capture_layers(self, layer_ids: tuple[int, ...] | list[int]) -> None:
+        """Configure zero-copy target hidden-state capture for `DFlashRunner`."""
+        new_ids = tuple(int(i) for i in layer_ids)
+        if new_ids != self._dflash_capture_ids:
+            self._dflash_capture_ids = new_ids
+            self._dflash_captured_layers = []
+            if self._cg_enabled and self._cg_graphs:
+                self._cg_graphs.clear()
+                if HAS_TORCH:
+                    self._cg_pool = torch.cuda.graphs.graph_pool_handle()
 
     def resident_masks(self, *, include_warm: bool | None = None) -> list[Any]:
         """Per-layer bool masks `[E]` of experts readable without a slow bus (PCIe UVA or NVMe)."""
@@ -454,6 +467,9 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 stager.reset()
                 stager.prefetch(self.blocks[0].moe.cuda_bank)
 
+        cap_ids = self._dflash_capture_ids
+        cap_set = set(cap_ids) if cap_ids else None
+        cap_map: dict[int, Any] = {}
         for idx, blk in enumerate(self.blocks):
             if stager is not None and (idx + 1) < n_layers:
                 stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
@@ -472,6 +488,9 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     next_pred_dev, _ = nxt.moe.router(rin_nxt)
                 next_l = idx + 1
             h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
+            if cap_set is not None and idx in cap_set:
+                cap_map[idx] = h
+        self._dflash_captured_layers = [cap_map[i] for i in cap_ids if i in cap_map] if cap_ids else []
 
         if self.final_gr is not None:
             mixed_final, _ = self.final_gr.read(h)

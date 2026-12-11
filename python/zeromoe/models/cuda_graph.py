@@ -107,6 +107,10 @@ class CUDAGraphDecodeMixin:
                     )
                     self._cg_pingpong_pf = pingpong_pf
 
+        cap_ids = tuple(getattr(self, "_dflash_capture_ids", ()))
+        cap_idx_pos = {lid: p for p, lid in enumerate(cap_ids)}
+        cap_bufs = [torch.empty((m_tok, self.hidden_dim), device=self.device, dtype=dt) for _ in cap_ids]
+
         def _body() -> tuple[Any, Any]:
             h = in_h
             can_fuse_res = (
@@ -147,12 +151,16 @@ class CUDAGraphDecodeMixin:
                         h, normed_final = triton_residual_add_rmsnorm(
                             h_mid, moe_out, self.final_norm.weight, self.final_norm.eps
                         )
+                    if idx in cap_idx_pos:
+                        cap_bufs[cap_idx_pos[idx]].copy_(h)
                 logits = self.project_logits(normed_final, already_normed=True)  # type: ignore[attr-defined]
                 out_h = normed_final if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
                 return logits, out_h
-            for blk in self.blocks:
+            for idx, blk in enumerate(self.blocks):
                 h_mid = blk.forward_mixer_stage(h)
                 h = blk.forward_moe_stage(h_mid)
+                if idx in cap_idx_pos:
+                    cap_bufs[cap_idx_pos[idx]].copy_(h)
             assert self.final_norm is not None
             normed = self.final_norm(h)
             logits = self.project_logits(normed, already_normed=True)  # type: ignore[attr-defined]
@@ -186,6 +194,9 @@ class CUDAGraphDecodeMixin:
 
         entry = (g, in_h, out_logits, out_hidden)
         self._cg_graphs[(m_tok, is_spec, is_rss)] = entry
+        if not hasattr(self, "_cg_dflash_caps"):
+            self._cg_dflash_caps: dict[tuple[int, bool, bool], list[Any]] = {}
+        self._cg_dflash_caps[(m_tok, is_spec, is_rss)] = cap_bufs
         return entry
 
     def _try_replay_cuda_graph(self, ids_list: list[int]) -> tuple[Any, Any] | None:
@@ -220,6 +231,9 @@ class CUDAGraphDecodeMixin:
                 blk.mixer._kv_len += m_bucket
         out_l_slice = out_logits[:m_tok] if m_bucket != m_tok else out_logits
         out_h_slice = out_hidden[:m_tok] if m_bucket != m_tok else out_hidden
+        cap_map = getattr(self, "_cg_dflash_caps", None)
+        if cap_map is not None and key in cap_map:
+            self._dflash_captured_layers = [b[:m_tok] for b in cap_map[key]]
         if is_spec:
             self._spec_last_bucket_m = m_bucket
             self._spec_verify_tokens = ids_list

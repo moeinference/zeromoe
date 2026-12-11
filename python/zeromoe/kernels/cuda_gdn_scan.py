@@ -73,7 +73,7 @@ if HAS_TRITON:
             tl.store(y_out_ptr + th * DV + offs_v, ot, mask=mask_v)
             if SAVE_RING and t < T_len - 1:
                 ring_off = ((th * DV + offs_v[:, None]) * DK) + offs_k[None, :]
-                tl.store(ring_out_ptr + ring_off, st, mask=mask_vk)
+                tl.store(ring_out_ptr + ring_off, st.to(ring_out_ptr.dtype.element_ty), mask=mask_vk)
 
         tl.store(state_out_ptr + st_base, st, mask=mask_vk)
 

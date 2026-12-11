@@ -8,6 +8,11 @@ from zeromoe.checkpoints.calibrate import (
     physically_reorder_slab_experts,
 )
 from zeromoe.checkpoints.converter import convert_hf_checkpoint_to_zmoe
+from zeromoe.checkpoints.dflash_loader import (
+    DFLASH_CONFIG_FILENAME,
+    DFLASH_WEIGHTS_FILENAME,
+    pack_dflash_checkpoint_to_zmoe,
+)
 from zeromoe.checkpoints.manifest import (
     GROUP_SIZE,
     PAGE_ALIGN,
@@ -50,6 +55,8 @@ from zeromoe.checkpoints.shard_reader import (
 
 __all__ = [
     "DEFAULT_CALIBRATION_TEXT",
+    "DFLASH_CONFIG_FILENAME",
+    "DFLASH_WEIGHTS_FILENAME",
     "GROUP_SIZE",
     "PAGE_ALIGN",
     "SKIP_PREFIXES",
@@ -73,6 +80,7 @@ __all__ = [
     "is_skipped_multimodal_tensor",
     "load_dense_trunk",
     "normalize_checkpoint_profile",
+    "pack_dflash_checkpoint_to_zmoe",
     "pack_matrix_int4_g64",
     "pack_single_expert_record",
     "parse_hi_record",

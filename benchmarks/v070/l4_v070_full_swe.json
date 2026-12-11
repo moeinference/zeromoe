@@ -1,0 +1,77 @@
+{
+  "target": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "mode": "zeromoe-spec (hbm_device)",
+  "max_new_tokens": 96,
+  "suites": [
+    {
+      "suite": "swe-multiturn",
+      "dataset_revision": "continuum-swe-v1",
+      "target": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "mode": "zeromoe-spec (hbm_device)",
+      "num_samples": 1,
+      "num_turns": 4,
+      "total_completion_tokens": 384,
+      "mean_ttft_ms": 666.44,
+      "p50_ttft_ms": 694.46,
+      "mean_decode_tok_s": 61.89,
+      "weighted_decode_tok_s": 59.07,
+      "mean_tokens_per_verify": 2.977,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 9.267,
+      "records": [
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 0,
+          "prompt_tokens": 796,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 96,
+          "ttft_ms": 400.645,
+          "decode_ms": 1406.283,
+          "total_ms": 1809.96,
+          "decode_tok_s": 67.55,
+          "tokens_per_verify": 2.568
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 1,
+          "prompt_tokens": 1564,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 96,
+          "ttft_ms": 590.651,
+          "decode_ms": 1314.586,
+          "total_ms": 1908.69,
+          "decode_tok_s": 72.27,
+          "tokens_per_verify": 3.065
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 2,
+          "prompt_tokens": 2385,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 96,
+          "ttft_ms": 798.278,
+          "decode_ms": 1440.918,
+          "total_ms": 2243.5,
+          "decode_tok_s": 65.93,
+          "tokens_per_verify": 2.317
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 3,
+          "prompt_tokens": 2651,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 96,
+          "ttft_ms": 876.167,
+          "decode_ms": 2271.078,
+          "total_ms": 3151.55,
+          "decode_tok_s": 41.83,
+          "tokens_per_verify": 3.958
+        }
+      ]
+    }
+  ]
+}

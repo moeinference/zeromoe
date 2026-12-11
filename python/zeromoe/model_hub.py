@@ -13,6 +13,7 @@ from zeromoe.checkpoints import (
     normalize_checkpoint_profile,
     pull_and_build_hf_slab,
 )
+from zeromoe.checkpoints.dflash_loader import pack_dflash_checkpoint_to_zmoe
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class ModelAliasSpec:
     slug: str
     hf_repo: str
     mtp_repo: str | None = None
+    dflash_repo: str | None = None
     default_profile: str = "M"
     hi_only: bool = False
     description: str = ""
@@ -32,15 +34,42 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         slug="qwen3.6-35b-a3b",
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
+        dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
         default_profile="M",
-        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, NativeMTP)",
+        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
     ),
     "qwen3.6-35b-a3b": ModelAliasSpec(
         slug="qwen3.6-35b-a3b",
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
+        dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
         default_profile="M",
-        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, NativeMTP)",
+        description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
+    ),
+    "qwen4-35b": ModelAliasSpec(
+        slug="qwen4-35b-a3b",
+        hf_repo="mlx-community/Qwen4-35B-A3B-4bit",
+        mtp_repo=None,
+        dflash_repo="RadixArk/Qwen4-35B-A3B-Dflash2",
+        default_profile="M",
+        description="Qwen4 35B-A3B coding MoE (Eco-DFlash2 block diffusion)",
+    ),
+    "glm4.5-air": ModelAliasSpec(
+        slug="glm4.5-air",
+        hf_repo="mlx-community/GLM-4.5-Air-4bit",
+        mtp_repo=None,
+        dflash_repo=None,
+        default_profile="S",
+        description="GLM-4.5-Air 106B-A12B MoE (sigmoid router + shared expert)",
+    ),
+    "deepseek-v3": ModelAliasSpec(
+        slug="deepseek-v3",
+        hf_repo="mlx-community/DeepSeek-V3-4bit",
+        mtp_repo=None,
+        dflash_repo=None,
+        default_profile="S",
+        hi_only=True,
+        description="DeepSeek-V3 frontier MoE (Hi-2bit NVMe SSD ready)",
     ),
     "qwen3.8-200b": ModelAliasSpec(
         slug="qwen3.8-flash-next-200b",
@@ -128,11 +157,12 @@ def ensure_model_ready(
     *,
     profile: str | None = None,
     mtp_repo: str | None = None,
+    dflash_repo: str | None = None,
     auto_calibrate: bool = True,
     models_dir: Path | None = None,
     status_cb: Any | None = None,
 ) -> Path:
-    """Ensure a model slab exists locally (auto-pulling and optionally Zipf-calibrating if missing)."""
+    """Ensure a model slab exists locally (auto-pulling, packing DFlash, and Zipf-calibrating if missing)."""
     slab_path, alias, hf_repo = resolve_model_target(target, models_dir=models_dir)
     if not (slab_path / "manifest.json").exists():
         if hf_repo is None:
@@ -153,6 +183,12 @@ def ensure_model_ready(
             profile=eff_prof,
             mtp_repo_id=eff_mtp,
         )
+
+    eff_dflash = dflash_repo if dflash_repo is not None else (alias.dflash_repo if alias else None)
+    if eff_dflash and not (slab_path / "dflash.safetensors").exists():
+        if status_cb is not None:
+            status_cb(f"Packing DFlash block-diffusion drafter {eff_dflash} -> {slab_path.name}/dflash.safetensors...")
+        pack_dflash_checkpoint_to_zmoe(eff_dflash, slab_path, quantize_int4=True, delete_hf_cache=True)
 
     if auto_calibrate:
         manifest = ZMoeManifest.load(slab_path)

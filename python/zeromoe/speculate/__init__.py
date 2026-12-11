@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from zeromoe.speculate.dflash_runner import DFlashRunner
+from zeromoe.speculate.eco_gate import EcoTruncationGate
 from zeromoe.speculate.engine import (
     MoESpecEngine,
     RooflineSurvivalPolicy,
@@ -15,6 +17,8 @@ CascadedSpecEngine = MoESpecEngine
 
 __all__ = [
     "CascadedSpecEngine",
+    "DFlashRunner",
+    "EcoTruncationGate",
     "FRVocabHead",
     "MoESpecEngine",
     "NativeMTPRunner",

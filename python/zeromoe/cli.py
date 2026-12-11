@@ -18,6 +18,7 @@ from zeromoe.checkpoints import (
     convert_hf_checkpoint_to_zmoe,
     fast_copy_slab_dir,
     normalize_checkpoint_profile,
+    pack_dflash_checkpoint_to_zmoe,
     profile_to_runtime_policy,
     pull_and_build_hf_slab,
 )
@@ -164,6 +165,10 @@ def cmd_pull(args: argparse.Namespace) -> int:
         )
         status = "ready"
 
+    if getattr(args, "dflash_repo", None):
+        pack_dflash_checkpoint_to_zmoe(args.dflash_repo, out, delete_hf_cache=not args.keep_shards)
+        manifest = ZMoeManifest.load(out)
+
     if getattr(args, "calibrate", False):
         calibrate_slab_zipf(out, physically_reorder=bool(getattr(args, "reorder", False)))
         manifest = ZMoeManifest.load(out)
@@ -211,7 +216,7 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     no_spec = bool(getattr(args, "no_spec", False))
     max_seq = int(getattr(args, "max_seq_len", 8192))
     if model.backend == "torch":
-        if not no_spec:
+        if (not no_spec) or (vram is not None):
             model.enable_selective_cold_cache()
         model.enable_cuda_graph_decode(max_seq_len=max_seq, max_spec_m=1 if no_spec else 12)
     tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
@@ -226,6 +231,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         args.model,
         profile=getattr(args, "profile", None),
         mtp_repo=getattr(args, "mtp_repo", None),
+        dflash_repo=getattr(args, "dflash_repo", None),
         auto_calibrate=not bool(getattr(args, "no_calibrate", False)),
         status_cb=lambda msg: sys.stderr.write(f"[ZeroMoE] {msg}\n"),
     )
@@ -493,6 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-tokens", type=int, default=512)
     p_run.add_argument("--temperature", type=float, default=0.0)
     p_run.add_argument("--mtp-repo", default=None, help="Optional HF repo_id for official MTP weights")
+    p_run.add_argument("--dflash-repo", default=None, help="Optional HF repo_id for DFlash block-diffusion drafter")
     p_run.add_argument("--no-calibrate", action="store_true", help="Skip one-time offline Zipf calibration")
     _add_runtime_flags(p_run)
     p_run.set_defaults(func=cmd_run)
@@ -535,6 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--calibrate", action="store_true", help="Run Zipf expert rank calibration after conversion")
     p_pull.add_argument("--reorder", action="store_true", help="Physically permute experts on disk by Zipf rank")
     p_pull.add_argument("--mtp-repo", default=None, help="Optional HF repo_id to graft official mtp.* weights")
+    p_pull.add_argument("--dflash-repo", default=None, help="Optional HF repo_id to pack DFlash INT4 drafter")
     p_pull.set_defaults(func=cmd_pull)
 
     p_cal = sub.add_parser("calibrate", help="Calibrate per-layer Zipf expert ranks (0 ms cold-start ordering)")

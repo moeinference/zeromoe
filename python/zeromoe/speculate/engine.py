@@ -22,6 +22,8 @@ from zeromoe._rs import PySuffixAutomaton
 from zeromoe.cache.hybrid_state import HybridStateCache
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models.registry import HybridMoEModel
+from zeromoe.speculate.dflash_runner import DFlashRunner
+from zeromoe.speculate.eco_gate import EcoTruncationGate
 from zeromoe.speculate.mtp_dflash import NativeMTPRunner, StaircaseConfidenceGate
 
 if HAS_MLX:
@@ -131,11 +133,13 @@ class MoESpecEngine:
         max_mtp_draft_tokens: int | None = None,
         max_rss_draft_tokens: int | None = None,
         enable_suffix_automaton: bool = True,
+        enable_dflash: bool = True,
         enable_native_mtp: bool = True,
         enable_rss_fallback: bool = True,
         adaptive_survival_gate: bool | None = None,
         external_drafter: Callable[[Any, int, list[int], int], list[int]] | None = None,
         confidence_gate: StaircaseConfidenceGate | None = None,
+        eco_gate: EcoTruncationGate | None = None,
     ) -> None:
         self.model = model
         self.survival_policy = derive_roofline_survival_policy(model)
@@ -166,8 +170,16 @@ class MoESpecEngine:
             else bool(adaptive_survival_gate)
         )
         self.external_drafter = external_drafter
+        self.eco_gate = eco_gate if eco_gate is not None else EcoTruncationGate(regime=self.survival_policy.regime)
+        self.dflash_runner: DFlashRunner | None = None
+        if enable_dflash and self.max_draft_tokens > 0 and self.survival_policy.regime == "hbm_device":
+            slab_dir = getattr(model.pool, "slab_dir", None)
+            if slab_dir is not None:
+                self.dflash_runner = DFlashRunner.try_load(model, slab_dir)
+                if self.dflash_runner is not None:
+                    model.set_dflash_capture_layers(self.dflash_runner.cfg.target_layer_ids)
         self.mtp_runner: NativeMTPRunner | None = None
-        if enable_native_mtp and model.mtp_weights is not None:
+        if enable_native_mtp and self.dflash_runner is None and model.mtp_weights is not None:
             eff_gate = confidence_gate if confidence_gate is not None else self.survival_policy.confidence_gate
             self.mtp_runner = NativeMTPRunner(model, gate=eff_gate)
         self._res_masks: list[Any] | None = None
@@ -303,16 +315,21 @@ class MoESpecEngine:
         if seed_reference_tokens:
             sa.extend_tokens([int(t) for t in seed_reference_tokens])
         sa.extend_tokens([int(t) for t in prompt_tokens])
+        if self.dflash_runner is not None:
+            self.dflash_runner.prepare_prompt(prompt_tokens)
         if self.mtp_runner is not None:
             self.mtp_runner.prepare_prompt(prompt_tokens)
 
         t0 = time.perf_counter()
-        if use_radix_cache:
+        eff_radix = use_radix_cache and (self.dflash_runner is None)
+        if eff_radix:
             last_logits, last_hidden, matched_len = self.state_cache.prefill(self.model, prompt_tokens)
         else:
             self.model.reset_cache()
             logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
             last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
+        if self.dflash_runner is not None:
+            self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         # On MLX Mode B unified memory, slice-updating 48 warm banks per prompt triggers Copy-on-Write buffer growth;
         # rely on offline Zipf calibration / explicit warm_session_experts() calls instead of per-prompt churn.
@@ -380,11 +397,21 @@ class MoESpecEngine:
                     elif neural_accept_ema < 0.50:
                         neural_scale = 0.67
 
-                # Stage 2: External block drafter or NativeMTP + StaircaseConfidenceGate
+                # Stage 2: External block drafter, Eco-DFlash Block Diffusion, or NativeMTP
                 if not draft_tokens and self.external_drafter is not None:
                     mtp_k = min(k_budget, self.max_mtp_draft_tokens)
                     if mtp_k > 0:
                         draft_tokens = [int(t) for t in self.external_drafter(cur_hidden, cur_tok, full_seq, mtp_k)]
+                        draft_src = "mtp"
+                        mtp_drafted += len(draft_tokens)
+                elif not draft_tokens and self.dflash_runner is not None:
+                    df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=k_budget)
+                    cg_buckets = (2, 4, 6, 8, 12) if getattr(self.model, "_cg_enabled", False) else None
+                    k_opt = self.eco_gate.select_draft_len(
+                        df_probs, max_k=k_budget, allowed_m_buckets=cg_buckets
+                    )
+                    if k_opt > 0:
+                        draft_tokens = df_toks[:k_opt]
                         draft_src = "mtp"
                         mtp_drafted += len(draft_tokens)
                 elif not draft_tokens and self.mtp_runner is not None:
@@ -418,6 +445,8 @@ class MoESpecEngine:
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
                 logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok])
+                if self.dflash_runner is not None:
+                    self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers, n_valid=1)
                 if self.model.has_selective_cold_cache:
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
                 next_tok = self._select_token(
@@ -467,6 +496,8 @@ class MoESpecEngine:
                     hit_eos = True
 
             self.model.commit_speculative(n_accepted=1 + n_acc, total_verified=1 + k_len)
+            if self.dflash_runner is not None:
+                self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers, n_valid=1 + n_acc)
 
             if draft_src == "sa":
                 sa_accepted += n_acc

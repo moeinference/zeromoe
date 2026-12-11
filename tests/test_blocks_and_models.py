@@ -15,12 +15,14 @@ from zeromoe.models import ALL_SPECS, HybridMoEModel, resolve_model_spec
 from zeromoe.slab_format import build_zmoe_slab_from_experts, convert_hf_checkpoint_to_zmoe
 
 
-def test_all_six_model_specs_registered() -> None:
-    assert len(ALL_SPECS) == 6
+def test_all_model_specs_registered() -> None:
+    assert len(ALL_SPECS) >= 8
     assert resolve_model_spec("qwen4_moe").mixer_cycle == ("gdn", "gdn", "gdn", "qsa")
     assert resolve_model_spec("qwen3_8_flash_next").has_ple_memory is True
     assert resolve_model_spec("qwen3_6_moe").mixer_cycle == ("gdn", "gdn", "gdn", "gqa")
     assert resolve_model_spec("qwen3_moe").mixer_cycle == ("gqa",)
+    assert resolve_model_spec("glm4_moe").router_scoring == "sigmoid"
+    assert resolve_model_spec("deepseek_v3").router_scoring == "sigmoid"
     assert resolve_model_spec("mimo_v2_flash").router_scoring == "sigmoid"
     assert resolve_model_spec("olmoe").renormalize_topk is False
 

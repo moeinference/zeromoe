@@ -1,0 +1,11 @@
+{
+  "model": "Qwen3.8-Flash-Next (200B, 48L x 512E)",
+  "device": "Apple M5 24 GB (Cold F_NOCACHE NVMe SSD)",
+  "memory_budget_gb": 12.5,
+  "peak_rss_gb": 5.93,
+  "tok_per_sec": 12.79,
+  "prefill_ms": 958.4,
+  "tpv": 2.77,
+  "steps": 17,
+  "regime": "nvme_ssd"
+}

@@ -24,12 +24,13 @@ Third, once a ~200B checkpoint exceeds host RAM and streams from a cold NVMe SSD
 
 ZeroMoE packs each MoE checkpoint into a `.zmoe` directory with three checkpoint profiles (`L` lossless 4-bit, `M` Zipf-calibrated `2+2` mixed precision, `S` SSD-streamed `2+2`). Every expert sits across two 4 KB-aligned bit-plane slabs (`experts_hi.bin` at 2.50 bits/weight with top-2 bits plus group-64 scale/zero, and `experts_lo.bin` at 2.00 bits/weight for the lower refinement bits). Offline Zipf calibration (`zmoe calibrate`) records real routing frequencies so hot experts live in 4-bit HBM or Unified Memory while cold tails stream only `experts_hi.bin` and reconstruct the unbiased midpoint `(z + 1.5*s) + (4*s)*q_hi` in registers.
 
-On top of that layout, the `v0.5.0` runtime adds four main pieces:
+On top of that layout, the `v0.7.0` runtime adds five main pieces:
 
-- Custom CUDA Triton and Apple Metal kernels. On CUDA, `Hot-4bit` verification uses a 128B warp-coalesced bitmask-driven FP32 GEMV (`260.7 GB/s` at `M=4`, `87%` of NVIDIA L4 300 GB/s HBM peak, bit-exact against `M=1`), paired with a 2-stream `Hot-4bit HBM || Cold-2bit 128B-UVA` path, session-adaptive HBM `SelectiveColdCache`, whole-model `CUDAGraph` capture (`M=1..12`), and a single-launch `GatedDeltaNet` recurrent scan.
-- On Apple Silicon cold NVMe SSD (`Mode B`), a persistent Rust `DirectArenaPrefetcher` DMAs `F_NOCACHE` `pread` batches directly into 16 KB page-aligned Metal buffers (`mx.from_dlpack`, zero host copy), backed by a unified `W-TinyLFU` arena and `l -> l+1` monotonic `top_m=9` lookahead overlapped behind `SharedExpertFFN`.
-- `MoESpecEngine` with a `RooflineSurvivalPolicy` that automatically adapts drafting (`Rust SuffixAutomaton` + `CUDAGraph` `NativeMTP` + optional `RSS`) to the active hardware regime (`hbm_device`, `pcie_uva`, or `nvme_ssd`), with O(1) `GatedDeltaNet` ring-buffer rollback and a `HybridStateCache` radix tree for multi-turn agent prefixes.
-- Built-in public benchmark suites (`humaneval`, `mt-bench`, `zeta-edit`, `swe-multiturn`) and stdlib-only serving (`zmoe serve` OpenAI `/v1` HTTP and `zmoe mcp` stdio).
+- 1-read Tensor-Core `Hot-4bit` MoE and CUDA Triton kernels. On CUDA, `M=1` uses a 128B warp-coalesced GEMV (`95.0 tok/s` warm on NVIDIA L4 24 GB) while `M >= 2` verification uses a 1-read bitmask-driven Tensor-Core (`tl.dot`) kernel that reads each unique expert once across all active tokens in the batch (cutting `CUDAGraph M=12` from `44.66 ms` to `35.76 ms`, `-25%`), paired with 2-stream `Hot-4bit HBM || Cold-2bit 128B-UVA`, session-adaptive HBM `SelectiveColdCache`, whole-model `CUDAGraph` capture (`M=1..12`), and a single-launch `GatedDeltaNet` scan.
+- `Eco-DFlash` MoE-native speculative decoding (`DFlashRunner` + `EcoTruncationGate`). It streams and INT4-packs 1-pass parallel block-diffusion drafters (`z-lab/Qwen3.6-35B-A3B-DFlash`, `208 MB` in INT4 group-64) into a static-KV `CUDAGraph` with a 32k GPU RoPE table. `EcoTruncationGate` solves `argmax_m E[accept(m)] / (T_draft + T_verify(m+1))` over the MoE expert-scattering cost curve, beating naive fixed-K DFlash (`K=5/7/11`) by `+21%` to `+38%` on 256-expert MoE while pushing open-coding `tok/verify` from `1.39` (`NativeMTP`) to `3.77–4.36`.
+- Apple Silicon cold NVMe SSD (`Mode B`). A persistent Rust `DirectArenaPrefetcher` DMAs `F_NOCACHE` `pread` batches directly into 16 KB page-aligned Metal buffers (`mx.from_dlpack`, zero host copy), backed by a unified `W-TinyLFU` arena and `l -> l+1` monotonic `top_m=9` lookahead overlapped behind `SharedExpertFFN`.
+- Architecture registry and CLI UX. Native specs cover `Qwen4`, `Qwen3.8-Flash-Next`, `Qwen3.6`, `GLM-4.5-Air`, `DeepSeek-V3`, `MiMo-V2-Flash`, and `OLMoE`, alongside one-command `zmoe run <model>` (`--dflash-repo`), live ANSI `zmoe top`, OpenAI `/v1` HTTP (`zmoe serve`), and `zmoe mcp` stdio.
+- Built-in public benchmark suites (`humaneval`, `mt-bench`, `zeta-edit`, `swe-multiturn`, `roofline-ctx`) that run either in-process or against any external `/v1` server (`--endpoint`).
 
 ```
   zmoe pull <hf-repo>  ->  zmoe calibrate <slab>  (1-shard streaming, Zipf order saved to manifest.json)
@@ -55,25 +56,25 @@ On top of that layout, the `v0.5.0` runtime adds four main pieces:
            OpenAI-compatible HTTP (`zmoe serve`)     MCP stdio server (`zmoe mcp`)
 ```
 
-## Benchmarks (`v0.5.0`)
+## Benchmarks (`v0.5.0` – `v0.7.0`)
 
 <p align="center">
-  <img alt="ZeroMoE v0.5.0 Benchmarks — MoE Inference Lab" src="assets/brand/benchmarks_v050.svg" width="100%">
+  <img alt="ZeroMoE Benchmarks — MoE Inference Lab" src="assets/brand/benchmarks_v050.svg" width="100%">
 </p>
 
 All numbers below come from saved hardware runs in [benchmarks/](benchmarks/) on real full checkpoints (no synthetic layer scaling).
 
 ### 1. NVIDIA L4 24 GB: `Qwen3.6-35B-A3B` Full-GPU (`21.18 GB` VRAM, `max_seq_len=8192`)
 
-Hardware ceiling: `300 GB/s` HBM. Source: [l4_full_gpu_benchmarks.json](benchmarks/l4_full_gpu_benchmarks.json).
+Hardware ceiling: `300 GB/s` HBM. Sources: [l4_full_gpu_benchmarks.json](benchmarks/l4_full_gpu_benchmarks.json) (`v0.5.0`) and [benchmarks/v070/](benchmarks/v070/) (`v0.7.0` `Eco-DFlash` + 1-read TC `Hot-4bit`).
 
-| Suite / Workload | ZeroMoE `v0.5.0` (weighted / mean) | Tokens / verify | Reference on L4 24 GB |
-|---|---:|---:|---|
-| 1-tok Code (`CUDAGraph`) | `84.23 tok/s` (`10.53 ms` kernel) | `1.00` | `39.4 tok/s` `JustVugg/colibri` C++ (`2.14x`) |
-| `HumanEval` (`spec`, 128/128 greedy match) | `80.71` / `80.85 tok/s` | `1.39` | `2.05x` faster than `colibri` C++ |
-| `MT-Bench` (`spec`) | `79.01` / `79.53 tok/s` | `1.39` | `2.01x` faster than `colibri` C++ |
-| `Zeta-Edit` (IDE edits, `spec`) | `105.78` / `110.46 tok/s` | `2.18` | `2.68x–2.80x` faster than `colibri` C++ |
-| `SWE-MultiTurn` (`62.4%` prefix hit) | `85.12` / `89.80 tok/s` | `1.92` | `2.16x–2.28x` faster than `colibri` C++ |
+| Suite / Workload | ZeroMoE `v0.5.0` (`NativeMTP`) | ZeroMoE `v0.7.0` (`Eco-DFlash` + 1-read TC) | Tokens / verify (`v0.7.0`) | Reference on L4 24 GB |
+|---|---:|---:|---:|---|
+| 1-tok Code (`CUDAGraph`) | `84.23 tok/s` (`11.87 ms`) | **`94.97 tok/s`** (`10.53 ms`) | `1.00` | `39.4 tok/s` `JustVugg/colibri` C++ (`2.41x`) |
+| `HumanEval` (`spec`) | `80.71` / `80.85 tok/s` | **`85.14` / `85.66 tok/s`** | **`3.77`** | `2.17x` faster than `colibri` C++ (`+21%` vs fixed-K DFlash) |
+| `MT-Bench` (`spec`) | `79.01` / `79.53 tok/s` | **`84.32` / `85.26 tok/s`** | **`4.36`** | `2.16x` faster than `colibri` C++ (`+38%` vs `K=11` DFlash) |
+| `Zeta-Edit` (IDE edits, `spec`) | `105.78` / `110.46 tok/s` | `91.03` / `92.83 tok/s` (`99.6` w/ SA) | **`4.09`** | `2.36x–2.80x` faster than `colibri` C++ |
+| `SWE-MultiTurn` | `85.12` / `89.80 tok/s` (`62.4%` hit) | `59.07` / `61.89 tok/s` (`Eco-DFlash`) | `2.98` | `1.57x–2.28x` faster than `colibri` C++ |
 
 ### 2. NVIDIA L4 24 GB: `Qwen3.6-35B-A3B` RAM-Offload (`13.5 GB` budget, `6.1 GB` free VRAM for 32k KV)
 
@@ -107,11 +108,12 @@ Two facts explain the gap and our advantage:
 
 ## Trade-offs and roadmap to `v1.0.0`
 
-We intentionally tag this release as **`v0.5.0`** rather than `v1.0.0`. The inference core and kernels are verified, but mass-market UX is still ahead:
+We tag this release as **`v0.7.0`** while closing the last steps to `v1.0.0`:
 
 - Text and code only right now (multimodal vision/audio tensors are skipped during `zmoe pull`, and `/v1/chat/completions` returns HTTP `400` on image/audio blocks).
 - Tool-call XML/JSON parsing is left to the calling agent harness (`OpenCode`, `Claude Code`, `Codex`) or `zmoe mcp`; ZeroMoE renders each checkpoint's `chat_template.jinja` verbatim.
-- Planned for `v1.0.0`: one-command `zmoe run <model>` UX (auto-pull + auto-calibrate), prebuilt PyPI wheels for macOS ARM64 and Linux CUDA, a live memory/tier-hit TUI monitor, and a multi-step MoE drafter (`K=4+`) to beat `uzu` and `Splash` on 35B open-ended coding as well.
+- Shipped in `v0.6.0–v0.7.0`: one-command `zmoe run <model>` UX, live ANSI `zmoe top`, GitHub Actions `abi3` wheel CI, `Eco-DFlash` block-diffusion drafting (`tpv = 3.77–4.36`), 1-read Tensor-Core `Hot-4bit` MoE, and `GLM-4.5-Air` / `DeepSeek-V3` specs.
+- Next for `v0.8.0–v1.0.0`: fuse `DFlash` feature ingestion (`3.75 ms`) + draft (`4.9 ms`) into a single `<2 ms` graph, enable `HybridStateCache` radix prefix sharing alongside `Eco-DFlash`, and publish pre-packed `.zmoe` slabs on `huggingface.co/moeinference`.
 
 ## Quick start
 

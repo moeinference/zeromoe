@@ -121,6 +121,38 @@ MIMO_MOE_SPEC = ModelAdapterSpec(
     sliding_window=512,
 )
 
+GLM4_MOE_SPEC = ModelAdapterSpec(
+    family_id="glm4_moe",
+    hf_model_types=("glm4_moe", "glm4_5_air", "glm4_5"),
+    mixer_cycle=("gqa",),
+    router_scoring="sigmoid",
+    renormalize_topk=True,
+    unit_offset_rmsnorm=False,
+    has_shared_expert=True,
+    has_shared_expert_gate=False,
+    has_attn_output_gate=False,
+    has_qk_norm=True,
+    has_ple_memory=False,
+    has_native_mtp=True,
+    has_hyper_residual=False,
+)
+
+DEEPSEEK_V3_SPEC = ModelAdapterSpec(
+    family_id="deepseek_v3",
+    hf_model_types=("deepseek_v3", "deepseek_v32", "deepseek_v2"),
+    mixer_cycle=("gqa",),
+    router_scoring="sigmoid",
+    renormalize_topk=True,
+    unit_offset_rmsnorm=False,
+    has_shared_expert=True,
+    has_shared_expert_gate=False,
+    has_attn_output_gate=False,
+    has_qk_norm=False,
+    has_ple_memory=False,
+    has_native_mtp=True,
+    has_hyper_residual=False,
+)
+
 OLMOE_SPEC = ModelAdapterSpec(
     family_id="olmoe",
     hf_model_types=("olmoe",),
@@ -142,6 +174,8 @@ ALL_SPECS: tuple[ModelAdapterSpec, ...] = (
     QWEN3_8_MOE_SPEC,
     QWEN3_NEXT_SPEC,
     QWEN3_MOE_SPEC,
+    GLM4_MOE_SPEC,
+    DEEPSEEK_V3_SPEC,
     MIMO_MOE_SPEC,
     OLMOE_SPEC,
 )

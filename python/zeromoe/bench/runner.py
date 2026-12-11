@@ -132,10 +132,19 @@ def run_suite_inprocess(
 ) -> SuiteBenchmarkSummary:
     """Run a public benchmark suite directly in-process on `MoESpecEngine`."""
     eos_ids = set(tok.eos_token_ids) if getattr(tok, "eos_token_ids", None) else None
-    # Untimed 4-token warmup so CUDAGraph / Metal shader compilation does not pollute Turn 1 TTFT
+    # Untimed warmup so CUDAGraph bucket captures / Metal shaders never pollute Turn 1 TTFT or decode
     if samples:
         w_prompt = tok.encode(tok.render_chat_prompt([{"role": "user", "content": samples[0].turns[0]}]))
-        engine.generate(w_prompt[: min(len(w_prompt), 64)], max_new_tokens=4, eos_token_ids=eos_ids)
+        w_ids = w_prompt[: min(len(w_prompt), 64)]
+        if getattr(engine.model, "_cg_enabled", False):
+            engine.model.reset_cache()
+            engine.model.forward(w_ids)
+            for m in (1, 2, 4, 6, 8, 12):
+                if m <= getattr(engine.model, "_cg_max_spec_m", 12):
+                    engine.model.begin_speculative()
+                    engine.model.forward([w_ids[-1]] * m)
+                    engine.model.commit_speculative(0, m)
+        engine.generate(w_ids, max_new_tokens=8, eos_token_ids=eos_ids)
         engine.state_cache.clear()
 
     records: list[TurnBenchmarkRecord] = []
