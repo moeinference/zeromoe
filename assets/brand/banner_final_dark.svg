@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <rect width="1200" height="320" rx="28" fill="#0B0C0E"/>
+  <g transform="translate(56, 36) scale(0.484375)">
+    <rect width="512" height="512" rx="96" fill="#14161B"/>
+    <g fill="#232730">
+      <rect x="116" y="116" width="76" height="76" rx="14"/>
+      <rect x="218" y="116" width="76" height="76" rx="14"/>
+      <rect x="116" y="218" width="76" height="76" rx="14"/>
+      <rect x="218" y="218" width="76" height="76" rx="14"/>
+      <rect x="320" y="218" width="76" height="76" rx="14"/>
+      <rect x="116" y="320" width="76" height="76" rx="14"/>
+      <rect x="320" y="320" width="76" height="76" rx="14"/>
+    </g>
+    <path d="M 68 256 L 132 256 Q 154 256 154 234 L 154 176 Q 154 154 176 154 L 330 154"
+          fill="none" stroke="#F4F4F0" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 132 256 L 234 256 Q 256 256 256 278 L 256 330"
+          fill="none" stroke="#F4F4F0" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="68" cy="256" r="14" fill="#F4F4F0"/>
+    <rect x="320" y="116" width="76" height="76" rx="14" fill="#F04E23"/>
+    <rect x="218" y="320" width="76" height="76" rx="14" fill="#F04E23"/>
+    <circle cx="358" cy="154" r="9" fill="#0B0C0E"/>
+    <circle cx="256" cy="358" r="9" fill="#0B0C0E"/>
+  </g>
+  <text x="356" y="156" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', sans-serif"
+        font-size="68" font-weight="700" letter-spacing="-1.8" fill="#F4F4F0">MoE Inference Lab</text>
+  <text x="358" y="210" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace"
+        font-size="22" font-weight="500" letter-spacing="0.4" fill="#8B909C">sparse routing · tiered memory · standalone kernels</text>
+  <rect x="358" y="236" width="84" height="6" rx="3" fill="#F04E23"/>
+</svg>

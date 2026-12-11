@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner_final_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/banner_final_light.svg">
+    <img alt="MoE Inference Lab — ZeroMoE" src="assets/brand/banner_final_light.svg" width="760">
+  </picture>
+</p>
+
 # ZeroMoE
 
 ZeroMoE is a standalone Mixture-of-Experts inference engine written in Rust (`PyO3`), Apple Metal, and CUDA Triton. It targets single 24 GB machines (Apple Silicon Macs and 24 GB NVIDIA GPUs) running sparse MoE models from 35B up to ~200B parameters without depending on `vLLM` or `mlx-lm`.
@@ -48,6 +56,10 @@ On top of that layout, the `v0.5.0` runtime adds four main pieces:
 ```
 
 ## Benchmarks (`v0.5.0`)
+
+<p align="center">
+  <img alt="ZeroMoE v0.5.0 Benchmarks — MoE Inference Lab" src="assets/brand/benchmarks_v050.svg" width="100%">
+</p>
 
 All numbers below come from saved hardware runs in [benchmarks/](benchmarks/) on real full checkpoints (no synthetic layer scaling).
 

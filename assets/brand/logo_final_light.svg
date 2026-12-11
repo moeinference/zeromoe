@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#F6F6F3"/>
+  <!-- 3x3 Expert Grid (inactive cells) -->
+  <g fill="#DDDDD6">
+    <rect x="116" y="116" width="76" height="76" rx="14"/>
+    <rect x="218" y="116" width="76" height="76" rx="14"/>
+    <rect x="116" y="218" width="76" height="76" rx="14"/>
+    <rect x="218" y="218" width="76" height="76" rx="14"/>
+    <rect x="320" y="218" width="76" height="76" rx="14"/>
+    <rect x="116" y="320" width="76" height="76" rx="14"/>
+    <rect x="320" y="320" width="76" height="76" rx="14"/>
+  </g>
+  <!-- Smoothly rounded sparse routing paths (r=22 bends) -->
+  <path d="M 68 256 L 132 256 Q 154 256 154 234 L 154 176 Q 154 154 176 154 L 330 154"
+        fill="none" stroke="#111214" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 132 256 L 234 256 Q 256 256 256 278 L 256 330"
+        fill="none" stroke="#111214" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Entry token node -->
+  <circle cx="68" cy="256" r="14" fill="#111214"/>
+  <!-- Top-2 active experts (International Orange) -->
+  <rect x="320" y="116" width="76" height="76" rx="14" fill="#F04E23"/>
+  <rect x="218" y="320" width="76" height="76" rx="14" fill="#F04E23"/>
+  <!-- Precision inner pins -->
+  <circle cx="358" cy="154" r="9" fill="#F6F6F3"/>
+  <circle cx="256" cy="358" r="9" fill="#F6F6F3"/>
+</svg>
