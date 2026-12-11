@@ -108,6 +108,101 @@ impl PleMmapTable {
             });
         out
     }
+
+    /// Exact `qwen4_exp_text` (`Qwen3.8-Flash-Next` 51B PLE) hash + 4-bit Group-32 dequantizer into `float16` bytes.
+    ///
+    /// Each row in `ple_ngram.bin` (`row_bytes = head_dim / 2 + (head_dim / 32) * 4`, e.g. `100` bytes for `head_dim = 160`)
+    /// stores `[q4_u32 (head_dim / 8 u32s) | scales_f16 (head_dim / 32 f16s) | biases_f16 (head_dim / 32 f16s)]`.
+    /// Returns `(out_f16_bytes [S * num_heads * head_dim * 2], new_history [<=2])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qwen38_q4_g32_f16(
+        &self,
+        ids: &[i64],
+        init_history: &[i64],
+        eos_id: i64,
+        heads_per_ngram: usize,
+        head_dim: usize,
+        multipliers: &[i64],
+        head_vocab: &[i64],
+        head_offset: &[i64],
+    ) -> (Vec<u8>, Vec<i64>) {
+        use half::f16;
+        let num_heads = head_vocab.len();
+        assert_eq!(head_offset.len(), num_heads);
+        assert!(multipliers.len() >= 3);
+        let q_bytes = head_dim / 2;
+        let s_bytes = (head_dim / 32) * 2;
+        assert_eq!(self.row_bytes, q_bytes + 2 * s_bytes);
+
+        let s_len = ids.len();
+        let mut rows = vec![0usize; s_len * num_heads];
+        let mut hist: Vec<i64> = init_history.iter().copied().take(2).collect();
+
+        for (s, &tok) in ids.iter().enumerate() {
+            let p1 = if !hist.is_empty() { hist[hist.len() - 1] } else { eos_id };
+            let p2 = if hist.len() >= 2 { hist[hist.len() - 2] } else { eos_id };
+            for h in 0..num_heads {
+                let ng = if h < heads_per_ngram { 2 } else { 3 };
+                let mut x = (tok as u64).wrapping_mul(multipliers[0] as u64);
+                x ^= (p1 as u64).wrapping_mul(multipliers[1] as u64);
+                if ng == 3 {
+                    x ^= (p2 as u64).wrapping_mul(multipliers[2] as u64);
+                }
+                let sx = x as i64;
+                let m = head_vocab[h];
+                let mut r = sx % m;
+                if r < 0 {
+                    r += m;
+                }
+                let row = (head_offset[h] + r) as usize;
+                rows[s * num_heads + h] = row % self.num_rows;
+            }
+            if tok == eos_id {
+                hist.clear();
+            } else if hist.len() < 2 {
+                hist.push(tok);
+            } else {
+                hist[0] = hist[1];
+                hist[1] = tok;
+            }
+        }
+
+        let mut out_u16 = vec![0u16; s_len * num_heads * head_dim];
+        let n_grps = head_dim / 32;
+        out_u16
+            .par_chunks_mut(head_dim)
+            .zip(rows.par_iter())
+            .for_each(|(dst_f16, &row_idx)| {
+                let off = row_idx * self.row_bytes;
+                let rec = &self.mmap[off..off + self.row_bytes];
+                let qb = &rec[0..q_bytes];
+                let sb = &rec[q_bytes..q_bytes + s_bytes];
+                let bb = &rec[q_bytes + s_bytes..q_bytes + 2 * s_bytes];
+
+                for g in 0..n_grps {
+                    let s_bits = u16::from_le_bytes([sb[2 * g], sb[2 * g + 1]]);
+                    let b_bits = u16::from_le_bytes([bb[2 * g], bb[2 * g + 1]]);
+                    let s_val = f16::from_bits(s_bits).to_f32();
+                    let b_val = f16::from_bits(b_bits).to_f32();
+                    for w in 0..4 {
+                        let wb = (g * 4 + w) * 4;
+                        let word = u32::from_le_bytes([qb[wb], qb[wb + 1], qb[wb + 2], qb[wb + 3]]);
+                        let d_base = g * 32 + w * 8;
+                        for j in 0..8 {
+                            let q = ((word >> (4 * j)) & 0xF) as f32;
+                            dst_f16[d_base + j] = f16::from_f32(b_val + s_val * q).to_bits();
+                        }
+                    }
+                }
+            });
+
+        let byte_len = out_u16.len() * 2;
+        let mut out_bytes = vec![0u8; byte_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(out_u16.as_ptr() as *const u8, out_bytes.as_mut_ptr(), byte_len);
+        }
+        (out_bytes, hist)
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 """Zero-Permutation Progressive `2+2` Bit-Plane Kernels (Apple Metal & CUDA Triton)."""
 
+from zeromoe.kernels.apple_metal_arena_moe import metal_moe_2plus2_arena_forward
 from zeromoe.kernels.apple_metal_moe import (
     HAS_MLX,
     Metal2Plus2LayerBank,
@@ -15,6 +16,7 @@ from zeromoe.kernels.cuda_triton_moe import (
     get_uva_tensor_view,
     reference_2plus2_moe_pytorch,
     triton_gdn_recurrent_scan,
+    triton_int4_g64_matmul,
 )
 
 __all__ = [
@@ -27,7 +29,9 @@ __all__ = [
     "build_metal_bank_from_numpy",
     "get_uva_tensor_view",
     "metal_gdn_recurrent_scan",
+    "metal_moe_2plus2_arena_forward",
     "metal_moe_2plus2_forward",
     "reference_2plus2_moe_pytorch",
     "triton_gdn_recurrent_scan",
+    "triton_int4_g64_matmul",
 ]

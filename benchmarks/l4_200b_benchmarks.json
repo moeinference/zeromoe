@@ -1,0 +1,27 @@
+{
+  "hardware": "NVIDIA L4 24GB + 52 GiB RAM",
+  "model": "Qwen3.8-Flash-Next-4bit (~200B, 48L x 512E top-10)",
+  "hot_cap": 99,
+  "warm_cap": 123,
+  "mode_a": false,
+  "selective_cold_cache": true,
+  "cuda_graph": false,
+  "vram_gb": 20.3,
+  "prefill": {
+    "128": {
+      "ms": 30640.9,
+      "tok_s": 4.2
+    },
+    "512": {
+      "ms": 114223.6,
+      "tok_s": 4.5
+    }
+  },
+  "one_tok_code_tps": 1.92,
+  "spec_code_tps": 1.12,
+  "spec_code_tpv": 2.62,
+  "spec_code_match": "32/64",
+  "copy_edit_sa_tps": 2.69,
+  "copy_edit_sa_tpv": 7.88,
+  "sample_output": "We need to respond to user: \"Write a concise Python function `quicksort(arr)` with type annotations and docstring.\" Need produce final answer likely code only? Need satisfy. Need think. Need maybe include function with type annotations and docstring. Need concise. Could include import List? Type annotations. Need maybe"
+}

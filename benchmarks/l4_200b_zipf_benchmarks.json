@@ -1,0 +1,11 @@
+{
+  "hardware": "NVIDIA L4 24GB + 52 GiB RAM (Colab PD 255 MB/s O_DIRECT)",
+  "model": "Qwen3.8-Flash-Next-4bit (~200B, Zipf-calibrated)",
+  "hot_cap": 99,
+  "warm_cap": 123,
+  "selective_cold_cache": true,
+  "vram_gb": 20.3,
+  "one_tok_code_tps": 1.54,
+  "copy_edit_sa_tps": 2.91,
+  "copy_edit_sa_tpv": 2.52
+}

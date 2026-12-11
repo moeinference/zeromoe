@@ -186,3 +186,117 @@ def test_expertflow_ssd_async_prefetch_session_lfu_and_nucleus(tmp_path: Path) -
     assert len(swapped) >= 2
     assert pool.tier_map[0, 10] <= -2 and pool.tier_map[0, 12] <= -2
     assert pool.telemetry.lfu_promotions_to_warm >= 2
+
+
+def test_checkpoint_profiles_and_zipf_calibration_and_reorder(tmp_path: Path) -> None:
+    import json
+
+    from zeromoe.checkpoints import (
+        ZMoeManifest,
+        calibrate_slab_zipf,
+        normalize_checkpoint_profile,
+        profile_to_runtime_policy,
+    )
+    from zeromoe.models.registry import HybridMoEModel
+
+    assert normalize_checkpoint_profile("L") == "L"
+    assert normalize_checkpoint_profile("lossless") == "L"
+    assert normalize_checkpoint_profile("M") == "M"
+    assert normalize_checkpoint_profile("S") == "S"
+    assert normalize_checkpoint_profile("M", hi_only=True) == "S"
+    assert profile_to_runtime_policy("L") == "strict-int4"
+    assert profile_to_runtime_policy("M") == "auto"
+
+    rng = np.random.default_rng(77)
+    slab_dir = tmp_path / "zipf_qwen3_moe.zmoe"
+    num_layers, num_experts, top_k = 2, 8, 2
+    k_dim, n_dim, vocab = 64, 64, 32
+
+    def _gen():
+        for l_i in range(num_layers):
+            for e_i in range(num_experts):
+                yield (
+                    l_i,
+                    e_i,
+                    rng.standard_normal((2 * n_dim, k_dim)).astype(np.float32) * 0.08,
+                    rng.standard_normal((k_dim, n_dim)).astype(np.float32) * 0.08,
+                )
+
+    dense: dict[str, np.ndarray] = {
+        "embed_tokens.weight": rng.standard_normal((vocab, k_dim)).astype(np.float16) * 0.1,
+        "norm.weight": np.ones((k_dim,), dtype=np.float16),
+        "lm_head.weight": rng.standard_normal((vocab, k_dim)).astype(np.float16) * 0.1,
+    }
+    for l_i in range(num_layers):
+        # Bias experts 6 and 7 strongly so Zipf rank puts [7, 6] ahead of [0, 1]
+        r_bias = np.linspace(-1.5, 2.0, num_experts, dtype=np.float32)
+        dense.update(
+            {
+                f"layers.{l_i}.input_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+                f"layers.{l_i}.post_attention_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+                f"layers.{l_i}.attn.q_proj.weight": rng.standard_normal((k_dim, k_dim)).astype(np.float16) * 0.05,
+                f"layers.{l_i}.attn.k_proj.weight": rng.standard_normal((k_dim, k_dim)).astype(np.float16) * 0.05,
+                f"layers.{l_i}.attn.v_proj.weight": rng.standard_normal((k_dim, k_dim)).astype(np.float16) * 0.05,
+                f"layers.{l_i}.attn.o_proj.weight": rng.standard_normal((k_dim, k_dim)).astype(np.float16) * 0.05,
+                f"layers.{l_i}.attn.q_norm.weight": np.ones((16,), dtype=np.float16),
+                f"layers.{l_i}.attn.k_norm.weight": np.ones((16,), dtype=np.float16),
+                f"layers.{l_i}.moe.router.weight": rng.standard_normal((num_experts, k_dim)).astype(np.float16) * 0.05,
+                f"layers.{l_i}.moe.router.score_bias": r_bias,
+            }
+        )
+
+    build_zmoe_slab_from_experts(
+        slab_dir,
+        model_id="test-zipf-qwen3",
+        model_type="qwen3_moe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_dim=k_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_gen(),
+        dense_tensors=dense,
+        profile="L",
+    )
+    (slab_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "hidden_size": k_dim,
+                "num_hidden_layers": num_layers,
+                "num_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": n_dim,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 16,
+                "vocab_size": vocab,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    m_before = HybridMoEModel.from_zmoe(slab_dir)
+    m_before.reset_cache()
+    logits_before = np.asarray(m_before.forward([1, 5, 9, 13]), dtype=np.float32)
+
+    # 1) Metadata Zipf calibration (`0 ms` cold start ordering in TieredExpertPool)
+    zipf_ord = calibrate_slab_zipf(slab_dir, model=m_before, calibration_tokens=[1, 3, 5, 7, 9, 11, 13, 15])
+    assert zipf_ord[0][0] in (6, 7)
+    pool_meta = TieredExpertPool(slab_dir, hot_slots_per_layer=2, warm_slots_per_layer=2)
+    assert pool_meta.hot_slot_owner[0] == zipf_ord[0][:2]
+    assert pool_meta.warm_slot_owner[0] == zipf_ord[0][2:4]
+
+    # 2) Physical disk permutation (`experts_hi/lo.bin` + router rows) preserves forward logits!
+    ident_ord = calibrate_slab_zipf(
+        slab_dir,
+        calibration_tokens=[1, 3, 5, 7, 9, 11, 13, 15],
+        physically_reorder=True,
+    )
+    assert ident_ord[0] == list(range(num_experts))
+    assert ZMoeManifest.load(slab_dir).physically_zipf_sorted is True
+
+    m_after = HybridMoEModel.from_zmoe(slab_dir)
+    m_after.reset_cache()
+    logits_after = np.asarray(m_after.forward([1, 5, 9, 13]), dtype=np.float32)
+    np.testing.assert_allclose(logits_before, logits_after, rtol=1e-3, atol=1e-3)

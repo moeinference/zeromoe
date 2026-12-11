@@ -15,25 +15,40 @@ from zeromoe._rs import (
     py_pack_2plus2_g64,
 )
 from zeromoe.cache import HybridStateCache
+from zeromoe.checkpoints import (
+    ZMoeManifest,
+    calibrate_slab_zipf,
+    convert_hf_checkpoint_to_zmoe,
+    pull_and_build_hf_slab,
+)
 from zeromoe.models import HybridMoEModel, resolve_model_spec
 from zeromoe.runtime.expert_pool import TieredExpertPool
-from zeromoe.slab_format import convert_hf_checkpoint_to_zmoe, pull_and_build_hf_slab
-from zeromoe.speculate import CascadedSpecEngine
+from zeromoe.speculate import (
+    CascadedSpecEngine,
+    MoESpecEngine,
+    ResidentSubnetSpecEngine,
+    RooflineSurvivalPolicy,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.5.0"
 
 __all__ = [
-    "__version__",
     "CascadedSpecEngine",
     "HybridMoEModel",
     "HybridStateCache",
+    "MoESpecEngine",
     "PyAlignedArena",
     "PyHybridRadixIndex",
     "PyNvmeSlabReader",
     "PyOnlineLfuTracker",
     "PyPleMmapTable",
     "PySuffixAutomaton",
+    "ResidentSubnetSpecEngine",
+    "RooflineSurvivalPolicy",
     "TieredExpertPool",
+    "ZMoeManifest",
+    "__version__",
+    "calibrate_slab_zipf",
     "convert_hf_checkpoint_to_zmoe",
     "pull_and_build_hf_slab",
     "py_dequant_cold_hi2_g64",

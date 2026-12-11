@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from zeromoe._rs import PyPleMmapTable
-from zeromoe.blocks.mixers import MLXDenseLinear, preferred_torch_dtype
+from zeromoe.blocks.mixers import MLXDenseLinear, TorchDenseLinear, preferred_torch_dtype
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 
 if HAS_MLX:
@@ -16,6 +16,7 @@ if HAS_MLX:
 
 if HAS_TORCH:
     import torch
+    import torch.nn.functional as F
 
 
 class PLEEngramLayer:
@@ -69,3 +70,245 @@ class PLEEngramLayer:
         if self.backend == "mlx":
             return self.proj_lin(mx.array(rows_i8))
         return torch.as_tensor(rows_i8, device=self.device, dtype=self._torch_dtype) @ self.proj_wt
+
+
+class Qwen38PLELayer:
+    """Exact `qwen4_exp_text` (`Qwen3.8-Flash-Next` 51B) Per-Layer Embedding (`PLE`) N-gram block (`0 GiB` VRAM).
+
+    Executes at 0-based `layer_idx` (`ple_layer_ids[0] - 1 = 1`):
+    1. Gathers `16` hashed bigram/trigram 160-d rows (`2560`-d total) from `ple_ngram.bin` (`100` bytes/row `q4_g32`)
+       via zero-GIL Rust `PyPleMmapTable.gather_qwen38_q4_g32_f16` (`MADV_RANDOM`, `eos_id` history reset).
+    2. Projects `[S, 2560]` through `key_proj -> [S, 4, H]` and `value_proj -> [S, H]`.
+    3. Per stream `b in 0..3`: `dot = sum(rms0(key_b) * rms0(hyper_b)) / sqrt(H)`,
+       `shaped = copysign(sqrt(max(|dot|, 1e-6)), dot)`, `g = sigmoid(shaped)`, `gated_b = g * value`.
+    4. Applies `rms0(gated_b, norm_conv_b)` + causal stride-`ngram_size` (`3`) depthwise `conv1d` (`K=4`, ring `9`),
+       returning `ple_out = gated + silu(conv_out)` (`[S, 4, H]`), added directly to `hyper` with O(1) spec rollback!
+    """
+
+    def __init__(
+        self,
+        ple_bin_path: str | Path,
+        *,
+        row_bytes: int,
+        hidden_dim: int,
+        num_streams: int,
+        ngram_size: int,
+        heads_per_ngram: int,
+        conv_kernel: int,
+        eos_id: int,
+        multipliers: np.ndarray,
+        head_vocab: np.ndarray,
+        head_offset: np.ndarray,
+        key_proj_w: Any,
+        value_proj_w: Any,
+        norm_key_w: np.ndarray,
+        norm_query_w: np.ndarray,
+        norm_conv_w: np.ndarray,
+        conv_w: np.ndarray,
+        rms_norm_eps: float = 1e-6,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.table = PyPleMmapTable(str(ple_bin_path), int(row_bytes))
+        self.hidden_dim = int(hidden_dim)
+        self.num_streams = int(num_streams)
+        self.width = self.num_streams * self.hidden_dim
+        self.ngram_size = int(ngram_size)
+        self.heads_per_ngram = int(heads_per_ngram)
+        self.num_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        self.head_dim = int(norm_value_dim := (key_proj_w.shape[1] // self.num_heads))
+        del norm_value_dim
+        self.ple_dim = self.num_heads * self.head_dim
+        self.conv_kernel = int(conv_kernel)
+        self.ring_len = (self.conv_kernel - 1) * self.ngram_size  # (4 - 1) * 3 = 9
+        self.eos_id = int(eos_id)
+        self.eps = float(rms_norm_eps)
+        self.backend = backend
+        self.device = device
+        self.inv_sqrt_h = self.hidden_dim**-0.5
+
+        self.multipliers_list = [int(v) for v in np.asarray(multipliers, dtype=np.int64).reshape(-1)]
+        self.head_vocab_list = [int(v) for v in np.asarray(head_vocab, dtype=np.int64).reshape(-1)]
+        self.head_offset_list = [int(v) for v in np.asarray(head_offset, dtype=np.int64).reshape(-1)]
+
+        nk_f32 = (norm_key_w.astype(np.float32) + 1.0).reshape(self.num_streams, self.hidden_dim)
+        nq_f32 = (norm_query_w.astype(np.float32) + 1.0).reshape(self.num_streams, self.hidden_dim)
+        nc_f32 = (norm_conv_w.astype(np.float32) + 1.0).reshape(self.num_streams, self.hidden_dim)
+        cw_2d = np.ascontiguousarray(conv_w.reshape(self.width, self.conv_kernel).T, dtype=np.float32)  # [K, W]
+
+        if backend == "mlx":
+            self.key_lin: Any = MLXDenseLinear(key_proj_w)
+            self.val_lin: Any = MLXDenseLinear(value_proj_w)
+            self.norm_key_w = mx.array(nk_f32.astype(np.float16))
+            self.norm_query_w = mx.array(nq_f32.astype(np.float16))
+            self.norm_conv_w = mx.array(nc_f32.astype(np.float16))
+            self.conv_wt = mx.array(cw_2d.astype(np.float16))
+            self._torch_dtype = None
+        else:
+            dt = preferred_torch_dtype(device)
+            self._torch_dtype = dt
+            self.key_lin = TorchDenseLinear(key_proj_w, device=device)
+            self.val_lin = TorchDenseLinear(value_proj_w, device=device)
+            self.norm_key_w = torch.as_tensor(nk_f32, device=device, dtype=dt)
+            self.norm_query_w = torch.as_tensor(nq_f32, device=device, dtype=dt)
+            self.norm_conv_w = torch.as_tensor(nc_f32, device=device, dtype=dt)
+            self.conv_wt = torch.as_tensor(cw_2d, device=device, dtype=dt)
+
+        self._history: list[int] = []
+        self._ring: Any = None
+        self._spec_active = False
+        self._spec_snaps: list[tuple[list[int], Any]] = []
+        self.reset_state()
+
+    def reset_state(self) -> None:
+        self._history = []
+        self._spec_active = False
+        self._spec_snaps.clear()
+        if self.backend == "mlx":
+            self._ring = mx.zeros((self.ring_len, self.width), dtype=mx.float16)
+        else:
+            self._ring = torch.zeros((self.ring_len, self.width), device=self.device, dtype=self._torch_dtype)
+
+    def _clone_snap(self) -> tuple[list[int], Any]:
+        if self.backend == "mlx":
+            return (list(self._history), self._ring)
+        return (list(self._history), self._ring.clone())
+
+    def begin_speculative(self) -> None:
+        self._spec_active = True
+        self._spec_snaps = [self._clone_snap()]
+
+    def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
+        if not self._spec_active:
+            return
+        if n_accepted < total_verified and n_accepted < len(self._spec_snaps):
+            hist, rg = self._spec_snaps[n_accepted]
+            self._history = list(hist)
+            if self.backend == "mlx":
+                self._ring = rg
+            else:
+                self._ring.copy_(rg)
+        self._spec_snaps.clear()
+        self._spec_active = False
+
+    def export_state(self) -> Any:
+        return self._clone_snap()
+
+    def import_state(self, state: Any) -> None:
+        hist, rg = state
+        self._history = list(hist)
+        if self.backend == "mlx":
+            self._ring = rg
+        else:
+            self._ring.copy_(rg)
+        self._spec_snaps.clear()
+        self._spec_active = False
+
+    def _step_history_list(self, init_hist: list[int], tok_ids: list[int]) -> list[list[int]]:
+        cur = list(init_hist)
+        snaps: list[list[int]] = []
+        for t in tok_ids:
+            if t == self.eos_id:
+                cur = []
+            elif len(cur) < 2:
+                cur.append(t)
+            else:
+                cur = [cur[1], t]
+            snaps.append(list(cur))
+        return snaps
+
+    def forward(self, token_ids: list[int], hyper: Any) -> Any:
+        """Compute `ple_out [S, 4, H]` and advance N-gram history + stride-3 conv ring."""
+        s_len = len(token_ids)
+        ids_i64 = [int(t) for t in token_ids]
+        init_h = list(self._history)
+        raw_f16, new_hist = self.table.gather_qwen38_q4_g32_f16(
+            ids_i64,
+            init_h,
+            self.eos_id,
+            self.heads_per_ngram,
+            self.head_dim,
+            self.multipliers_list,
+            self.head_vocab_list,
+            self.head_offset_list,
+        )
+        embs_np = np.frombuffer(raw_f16, dtype=np.float16).reshape(s_len, self.ple_dim)
+        hist_snaps = self._step_history_list(init_h, ids_i64) if self._spec_active else []
+        self._history = [int(x) for x in new_hist]
+
+        c, h = self.num_streams, self.hidden_dim
+        if self.backend == "mlx":
+            emb = mx.array(embs_np).astype(hyper.dtype)
+            keys = self.key_lin(emb).reshape(s_len, c, h)
+            val = self.val_lin(emb)  # [S, H]
+
+            kf = keys.astype(mx.float32)
+            kn = (kf * mx.rsqrt(mx.mean(kf * kf, axis=-1, keepdims=True) + self.eps)) * self.norm_key_w[
+                None, :, :
+            ].astype(mx.float32)
+            qf = hyper.astype(mx.float32)
+            qn = (qf * mx.rsqrt(mx.mean(qf * qf, axis=-1, keepdims=True) + self.eps)) * self.norm_query_w[
+                None, :, :
+            ].astype(mx.float32)
+
+            dot = mx.sum(kn * qn, axis=-1, keepdims=True) * self.inv_sqrt_h  # [S, 4, 1]
+            sign = mx.where(dot < 0.0, -1.0, 1.0)
+            shaped = sign * mx.sqrt(mx.maximum(mx.abs(dot), 1e-6))
+            g = mx.sigmoid(shaped)
+            gated = (g * val[:, None, :].astype(mx.float32)).astype(hyper.dtype)  # [S, 4, H]
+
+            gf = gated.astype(mx.float32)
+            norm_c = (
+                (gf * mx.rsqrt(mx.mean(gf * gf, axis=-1, keepdims=True) + self.eps)).astype(hyper.dtype)
+                * self.norm_conv_w[None, :, :]
+            ).reshape(s_len, self.width)
+
+            padded = mx.concatenate([self._ring, norm_c], axis=0)  # [9 + S, W]
+            conv_acc = padded[0:s_len] * self.conv_wt[0]
+            for k_tap in range(1, self.conv_kernel):
+                off = k_tap * self.ngram_size
+                conv_acc = conv_acc + padded[off : off + s_len] * self.conv_wt[k_tap]
+            conv_silu = (conv_acc * mx.sigmoid(conv_acc)).reshape(s_len, c, h)
+
+            if self._spec_active:
+                for s_i in range(s_len):
+                    self._spec_snaps.append((hist_snaps[s_i], padded[s_i + 1 : s_i + 1 + self.ring_len]))
+            self._ring = padded[s_len : s_len + self.ring_len]
+            return gated + conv_silu
+
+        emb_t = torch.as_tensor(embs_np.copy(), device=self.device, dtype=hyper.dtype)
+        keys = self.key_lin(emb_t).reshape(s_len, c, h)
+        val = self.val_lin(emb_t)
+
+        kf = keys.to(torch.float32)
+        kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_key_w.unsqueeze(0).to(
+            torch.float32
+        )
+        qf = hyper.to(torch.float32)
+        qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_query_w.unsqueeze(0).to(
+            torch.float32
+        )
+
+        dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
+        shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
+        g = torch.sigmoid(shaped)
+        gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
+
+        gf = gated.to(torch.float32)
+        norm_c = (
+            (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
+            * self.norm_conv_w.unsqueeze(0)
+        ).reshape(s_len, self.width)
+
+        padded = torch.cat([self._ring, norm_c], dim=0)
+        conv_acc = padded[0:s_len] * self.conv_wt[0]
+        for k_tap in range(1, self.conv_kernel):
+            off = k_tap * self.ngram_size
+            conv_acc = conv_acc + padded[off : off + s_len] * self.conv_wt[k_tap]
+        conv_silu = F.silu(conv_acc).reshape(s_len, c, h)
+
+        if self._spec_active:
+            for s_i in range(s_len):
+                self._spec_snaps.append((hist_snaps[s_i], padded[s_i + 1 : s_i + 1 + self.ring_len].clone()))
+        self._ring.copy_(padded[s_len : s_len + self.ring_len])
+        return gated + conv_silu

@@ -1,0 +1,413 @@
+"""Universal MoE Router, Always-Active Shared Expert FFN, and Gated HyperConnection Residuals."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from zeromoe.blocks.linear_norm import MLXDenseLinear, TorchDenseLinear, preferred_torch_dtype
+from zeromoe.kernels import HAS_MLX, HAS_TORCH
+
+if HAS_MLX:
+    import mlx.core as mx
+
+    @mx.compile
+    def _mlx_hc_read_inj(hyper: Any, hc_norm_w: Any, down_inj_wt: Any, up_wt: Any, eps_arr: Any) -> tuple[Any, Any]:
+        c = hc_norm_w.shape[0]
+        hf = hyper.astype(mx.float32)
+        r = mx.rsqrt(mx.mean(hf * hf, axis=-1, keepdims=True) + eps_arr)
+        norm = (hf * r).astype(hyper.dtype) * hc_norm_w[None, :, :]
+        norm_flat = norm.reshape(hyper.shape[0], -1)
+        di = mx.matmul(norm_flat, down_inj_wt)
+        low_pre = di[:, :-c]
+        inj_pre = di[:, -c:]
+        low = low_pre * mx.sigmoid(low_pre)
+        mix = mx.matmul(low, up_wt).reshape(hyper.shape)
+        mixed = mx.mean(mx.sigmoid(mix.astype(mx.float32)) * norm.astype(mx.float32), axis=1).astype(hyper.dtype)
+        inj = (2.0 * mx.sigmoid(inj_pre.astype(mx.float32))).astype(hyper.dtype)
+        return mixed, inj
+
+    @mx.compile
+    def _mlx_hc_read_no_inj(hyper: Any, hc_norm_w: Any, down_wt: Any, up_wt: Any, eps_arr: Any) -> Any:
+        hf = hyper.astype(mx.float32)
+        r = mx.rsqrt(mx.mean(hf * hf, axis=-1, keepdims=True) + eps_arr)
+        norm = (hf * r).astype(hyper.dtype) * hc_norm_w[None, :, :]
+        norm_flat = norm.reshape(hyper.shape[0], -1)
+        low_pre = mx.matmul(norm_flat, down_wt)
+        low = low_pre * mx.sigmoid(low_pre)
+        mix = mx.matmul(low, up_wt).reshape(hyper.shape)
+        return mx.mean(mx.sigmoid(mix.astype(mx.float32)) * norm.astype(mx.float32), axis=1).astype(hyper.dtype)
+
+    @mx.compile
+    def _mlx_hc_apply(hyper: Any, block_out: Any, inject: Any) -> Any:
+        return hyper + inject[:, :, None] * block_out[:, None, :]
+
+    @mx.compile
+    def _mlx_gated_scale(out: Any, gate_logits: Any) -> Any:
+        return out * mx.sigmoid(gate_logits)
+
+if HAS_TORCH:
+    import torch
+    import torch.nn.functional as F
+
+try:
+    from zeromoe.kernels.cuda_fused_ops import (
+        HAS_FUSED_TRITON,
+        triton_router_softmax_topk,
+        triton_shared_gate_add,
+        triton_swiglu_mul,
+    )
+except ImportError:  # pragma: no cover
+    HAS_FUSED_TRITON = False
+
+
+class MoERouter:
+    """Universal top-k MoE router supporting `softmax` & `sigmoid` scoring, bias, and group-limited top-k."""
+
+    def __init__(
+        self,
+        weight: np.ndarray,
+        *,
+        top_k: int,
+        scoring: str = "softmax",
+        renormalize: bool = True,
+        routed_scaling_factor: float = 1.0,
+        score_bias: np.ndarray | None = None,
+        n_group: int = 1,
+        topk_group: int = 1,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        if scoring not in ("softmax", "sigmoid"):
+            raise ValueError(f"Unsupported router scoring={scoring}")
+        self.num_experts, self.hidden_dim = weight.shape
+        self.top_k = int(top_k)
+        self.scoring = scoring
+        self.renormalize = renormalize
+        self.routed_scaling_factor = float(routed_scaling_factor)
+        self.n_group = int(n_group)
+        self.topk_group = int(topk_group)
+        self.backend = backend
+        self.device = device
+        self.draft_mask: Any = None
+        self.draft_mode: str = "drop"
+        self.record: list[Any] | None = None
+        self.trace_gpu_dst: Any = None
+
+        if backend == "mlx":
+            self.wt = mx.array(weight.T.astype(np.float16))
+            self.bias = mx.array(score_bias.astype(np.float32)) if score_bias is not None else None
+        else:
+            dt = preferred_torch_dtype(device)
+            self.wt = torch.as_tensor(weight.T, device=device, dtype=dt)
+            self.bias = (
+                torch.as_tensor(score_bias.astype(np.float32), device=device) if score_bias is not None else None
+            )
+
+    def __call__(self, x: Any, *, resident_mask: Any | None = None) -> tuple[Any, Any]:
+        """Return `(topk_ids [M, top_k] int32, topk_weights [M, top_k] fp16)`."""
+        if self.backend == "mlx":
+            logits = mx.matmul(x, self.wt).astype(mx.float32)
+            probs = mx.softmax(logits, axis=-1) if self.scoring == "softmax" else mx.sigmoid(logits)
+            sel_scores = probs + self.bias[None, :] if self.bias is not None else probs
+
+            if self.n_group > 1 and self.topk_group < self.n_group:
+                m_tok = int(x.shape[0])
+                epg = self.num_experts // self.n_group
+                grp = sel_scores.reshape(m_tok, self.n_group, epg)
+                grp_max = mx.max(grp, axis=-1)
+                keep_g = mx.argpartition(-grp_max, self.topk_group - 1, axis=-1)[:, : self.topk_group]
+                g_idx = mx.arange(self.n_group)[None, :, None]
+                keep_mask = mx.any(g_idx == keep_g[:, None, :], axis=-1)
+                sel_scores = mx.where(keep_mask[:, :, None], grp, mx.array(-1e9, dtype=mx.float32)).reshape(
+                    m_tok, self.num_experts
+                )
+
+            if resident_mask is not None and self.num_experts > self.top_k + 2:
+                cand_m = min(self.num_experts, max(self.top_k + 4, self.top_k * 3))
+                top_j = min(2, self.top_k)
+                j_vals = mx.sort(sel_scores, axis=-1)[:, -top_j : -top_j + 1]
+                m_vals = mx.sort(sel_scores, axis=-1)[:, -cand_m : -cand_m + 1]
+                in_top_j = sel_scores >= j_vals
+                in_cand = sel_scores >= m_vals
+                boost = mx.where(in_top_j, 2.0, mx.where(in_cand & resident_mask[None, :], 1.0, 0.0))
+                eff_scores = sel_scores + boost
+                topk_ids = mx.argpartition(-eff_scores, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
+            else:
+                topk_ids = mx.argpartition(-sel_scores, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
+
+            if self.record is not None:
+                self.record.append(topk_ids)
+            if self.draft_mask is not None and self.draft_mode == "substitute":
+                masked = mx.where(self.draft_mask[None, :], sel_scores, mx.array(-1e9, dtype=mx.float32))
+                topk_ids = mx.argpartition(-masked, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
+            topk_w = mx.take_along_axis(probs, topk_ids, axis=-1)
+            if self.draft_mask is not None and self.draft_mode == "drop":
+                topk_w = topk_w * self.draft_mask[topk_ids].astype(topk_w.dtype)
+            if self.renormalize:
+                topk_w = topk_w / (mx.sum(topk_w, axis=-1, keepdims=True) + 1e-9)
+            if self.routed_scaling_factor != 1.0:
+                topk_w = topk_w * self.routed_scaling_factor
+            return topk_ids, topk_w.astype(x.dtype)
+
+        logits_raw = x @ self.wt
+        if (
+            HAS_FUSED_TRITON
+            and x.is_cuda
+            and self.scoring == "softmax"
+            and self.n_group == 1
+            and self.bias is None
+            and resident_mask is None
+            and self.draft_mask is None
+            and self.record is None
+            and self.trace_gpu_dst is None
+            and self.num_experts <= 512
+            and self.top_k <= 16
+            and int(x.shape[0]) <= 16
+        ):
+            return triton_router_softmax_topk(
+                logits_raw,
+                self.top_k,
+                renormalize=self.renormalize,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
+        logits = logits_raw.to(torch.float32)
+        probs = torch.softmax(logits, dim=-1) if self.scoring == "softmax" else torch.sigmoid(logits)
+        sel_scores = probs + self.bias[None, :] if self.bias is not None else probs
+
+        if self.n_group > 1 and self.topk_group < self.n_group:
+            m_tok = int(x.shape[0])
+            epg = self.num_experts // self.n_group
+            grp = sel_scores.reshape(m_tok, self.n_group, epg)
+            grp_max = grp.max(dim=-1).values
+            keep_g = torch.topk(grp_max, k=self.topk_group, dim=-1).indices
+            mask = torch.zeros_like(grp_max, dtype=torch.bool)
+            mask.scatter_(1, keep_g, True)
+            sel_scores = grp.masked_fill(~mask.unsqueeze(-1), -1e9).reshape(m_tok, self.num_experts)
+
+        if resident_mask is not None and self.num_experts > self.top_k + 2:
+            cand_m = min(self.num_experts, max(self.top_k + 4, self.top_k * 3))
+            top_j = min(2, self.top_k)
+            cand_vals, _ = torch.topk(sel_scores, k=cand_m, dim=-1)
+            j_thresh = cand_vals[:, top_j - 1 : top_j]
+            m_thresh = cand_vals[:, cand_m - 1 : cand_m]
+            in_top_j = sel_scores >= j_thresh
+            in_cand = sel_scores >= m_thresh
+            eff_scores = sel_scores + torch.where(
+                in_top_j,
+                2.0,
+                torch.where(in_cand & resident_mask[None, :], 1.0, 0.0),
+            )
+            topk_ids = torch.topk(eff_scores, k=self.top_k, dim=-1).indices.to(torch.int32)
+        else:
+            topk_ids = torch.topk(sel_scores, k=self.top_k, dim=-1).indices.to(torch.int32)
+
+        if self.record is not None:
+            self.record.append(topk_ids.detach().clone())
+        if self.trace_gpu_dst is not None and int(topk_ids.shape[0]) == 1:
+            self.trace_gpu_dst.copy_(topk_ids[0])
+        if self.draft_mask is not None and self.draft_mode == "substitute":
+            masked = sel_scores.masked_fill(~self.draft_mask[None, :], -1e9)
+            topk_ids = torch.topk(masked, k=self.top_k, dim=-1).indices.to(torch.int32)
+        topk_w = torch.gather(probs, dim=-1, index=topk_ids.to(torch.int64))
+        if self.draft_mask is not None and self.draft_mode == "drop":
+            topk_w = topk_w * self.draft_mask[topk_ids.to(torch.int64)].to(topk_w.dtype)
+        if self.renormalize:
+            topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-9)
+        if self.routed_scaling_factor != 1.0:
+            topk_w = topk_w * self.routed_scaling_factor
+        return topk_ids, topk_w.to(x.dtype)
+
+    def predict_top_m(self, x: Any, top_m: int = 6) -> Any:
+        """Fast monotonic top-`m` highest-weight expert ID lookahead (`l -> l+1` recall up to `94%+` at `m=12`)."""
+        eff_m = max(1, min(int(top_m), self.num_experts))
+        if self.backend == "mlx":
+            if self.bias is None and self.n_group == 1:
+                logits = mx.matmul(x, self.wt)
+                return mx.argpartition(-logits, eff_m - 1, axis=-1)[:, :eff_m].astype(mx.int32)
+            t_ids, t_w = self(x)
+            ord_idx = mx.argsort(-t_w, axis=-1)[:, : min(eff_m, self.top_k)]
+            return mx.take_along_axis(t_ids, ord_idx, axis=-1)
+        if self.bias is None and self.n_group == 1:
+            return torch.topk(x @ self.wt, k=eff_m, dim=-1).indices.to(torch.int32)
+        t_ids, t_w = self(x)
+        ord_idx = torch.argsort(t_w, dim=-1, descending=True)[:, : min(eff_m, self.top_k)]
+        return torch.gather(t_ids, dim=-1, index=ord_idx)
+
+
+class SharedExpertFFN:
+    """Always-active resident SwiGLU Shared Expert (`Qwen3.6`, `Qwen3.8-Flash-Next`, `Qwen4`)."""
+
+    def __init__(
+        self,
+        w13: Any,
+        w2: Any,
+        *,
+        gate_w: np.ndarray | None = None,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.inter_dim = w13.shape[0] // 2
+        self.backend = backend
+        if backend == "mlx":
+            self.w13_lin: Any = MLXDenseLinear(w13)
+            self.w2_lin: Any = MLXDenseLinear(w2)
+            self.gate_wt = mx.array(gate_w.T.astype(np.float16)) if gate_w is not None else None
+            inter = self.inter_dim
+
+            def _swiglu(gu: Any) -> Any:
+                g, u = gu[:, :inter], gu[:, inter:]
+                return (g * mx.sigmoid(g)) * u
+
+            self._swiglu_mlx: Any = mx.compile(_swiglu)
+        else:
+            dt = preferred_torch_dtype(device)
+            self.w13_lin = TorchDenseLinear(w13, device=device)
+            self.w2_lin = TorchDenseLinear(w2, device=device)
+            self.gate_wt = torch.as_tensor(gate_w.T, device=device, dtype=dt) if gate_w is not None else None
+            self._swiglu_mlx = None
+
+    def __call__(self, x: Any) -> Any:
+        if self.backend == "mlx":
+            gu = self.w13_lin(x)
+            out = self.w2_lin(self._swiglu_mlx(gu))
+            if self.gate_wt is not None:
+                out = _mlx_gated_scale(out, mx.matmul(x, self.gate_wt))
+            return out
+        gu = self.w13_lin(x)
+        if HAS_FUSED_TRITON and x.is_cuda:
+            act = triton_swiglu_mul(gu, self.inter_dim)
+            out = self.w2_lin(act)
+            if self.gate_wt is not None:
+                out = out * torch.sigmoid(x @ self.gate_wt)
+            return out
+        g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
+        act_f32 = F.silu(g.to(torch.float32)) * u.to(torch.float32)
+        if x.dtype == torch.float16:
+            act_f32 = act_f32.clamp(-65000.0, 65000.0)
+        out = self.w2_lin(act_f32.to(x.dtype))
+        if self.gate_wt is not None:
+            out = out * torch.sigmoid(x @ self.gate_wt)
+        return out
+
+    def forward_and_add_cuda(self, x: Any, routed_out: Any) -> Any:
+        """Fused SharedExpert SwiGLU + sigmoid-gated residual add into `routed_out`."""
+        gu = self.w13_lin(x)
+        act = triton_swiglu_mul(gu, self.inter_dim)
+        shared_out = self.w2_lin(act)
+        if self.gate_wt is not None:
+            return triton_shared_gate_add(routed_out, shared_out, x @ self.gate_wt)
+        return routed_out + shared_out
+
+
+class FourStreamGatedResidual:
+    """Exact 4-stream `GatedResidual` (`hyper_connection`, `Qwen3.8-Flash-Next` / `qwen4_exp_text`)."""
+
+    def __init__(
+        self,
+        *,
+        hc_norm_w: np.ndarray,
+        input_mix_down_w: Any,
+        input_mix_up_w: Any,
+        block_inject_w: Any = None,
+        num_streams: int = 4,
+        rms_norm_eps: float = 1e-6,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.num_streams = int(num_streams)
+        self.width = int(hc_norm_w.shape[0])
+        self.hidden_dim = self.width // self.num_streams
+        self.eps = float(rms_norm_eps)
+        self.backend = backend
+        self.device = device
+
+        w_f32 = (hc_norm_w.astype(np.float32) + 1.0).reshape(self.num_streams, self.hidden_dim)
+        down_arr = (
+            input_mix_down_w.dequantize_f32() if hasattr(input_mix_down_w, "dequantize_f32") else input_mix_down_w
+        )
+        up_arr = input_mix_up_w.dequantize_f32() if hasattr(input_mix_up_w, "dequantize_f32") else input_mix_up_w
+        inj_arr = (
+            block_inject_w.dequantize_f32()
+            if (block_inject_w is not None and hasattr(block_inject_w, "dequantize_f32"))
+            else block_inject_w
+        )
+
+        if backend == "mlx":
+            self.hc_norm_w = mx.array(w_f32.astype(np.float16))
+            self.down_wt = mx.array((down_arr.astype(np.float32) / float(self.num_streams)).T.astype(np.float16))
+            self.up_wt = mx.array(up_arr.T.astype(np.float16))
+            self.inj_wt = (
+                mx.array((inj_arr.astype(np.float32) / float(self.num_streams)).T.astype(np.float16))
+                if inj_arr is not None
+                else None
+            )
+            self._down_inj_wt = (
+                mx.concatenate([self.down_wt, self.inj_wt], axis=1) if self.inj_wt is not None else None
+            )
+            self._eps_mlx = mx.array(self.eps, dtype=mx.float32)
+            if self._down_inj_wt is not None:
+                mx.eval(self.hc_norm_w, self._down_inj_wt, self.up_wt, self._eps_mlx)
+            else:
+                mx.eval(self.hc_norm_w, self.down_wt, self.up_wt, self._eps_mlx)
+        else:
+            self._down_inj_wt = None
+            self._eps_mlx = None
+            dt = preferred_torch_dtype(device)
+            self.hc_norm_w = torch.as_tensor(w_f32, device=device, dtype=dt)
+            self.down_wt = torch.as_tensor(
+                (down_arr.astype(np.float32) / float(self.num_streams)).T, device=device, dtype=dt
+            )
+            self.up_wt = torch.as_tensor(up_arr.T, device=device, dtype=dt)
+            self.inj_wt = (
+                torch.as_tensor((inj_arr.astype(np.float32) / float(self.num_streams)).T, device=device, dtype=dt)
+                if inj_arr is not None
+                else None
+            )
+
+    def read(self, hyper: Any) -> tuple[Any, Any | None]:
+        """Compute `(mixed [S, H], inject [S, 4] | None)` from `hyper [S, 4, H]`."""
+        if self.backend == "mlx":
+            if self._down_inj_wt is not None:
+                return _mlx_hc_read_inj(hyper, self.hc_norm_w, self._down_inj_wt, self.up_wt, self._eps_mlx)
+            mixed = _mlx_hc_read_no_inj(hyper, self.hc_norm_w, self.down_wt, self.up_wt, self._eps_mlx)
+            return mixed, None
+
+        s_len = int(hyper.shape[0])
+        c, h = self.num_streams, self.hidden_dim
+        hf = hyper.to(torch.float32)
+        r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        norm = (hf * r).to(hyper.dtype) * self.hc_norm_w.unsqueeze(0)
+        norm_flat = norm.reshape(s_len, c * h)
+        low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(hyper.dtype)
+        mix = (low @ self.up_wt).reshape(s_len, c, h)
+        mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)
+        if self.inj_wt is None:
+            return mixed, None
+        inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
+        return mixed, inj
+
+    def apply(self, hyper: Any, block_out: Any, inject: Any) -> Any:
+        """Update `hyper [S, 4, H] += inject[:, :, None] * block_out[:, None, :]`."""
+        if self.backend == "mlx":
+            return _mlx_hc_apply(hyper, block_out, inject)
+        return hyper + inject[:, :, None] * block_out[:, None, :]
+
+
+class HyperConnectionResidual:
+    """Optional `B`-branch gated residual stream (identity residual `x + sublayer_out` when `alpha_w` is `None`)."""
+
+    def __init__(self, alpha_w: np.ndarray | None = None, *, backend: str = "mlx", device: Any = None) -> None:
+        self.backend = backend
+        if alpha_w is None:
+            self.scale = None
+        elif backend == "mlx":
+            self.scale = mx.array(alpha_w.astype(np.float16))
+        else:
+            self.scale = torch.as_tensor(alpha_w, device=device, dtype=preferred_torch_dtype(device))
+
+    def apply(self, residual: Any, sublayer_out: Any) -> Any:
+        if self.scale is None:
+            return residual + sublayer_out
+        return residual + sublayer_out * self.scale

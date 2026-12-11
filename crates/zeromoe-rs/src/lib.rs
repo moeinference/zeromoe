@@ -13,9 +13,10 @@ use std::path::PathBuf;
 
 use bitplane_simd::{
     dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_hi_lo_words_to_int4, pack_2plus2_g64_f32,
+    pack_int4_g64_f32, pack_moe_octa_units, repack_mlx_q4_switch_layer,
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
-use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, NvmeSlabFile};
+use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker};
 use ple_mmap::PleMmapTable;
 use suffix_automaton::TokenSuffixAutomaton;
 
@@ -98,6 +99,100 @@ fn py_pack_2plus2_g64<'py>(
         slice_to_pybytes(py, &planes.scales_f16),
         slice_to_pybytes(py, &planes.zeros_f16),
     ))
+}
+
+#[pyfunction]
+fn py_pack_int4_g64<'py>(
+    py: Python<'py>,
+    weights_f32_bytes: &[u8],
+    num_rows: usize,
+    in_dim: usize,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    if in_dim == 0 || in_dim % 64 != 0 {
+        return Err(PyValueError::new_err("in_dim must be a positive multiple of 64"));
+    }
+    if weights_f32_bytes.len() != num_rows * in_dim * 4 {
+        return Err(PyValueError::new_err("weights_f32_bytes size mismatch"));
+    }
+    let (q4, sc, zr) = if (weights_f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let slice = bytes_as_f32(weights_f32_bytes)?;
+        py.allow_threads(|| pack_int4_g64_f32(slice, num_rows, in_dim))
+    } else {
+        let mut owned = vec![0.0f32; num_rows * in_dim];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_f32_bytes.as_ptr(),
+                owned.as_mut_ptr() as *mut u8,
+                weights_f32_bytes.len(),
+            );
+        }
+        py.allow_threads(|| pack_int4_g64_f32(&owned, num_rows, in_dim))
+    };
+    Ok((
+        slice_to_pybytes(py, &q4),
+        slice_to_pybytes(py, &sc),
+        slice_to_pybytes(py, &zr),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn py_repack_mlx_q4_switch_layer<'py>(
+    py: Python<'py>,
+    gq_b: &[u8],
+    gs_b: &[u8],
+    gb_b: &[u8],
+    uq_b: &[u8],
+    us_b: &[u8],
+    ub_b: &[u8],
+    dq_b: &[u8],
+    ds_b: &[u8],
+    db_b: &[u8],
+    num_experts: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    src_gs: usize,
+    hi_stride: usize,
+    lo_stride: usize,
+    need_lo: bool,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    fn copy_u32(b: &[u8]) -> PyResult<Vec<u32>> {
+        if b.len() % 4 != 0 {
+            return Err(PyValueError::new_err("u32 buffer len not multiple of 4"));
+        }
+        let mut v = vec![0u32; b.len() / 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr() as *mut u8, b.len());
+        }
+        Ok(v)
+    }
+    fn copy_u16(b: &[u8]) -> PyResult<Vec<u16>> {
+        if b.len() % 2 != 0 {
+            return Err(PyValueError::new_err("u16 buffer len not multiple of 2"));
+        }
+        let mut v = vec![0u16; b.len() / 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr() as *mut u8, b.len());
+        }
+        Ok(v)
+    }
+    let gq = copy_u32(gq_b)?;
+    let gs = copy_u16(gs_b)?;
+    let gb = copy_u16(gb_b)?;
+    let uq = copy_u32(uq_b)?;
+    let us = copy_u16(us_b)?;
+    let ub = copy_u16(ub_b)?;
+    let dq = copy_u32(dq_b)?;
+    let ds = copy_u16(ds_b)?;
+    let db = copy_u16(db_b)?;
+
+    let (hi_all, lo_all) = py.allow_threads(|| {
+        repack_mlx_q4_switch_layer(
+            &gq, &gs, &gb, &uq, &us, &ub, &dq, &ds, &db, num_experts, hidden_dim, inter_dim, src_gs, hi_stride,
+            lo_stride, need_lo,
+        )
+    });
+    Ok((PyBytes::new(py, &hi_all), PyBytes::new(py, &lo_all)))
 }
 
 /// Zero-GIL SIMD merger reconstructing nibble-packed `uint32` `INT4` bytes from `(hi_bytes, lo_bytes)`.
@@ -211,6 +306,64 @@ impl PyAlignedArena {
         }
         Ok(PyBytes::new(py, self.inner.slot_slice(slot, length)))
     }
+
+    fn slot_ptr(&self, slot: usize) -> PyResult<usize> {
+        if slot >= self.inner.num_slots() {
+            return Err(PyValueError::new_err("slot out of bounds"));
+        }
+        Ok(self.inner.as_ptr() + slot * self.inner.slot_stride())
+    }
+
+    fn write_slot_from_ptr(&self, slot: usize, src_ptr: usize, length: usize) -> PyResult<()> {
+        if slot >= self.inner.num_slots() || length > self.inner.slot_stride() || src_ptr == 0 {
+            return Err(PyValueError::new_err("invalid slot, length, or null src_ptr"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr as *const u8, self.inner.slot_mut_ptr(slot), length);
+        }
+        Ok(())
+    }
+}
+
+#[pyclass]
+pub struct PyStageBankPacker {
+    inner: StageBankPacker,
+}
+
+#[pymethods]
+impl PyStageBankPacker {
+    #[new]
+    fn new(stage_cap: usize, hidden_dim: usize, inter_dim: usize) -> Self {
+        Self {
+            inner: StageBankPacker::new(stage_cap, hidden_dim, inter_dim),
+        }
+    }
+
+    fn stage_cap(&self) -> usize {
+        self.inner.stage_cap()
+    }
+
+    fn buf_ptr(&self, idx: usize) -> PyResult<usize> {
+        if idx >= 6 {
+            return Err(PyValueError::new_err("buf_ptr idx must be in 0..6"));
+        }
+        Ok(self.inner.buf_ptr(idx))
+    }
+
+    fn buf_total_bytes(&self, idx: usize) -> PyResult<usize> {
+        if idx >= 6 {
+            return Err(PyValueError::new_err("buf_total_bytes idx must be in 0..6"));
+        }
+        Ok(self.inner.stage_cap() * self.inner.elem_bytes(idx))
+    }
+
+    fn scatter_from_ptrs(&self, py: Python<'_>, record_ptrs: Vec<usize>) -> PyResult<()> {
+        if record_ptrs.len() > self.inner.stage_cap() {
+            return Err(PyValueError::new_err("record_ptrs exceeds stage_cap"));
+        }
+        py.allow_threads(|| self.inner.scatter_from_ptrs(&record_ptrs));
+        Ok(())
+    }
 }
 
 #[pyclass]
@@ -316,6 +469,37 @@ impl PyAsyncSlabPrefetcher {
 }
 
 #[pyclass]
+pub struct PyDirectArenaPrefetcher {
+    inner: DirectArenaPrefetcher,
+}
+
+#[pymethods]
+impl PyDirectArenaPrefetcher {
+    #[new]
+    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, nocache=true))]
+    fn new(
+        path: String,
+        num_layers: usize,
+        num_experts: usize,
+        record_bytes: usize,
+        nocache: bool,
+    ) -> PyResult<Self> {
+        let inner = DirectArenaPrefetcher::open(&PathBuf::from(path), num_layers, num_experts, record_bytes, nocache)
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn submit(&self, py: Python<'_>, arena: &PyAlignedArena, tasks: Vec<(usize, usize, usize)>) {
+        py.allow_threads(|| self.inner.submit(&arena.inner, tasks));
+    }
+
+    fn wait(&self, py: Python<'_>) -> PyResult<usize> {
+        py.allow_threads(|| self.inner.wait())
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+}
+
+#[pyclass]
 pub struct PySuffixAutomaton {
     inner: TokenSuffixAutomaton,
 }
@@ -387,6 +571,34 @@ impl PyPleMmapTable {
     fn gather_rows_by_index<'py>(&self, py: Python<'py>, row_indices: Vec<u64>) -> Bound<'py, PyBytes> {
         let raw = py.allow_threads(|| self.inner.gather_rows_by_index(&row_indices));
         PyBytes::new(py, &raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_qwen38_q4_g32_f16<'py>(
+        &self,
+        py: Python<'py>,
+        ids: Vec<i64>,
+        init_history: Vec<i64>,
+        eos_id: i64,
+        heads_per_ngram: usize,
+        head_dim: usize,
+        multipliers: Vec<i64>,
+        head_vocab: Vec<i64>,
+        head_offset: Vec<i64>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<i64>)> {
+        let (raw, new_hist) = py.allow_threads(|| {
+            self.inner.gather_qwen38_q4_g32_f16(
+                &ids,
+                &init_history,
+                eos_id,
+                heads_per_ngram,
+                head_dim,
+                &multipliers,
+                &head_vocab,
+                &head_offset,
+            )
+        });
+        Ok((PyBytes::new(py, &raw), new_hist))
     }
 }
 
@@ -471,16 +683,54 @@ impl PyHybridRadixIndex {
     }
 }
 
+#[pyfunction]
+fn py_pack_moe_octa_units<'py>(
+    py: Python<'py>,
+    encoded_ids_bytes: &[u8],
+    scores_f32_bytes: &[u8],
+) -> PyResult<(
+    usize,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    if encoded_ids_bytes.len() % 4 != 0 || scores_f32_bytes.len() != encoded_ids_bytes.len() {
+        return Err(PyValueError::new_err("encoded_ids and scores byte length mismatch"));
+    }
+    let n = encoded_ids_bytes.len() / 4;
+    let mut ids_v = vec![0i32; n];
+    let mut sc_v = vec![0.0f32; n];
+    unsafe {
+        std::ptr::copy_nonoverlapping(encoded_ids_bytes.as_ptr(), ids_v.as_mut_ptr() as *mut u8, n * 4);
+        std::ptr::copy_nonoverlapping(scores_f32_bytes.as_ptr(), sc_v.as_mut_ptr() as *mut u8, n * 4);
+    }
+    let (u_eids, u_slots, u_cnt, inv_s) = pack_moe_octa_units(&ids_v, &sc_v);
+    let n_units = u_eids.len();
+    Ok((
+        n_units,
+        slice_to_pybytes(py, &u_eids),
+        slice_to_pybytes(py, &u_slots),
+        slice_to_pybytes(py, &u_cnt),
+        slice_to_pybytes(py, &inv_s),
+    ))
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = (bytes_as_u32, bytes_as_u16);
     m.add_function(wrap_pyfunction!(py_pack_2plus2_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_int4_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_moe_octa_units, m)?)?;
+    m.add_function(wrap_pyfunction!(py_repack_mlx_q4_switch_layer, m)?)?;
     m.add_function(wrap_pyfunction!(py_merge_hi_lo_to_int4, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_int4_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
     m.add_class::<PyAlignedArena>()?;
+    m.add_class::<PyStageBankPacker>()?;
     m.add_class::<PyNvmeSlabReader>()?;
     m.add_class::<PyAsyncSlabPrefetcher>()?;
+    m.add_class::<PyDirectArenaPrefetcher>()?;
     m.add_class::<PySuffixAutomaton>()?;
     m.add_class::<PyPleMmapTable>()?;
     m.add_class::<PyOnlineLfuTracker>()?;

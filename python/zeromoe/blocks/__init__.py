@@ -1,6 +1,6 @@
 """Composable OOP Block Primitives for Hybrid MoE Models."""
 
-from zeromoe.blocks.aux_memory import PLEEngramLayer
+from zeromoe.blocks.aux_memory import PLEEngramLayer, Qwen38PLELayer
 from zeromoe.blocks.mixers import (
     GatedDeltaNetMixer,
     QwenSparseAttentionMixer,
@@ -9,6 +9,7 @@ from zeromoe.blocks.mixers import (
     StandardGQAMixer,
 )
 from zeromoe.blocks.moe_layer import (
+    FourStreamGatedResidual,
     HyperConnectionResidual,
     MoERouter,
     SharedExpertFFN,
@@ -16,10 +17,12 @@ from zeromoe.blocks.moe_layer import (
 )
 
 __all__ = [
+    "FourStreamGatedResidual",
     "GatedDeltaNetMixer",
     "HyperConnectionResidual",
     "MoERouter",
     "PLEEngramLayer",
+    "Qwen38PLELayer",
     "QwenSparseAttentionMixer",
     "RMSNorm",
     "SequenceMixer",

@@ -1,0 +1,535 @@
+"""Recurrent `GatedDeltaNetMixer` (`Qwen3.6`, `Qwen3.8-Flash-Next`, `Qwen4`) with O(1) Ring-Buffer Rollback."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from zeromoe.blocks.linear_norm import (
+    MLXDenseLinear,
+    RMSNorm,
+    SequenceMixer,
+    TorchDenseLinear,
+    preferred_torch_dtype,
+)
+from zeromoe.kernels import (
+    HAS_MLX,
+    HAS_TORCH,
+    HAS_TRITON,
+    metal_gdn_recurrent_scan,
+    triton_gdn_recurrent_scan,
+)
+
+if HAS_MLX:
+    import mlx.core as mx
+
+_COMPILED_GDN_PRE_CACHE: dict[tuple[int, ...], Any] = {}
+_COMPILED_GDN_POST_CACHE: dict[tuple[int, str, bool, float], Any] = {}
+
+if HAS_TORCH:
+    import torch
+    import torch.nn.functional as F
+
+try:
+    from zeromoe.kernels.cuda_fused_ops import (
+        HAS_FUSED_TRITON,
+        triton_gdn_out_norm_silu,
+        triton_gdn_pre_scan,
+    )
+except ImportError:  # pragma: no cover
+    HAS_FUSED_TRITON = False
+
+
+class GatedDeltaNetMixer(SequenceMixer):
+    """Recurrent GatedDeltaNet sequence mixer (`Qwen3.6`, `Qwen3.8-Flash-Next`, `Qwen4`) with O(1) ring-buffer rollback.
+
+    During speculative verification (`_spec_active == True`), stores per-step `(S_t, conv_t)` snapshots
+    in `_ring_states[0..T]`. When `commit_speculative(n_accepted, T)` runs, restoring `n_accepted < T`
+    selects `_ring_states[n_accepted]` directly in O(1) with zero recurrent replay and `0.0` numerical drift.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        num_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        in_proj_w: Any,
+        conv_w: np.ndarray,
+        out_norm_w: np.ndarray,
+        out_proj_w: Any,
+        num_k_heads: int | None = None,
+        dt_bias: np.ndarray | None = None,
+        a_log: np.ndarray | None = None,
+        conv_kernel: int = 4,
+        rms_norm_eps: float = 1e-6,
+        output_gate_type: str = "silu",
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads  # num_v_heads
+        self.num_k_heads = int(num_k_heads) if num_k_heads is not None else num_heads
+        self.dk = head_k_dim
+        self.dv = head_v_dim
+        self.conv_kernel = conv_kernel
+        self.output_gate_type = str(output_gate_type).lower()
+        self.backend = backend
+        self.device = device
+        self.kv_rep = self.num_heads // self.num_k_heads
+        self.per_head_out_norm = int(out_norm_w.shape[0]) == head_v_dim
+
+        self.k_total = self.num_k_heads * head_k_dim
+        self.qkv_dim = 2 * self.k_total + self.num_heads * head_v_dim
+        self.z_dim = self.num_heads * head_v_dim
+        expected_in = self.qkv_dim + self.z_dim + 2 * self.num_heads
+        if in_proj_w.shape != (expected_in, hidden_dim):
+            raise ValueError(f"GatedDeltaNet in_proj expected {(expected_in, hidden_dim)}, got {in_proj_w.shape}")
+
+        dt_b = np.zeros((num_heads,), dtype=np.float32) if dt_bias is None else dt_bias.astype(np.float32)
+        a_lg = np.zeros((num_heads,), dtype=np.float32) if a_log is None else a_log.astype(np.float32)
+
+        if backend == "mlx":
+            self.in_proj_lin: Any = MLXDenseLinear(in_proj_w)
+            self.conv_w = mx.array(conv_w.reshape(self.qkv_dim, conv_kernel).astype(np.float16))
+            self.conv_wt_mlx = mx.array(np.ascontiguousarray(conv_w.reshape(self.qkv_dim, conv_kernel).T, np.float16))
+            self.out_norm = RMSNorm(out_norm_w, eps=rms_norm_eps, backend="mlx")
+            self.out_proj_lin: Any = MLXDenseLinear(out_proj_w)
+            self.dt_bias = mx.array(dt_b)
+            self.neg_exp_a = mx.array(-np.exp(a_lg))
+            self._compiled_pre_mlx = self._build_compiled_pre_mlx()
+            self._compiled_post_mlx = self._build_compiled_post_mlx()
+        else:
+            dt = preferred_torch_dtype(device)
+            self._torch_dtype = dt
+            self.in_proj_lin = TorchDenseLinear(in_proj_w, device=device)
+            self.conv_w = torch.as_tensor(conv_w.reshape(self.qkv_dim, conv_kernel), device=device, dtype=dt)
+            self.conv_wt_th = self.conv_w.T.contiguous()
+            self.out_norm = RMSNorm(out_norm_w, eps=rms_norm_eps, backend="torch", device=device)
+            self.out_proj_lin = TorchDenseLinear(out_proj_w, device=device)
+            self.dt_bias = torch.as_tensor(dt_b, device=device, dtype=torch.float32)
+            self.neg_exp_a = torch.as_tensor(-np.exp(a_lg), device=device, dtype=torch.float32)
+            self._compiled_pre_mlx = None
+            self._compiled_post_mlx = None
+
+        self._spec_active = False
+        self._ring_states: list[tuple[Any, Any, int]] = []
+        self._cg_ring_cap: int = 0
+        self._cg_ring_state: Any = None
+        self._cg_ring_conv: Any = None
+        self._cg_spec_base_pos: int = 0
+        self.reset_state()
+
+    def enable_static_spec_ring(self, max_m: int = 12) -> None:
+        """Pre-allocate static GPU ring buffers for zero-sync speculative `CUDAGraph` replay (`M <= max_m`)."""
+        if self.backend != "torch" or max_m <= 0:
+            return
+        cap = int(max_m)
+        if self._cg_ring_cap == cap and self._cg_ring_state is not None:
+            return
+        self._cg_ring_state = torch.zeros(
+            (cap + 1, self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32
+        )
+        self._cg_ring_conv = torch.zeros(
+            (cap + 1, self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
+        )
+        self._cg_ring_cap = cap
+
+    def reset_state(self) -> None:
+        self._pos = 0
+        self._ring_states.clear()
+        self._spec_active = False
+        if self.backend == "mlx":
+            self._state = mx.zeros((self.num_heads, self.dv, self.dk), dtype=mx.float32)
+            self._conv_buf = mx.zeros((self.conv_kernel - 1, self.qkv_dim), dtype=mx.float16)
+        else:
+            dev_type = torch.device(self.device).type if self.device is not None else "cpu"
+            if hasattr(self, "_state") and self._state is not None and self._state.device.type == dev_type:
+                self._state.zero_()
+                self._conv_buf.zero_()
+            else:
+                self._state = torch.zeros((self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32)
+                self._conv_buf = torch.zeros(
+                    (self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
+                )
+
+    def seq_len(self) -> int:
+        return self._pos
+
+    def _clone_pair(self) -> tuple[Any, Any, int]:
+        if self.backend == "mlx":
+            return (self._state, self._conv_buf, self._pos)
+        return (self._state.clone(), self._conv_buf.clone(), self._pos)
+
+    def begin_speculative(self, save_base_state: bool = True) -> None:
+        self._spec_active = True
+        if self.backend == "torch" and self._cg_ring_cap > 0 and self._cg_ring_state is not None:
+            self._cg_spec_base_pos = self._pos
+            if save_base_state:
+                self._cg_ring_state[0].copy_(self._state)
+                self._cg_ring_conv[0].copy_(self._conv_buf)
+            self._ring_states.clear()
+            return
+        self._ring_states = [self._clone_pair()]
+
+    def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
+        if not self._spec_active:
+            return
+        if n_accepted < 0 or n_accepted > total_verified:
+            raise ValueError(f"Invalid n_accepted={n_accepted} vs total_verified={total_verified}")
+        if (
+            self.backend == "torch"
+            and self._cg_ring_cap > 0
+            and self._cg_ring_state is not None
+            and total_verified <= self._cg_ring_cap
+            and not self._ring_states
+        ):
+            if n_accepted < total_verified:
+                self._state.copy_(self._cg_ring_state[n_accepted])
+                self._conv_buf.copy_(self._cg_ring_conv[n_accepted])
+                self._pos = self._cg_spec_base_pos + n_accepted
+            self._spec_active = False
+            return
+        if n_accepted < total_verified and n_accepted < len(self._ring_states):
+            st, cb, pos = self._ring_states[n_accepted]
+            if self.backend == "mlx":
+                self._state, self._conv_buf, self._pos = st, cb, pos
+            else:
+                self._state.copy_(st)
+                self._conv_buf.copy_(cb)
+                self._pos = pos
+        self._ring_states.clear()
+        self._spec_active = False
+
+    def export_state(self, cursor_only: bool = False) -> Any:
+        _ = cursor_only
+        return self._clone_pair()
+
+    def import_state(self, state: Any) -> None:
+        st, cb, pos = state
+        if self.backend == "mlx":
+            self._state, self._conv_buf, self._pos = st, cb, int(pos)
+        else:
+            self._state.copy_(st)
+            self._conv_buf.copy_(cb)
+            self._pos = int(pos)
+        self._ring_states.clear()
+        self._spec_active = False
+
+    def forward(self, x: Any) -> Any:
+        t_len = int(x.shape[0])
+        if self.backend == "mlx":
+            return self._forward_mlx(x, t_len)
+        return self._forward_torch(x, t_len)
+
+    def _build_compiled_pre_mlx(self) -> Any:
+        key = (
+            self.qkv_dim,
+            self.z_dim,
+            self.num_heads,
+            self.num_k_heads,
+            self.dk,
+            self.dv,
+            self.k_total,
+            self.kv_rep,
+            self.conv_kernel,
+        )
+        cached = _COMPILED_GDN_PRE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        qkv_d, z_d, num_h, num_kh, dk, dv, k_tot, kv_rep, conv_k = key
+        inv_sqrt_dk = dk**-0.5
+
+        def _pre_fn(proj: Any, conv_buf: Any, cw_t: Any, dt_bias: Any, neg_exp_a: Any) -> tuple[Any, ...]:
+            t_l = proj.shape[0]
+            qkv_raw = proj[:, :qkv_d]
+            z_gate = proj[:, qkv_d : qkv_d + z_d].reshape(t_l, num_h, dv)
+            ab = proj[:, qkv_d + z_d :].astype(mx.float32)
+            a_raw = ab[:, :num_h]
+            b_raw = ab[:, num_h:]
+
+            padded = mx.concatenate([conv_buf, qkv_raw], axis=0)
+            qkv_conv = padded[0:t_l] * cw_t[0]
+            for k_tap in range(1, conv_k):
+                qkv_conv = qkv_conv + padded[k_tap : k_tap + t_l] * cw_t[k_tap]
+            qkv_act = (qkv_conv * mx.sigmoid(qkv_conv)).astype(mx.float32)
+
+            q_all = qkv_act[:, :k_tot].reshape(t_l, num_kh, dk)
+            k_all = qkv_act[:, k_tot : 2 * k_tot].reshape(t_l, num_kh, dk)
+            v_all = qkv_act[:, 2 * k_tot :].reshape(t_l, num_h, dv)
+
+            q_norm = q_all * mx.rsqrt(mx.sum(q_all * q_all, axis=-1, keepdims=True) + 1e-6) * inv_sqrt_dk
+            k_norm = k_all * mx.rsqrt(mx.sum(k_all * k_all, axis=-1, keepdims=True) + 1e-6)
+            if kv_rep > 1:
+                q_norm = mx.repeat(q_norm, kv_rep, axis=1)
+                k_norm = mx.repeat(k_norm, kv_rep, axis=1)
+
+            sp = mx.logaddexp(mx.zeros_like(a_raw), a_raw + dt_bias[None, :])
+            alphas_2d = mx.exp(neg_exp_a[None, :] * sp)
+            betas_2d = mx.sigmoid(b_raw)
+            return q_norm, k_norm, v_all, alphas_2d, betas_2d, z_gate, padded
+
+        compiled = mx.compile(_pre_fn)
+        _COMPILED_GDN_PRE_CACHE[key] = compiled
+        return compiled
+
+    def _build_compiled_post_mlx(self) -> Any:
+        key = (self.z_dim, self.output_gate_type, self.per_head_out_norm, float(self.out_norm.eps))
+        cached = _COMPILED_GDN_POST_CACHE.get(key)
+        if cached is not None:
+            return cached
+        z_d, gate_type, per_head, eps_v = key
+
+        def _post_fn(y_f32: Any, z_gate: Any, norm_w: Any) -> Any:
+            y = y_f32.astype(z_gate.dtype)
+            z_act = mx.sigmoid(z_gate) if gate_type == "sigmoid" else (z_gate * mx.sigmoid(z_gate))
+            if per_head:
+                return (mx.fast.rms_norm(y, norm_w, eps_v) * z_act).reshape(y.shape[0], z_d)
+            return mx.fast.rms_norm((y * z_act).reshape(y.shape[0], z_d), norm_w, eps_v)
+
+        compiled = mx.compile(_post_fn)
+        _COMPILED_GDN_POST_CACHE[key] = compiled
+        return compiled
+
+    def _forward_mlx(self, x: Any, t_len: int) -> Any:
+        proj = self.in_proj_lin(x)
+        if self.dk <= 256 and self._compiled_pre_mlx is not None and self._compiled_post_mlx is not None:
+            q_norm, k_norm, v_all, alphas_2d, betas_2d, z_gate, padded = self._compiled_pre_mlx(
+                proj, self._conv_buf, self.conv_wt_mlx, self.dt_bias, self.neg_exp_a
+            )
+            y_f32, st_out, ring_out = metal_gdn_recurrent_scan(
+                q_norm,
+                k_norm,
+                v_all,
+                alphas_2d,
+                betas_2d,
+                self._state,
+                save_ring=self._spec_active,
+            )
+            if self._spec_active:
+                base_pos = self._pos
+                for t in range(t_len):
+                    cb_t = padded[t + 1 : t + self.conv_kernel]
+                    self._ring_states.append((ring_out[t], cb_t, base_pos + t + 1))
+            self._pos += t_len
+            self._state = st_out
+            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1]
+            y_gated = self._compiled_post_mlx(y_f32, z_gate, self.out_norm.weight)
+            return self.out_proj_lin(y_gated)
+
+        qkv_raw = proj[:, : self.qkv_dim]
+        z_gate = proj[:, self.qkv_dim : self.qkv_dim + self.z_dim].reshape(t_len, self.num_heads, self.dv)
+        ab = proj[:, self.qkv_dim + self.z_dim :].astype(mx.float32)
+        a_raw = ab[:, : self.num_heads]
+        b_raw = ab[:, self.num_heads :]
+
+        padded = mx.concatenate([self._conv_buf, qkv_raw], axis=0)
+        cw_t = self.conv_w.T
+        qkv_conv = padded[0:t_len] * cw_t[0]
+        for k_tap in range(1, self.conv_kernel):
+            qkv_conv = qkv_conv + padded[k_tap : k_tap + t_len] * cw_t[k_tap]
+        qkv_act = qkv_conv * mx.sigmoid(qkv_conv)
+
+        qk_split = self.k_total
+        q_all = qkv_act[:, :qk_split].reshape(t_len, self.num_k_heads, self.dk).astype(mx.float32)
+        k_all = qkv_act[:, qk_split : 2 * qk_split].reshape(t_len, self.num_k_heads, self.dk).astype(mx.float32)
+        v_all = qkv_act[:, 2 * qk_split :].reshape(t_len, self.num_heads, self.dv).astype(mx.float32)
+
+        q_norm = q_all * mx.rsqrt(mx.sum(q_all * q_all, axis=-1, keepdims=True) + 1e-6) * (self.dk**-0.5)
+        k_norm = k_all * mx.rsqrt(mx.sum(k_all * k_all, axis=-1, keepdims=True) + 1e-6)
+        if self.kv_rep > 1:
+            q_norm = mx.repeat(q_norm, self.kv_rep, axis=1)
+            k_norm = mx.repeat(k_norm, self.kv_rep, axis=1)
+
+        sp = mx.logaddexp(mx.zeros_like(a_raw), a_raw + self.dt_bias[None, :])
+        alphas_2d = mx.exp(self.neg_exp_a[None, :] * sp)
+        betas_2d = mx.sigmoid(b_raw)
+
+        if self.dk <= 256:
+            y_f32, st_out, ring_out = metal_gdn_recurrent_scan(
+                q_norm,
+                k_norm,
+                v_all,
+                alphas_2d,
+                betas_2d,
+                self._state,
+                save_ring=self._spec_active,
+            )
+            if self._spec_active:
+                base_pos = self._pos
+                for t in range(t_len):
+                    cb_t = padded[t + 1 : t + self.conv_kernel]
+                    self._ring_states.append((ring_out[t], cb_t, base_pos + t + 1))
+            self._pos += t_len
+            self._state = st_out
+            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1]
+            y = y_f32.astype(x.dtype)
+        else:
+            alphas = alphas_2d[:, :, None, None]
+            betas = betas_2d[:, :, None, None]
+            st = self._state
+            outs = []
+            for t in range(t_len):
+                decayed = alphas[t] * st
+                kt = k_norm[t]
+                qt = q_norm[t]
+                vt = v_all[t]
+                pred_v = mx.matmul(decayed, kt[..., None]).squeeze(-1)
+                delta_v = vt - pred_v
+                st = decayed + betas[t] * delta_v[..., None] * kt[:, None, :]
+                ot = mx.matmul(st, qt[..., None]).squeeze(-1)
+                outs.append(ot)
+                self._pos += 1
+                if self._spec_active:
+                    cb_t = padded[t + 1 : t + self.conv_kernel]
+                    self._ring_states.append((st, cb_t, self._pos))
+            self._state = st
+            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1]
+            y = mx.stack(outs, axis=0).astype(x.dtype)
+
+        z_act = mx.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else (z_gate * mx.sigmoid(z_gate))
+        if self.per_head_out_norm:
+            y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
+        else:
+            y_gated = self.out_norm((y * z_act).reshape(t_len, self.z_dim))
+        return self.out_proj_lin(y_gated)
+
+    def _forward_torch(self, x: Any, t_len: int) -> Any:
+        proj = self.in_proj_lin(x)
+        use_fused_gdn = (
+            HAS_FUSED_TRITON
+            and HAS_TRITON
+            and x.is_cuda
+            and self.conv_kernel == 4
+            and self.dk <= 256
+            and self.per_head_out_norm
+            and self.output_gate_type == "silu"
+            and ((not self._spec_active) or (self._cg_ring_cap > 0 and t_len <= self._cg_ring_cap))
+        )
+        if use_fused_gdn:
+            ring_cb = self._cg_ring_conv if (self._spec_active and self._cg_ring_cap > 0) else None
+            q_norm, k_norm, v_all, alphas_2d, betas_2d = triton_gdn_pre_scan(
+                proj,
+                self._conv_buf,
+                self.conv_wt_th,
+                self.dt_bias,
+                self.neg_exp_a,
+                num_heads=self.num_heads,
+                num_k_heads=self.num_k_heads,
+                dk=self.dk,
+                dv=self.dv,
+                conv_kernel=self.conv_kernel,
+                ring_conv=ring_cb,
+            )
+            ring_st_dst = (
+                self._cg_ring_state[1 : t_len + 1]
+                if (self._spec_active and self._cg_ring_state is not None and t_len <= self._cg_ring_cap)
+                else None
+            )
+            y_f32, _st_out, ring_out = triton_gdn_recurrent_scan(
+                q_norm,
+                k_norm,
+                v_all,
+                alphas_2d,
+                betas_2d,
+                self._state,
+                save_ring=self._spec_active,
+                in_place_state=True,
+                ring_dst=ring_st_dst,
+            )
+            if (
+                self._spec_active
+                and ring_out is not None
+                and self._cg_ring_state is not None
+                and ring_st_dst is None
+            ):
+                self._cg_ring_state[1 : t_len + 1].copy_(ring_out)
+            self._pos += t_len
+            y_gated = triton_gdn_out_norm_silu(
+                y_f32, proj, self.out_norm.weight, self.out_norm.eps, self.qkv_dim, self.num_heads, self.dv
+            )
+            return self.out_proj_lin(y_gated)
+
+        qkv_raw = proj[:, : self.qkv_dim]
+        z_gate = proj[:, self.qkv_dim : self.qkv_dim + self.z_dim].reshape(t_len, self.num_heads, self.dv)
+        ab = proj[:, self.qkv_dim + self.z_dim :].to(torch.float32)
+        a_raw = ab[:, : self.num_heads]
+        b_raw = ab[:, self.num_heads :]
+
+        padded = torch.cat([self._conv_buf, qkv_raw], dim=0)
+        cw_t = self.conv_w.T
+        qkv_conv = padded[0:t_len] * cw_t[0]
+        for k_tap in range(1, self.conv_kernel):
+            qkv_conv = qkv_conv + padded[k_tap : k_tap + t_len] * cw_t[k_tap]
+        qkv_act = F.silu(qkv_conv)
+
+        qk_split = self.k_total
+        q_all = qkv_act[:, :qk_split].reshape(t_len, self.num_k_heads, self.dk).to(torch.float32)
+        k_all = qkv_act[:, qk_split : 2 * qk_split].reshape(t_len, self.num_k_heads, self.dk).to(torch.float32)
+        v_all = qkv_act[:, 2 * qk_split :].reshape(t_len, self.num_heads, self.dv).to(torch.float32)
+
+        q_norm = F.normalize(q_all, p=2.0, dim=-1, eps=1e-6) * (self.dk**-0.5)
+        k_norm = F.normalize(k_all, p=2.0, dim=-1, eps=1e-6)
+        if self.kv_rep > 1:
+            q_norm = q_norm.repeat_interleave(self.kv_rep, dim=1)
+            k_norm = k_norm.repeat_interleave(self.kv_rep, dim=1)
+
+        sp = F.softplus(a_raw + self.dt_bias[None, :])
+        alphas_2d = torch.exp(self.neg_exp_a[None, :] * sp)
+        betas_2d = torch.sigmoid(b_raw)
+
+        if HAS_TRITON and x.is_cuda and self.dk <= 256:
+            y_f32, st_out, ring_out = triton_gdn_recurrent_scan(
+                q_norm,
+                k_norm,
+                v_all,
+                alphas_2d,
+                betas_2d,
+                self._state,
+                save_ring=self._spec_active,
+            )
+            if self._spec_active and ring_out is not None:
+                if self._cg_ring_cap > 0 and self._cg_ring_state is not None and t_len <= self._cg_ring_cap:
+                    self._cg_ring_state[1 : t_len + 1].copy_(ring_out)
+                    for t in range(t_len):
+                        self._cg_ring_conv[t + 1].copy_(padded[t + 1 : t + self.conv_kernel])
+                else:
+                    base_pos = self._pos
+                    for t in range(t_len):
+                        cb_t = padded[t + 1 : t + self.conv_kernel].clone()
+                        self._ring_states.append((ring_out[t], cb_t, base_pos + t + 1))
+            self._pos += t_len
+            self._state.copy_(st_out)
+            self._conv_buf.copy_(padded[t_len : t_len + self.conv_kernel - 1])
+            y = y_f32.to(x.dtype)
+        else:
+            alphas = alphas_2d[:, :, None, None]
+            betas = betas_2d[:, :, None, None]
+            st = self._state
+            outs = []
+            for t in range(t_len):
+                decayed = alphas[t] * st
+                kt = k_norm[t]
+                qt = q_norm[t]
+                vt = v_all[t]
+                pred_v = torch.bmm(decayed, kt.unsqueeze(-1)).squeeze(-1)
+                delta_v = vt - pred_v
+                st = decayed + betas[t] * delta_v.unsqueeze(-1) * kt.unsqueeze(1)
+                ot = torch.bmm(st, qt.unsqueeze(-1)).squeeze(-1)
+                outs.append(ot)
+                self._pos += 1
+                if self._spec_active:
+                    cb_t = padded[t + 1 : t + self.conv_kernel].clone()
+                    self._ring_states.append((st.clone(), cb_t, self._pos))
+            self._state = st
+            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1].clone()
+            y = torch.stack(outs, dim=0).to(x.dtype)
+
+        z_act = torch.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else F.silu(z_gate)
+        if self.per_head_out_norm:
+            y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
+        else:
+            y_gated = self.out_norm((y * z_act).reshape(t_len, self.z_dim))
+        return self.out_proj_lin(y_gated)

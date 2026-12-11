@@ -1,0 +1,573 @@
+"""Composable OOP `HybridMoEModel` Trunk (`Mode A` Pure Device & `Mode B` Cold NVMe SSD)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from zeromoe.blocks import (
+    FourStreamGatedResidual,
+    HyperConnectionResidual,
+    PLEEngramLayer,
+    Qwen38PLELayer,
+    RMSNorm,
+    SequenceMixer,
+    SharedExpertFFN,
+    StandardGQAMixer,
+    TieredMoELayer,
+)
+from zeromoe.blocks.linear_norm import MLXDenseLinear, TorchDenseLinear, preferred_torch_dtype
+from zeromoe.checkpoints import PrepackedInt4Weight, ZMoeManifest
+from zeromoe.hw_profile import TierAllocationPlan
+from zeromoe.kernels import HAS_MLX, HAS_TORCH
+from zeromoe.models.cold_prefetch import ColdPrefetchMixin
+from zeromoe.models.cuda_graph import CUDAGraphDecodeMixin
+from zeromoe.models.specs import ModelAdapterSpec
+from zeromoe.runtime.expert_pool import TIER_SSD_SENTINEL, TieredExpertPool
+
+if HAS_MLX:
+    import mlx.core as mx
+
+if HAS_TORCH:
+    import torch
+
+
+@dataclass
+class NativeMTPWeights:
+    """Checkpoint-bundled or HTTP-Range-grafted Native MTP head weights (`Qwen3.6`, `Qwen3.8`, `Qwen4`, `MiMo`)."""
+
+    kind: str  # "legacy_concat" | "qwen3_next" | "qwen38_4stream"
+    norm_h_w: np.ndarray
+    norm_emb_w: np.ndarray
+    fc_w: Any = None
+    fc_emb_w: Any = None
+    fc_hid_w: Any = None
+    mtp_block: HybridMoEBlock | None = None
+    final_norm: RMSNorm | None = None
+    final_gr: FourStreamGatedResidual | None = None
+    post_norm: RMSNorm | None = None
+    ffn: SharedExpertFFN | None = None
+    mtp_pool: TieredExpertPool | None = None
+
+
+class HybridMoEBlock:
+    """Composable decoder block supporting standard 1-stream (`RMSNorm`) & 4-stream (`FourStreamGatedResidual`)."""
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        mixer: SequenceMixer,
+        moe: TieredMoELayer,
+        input_norm: RMSNorm | None = None,
+        post_attn_norm: RMSNorm | None = None,
+        attn_res: HyperConnectionResidual | None = None,
+        moe_res: HyperConnectionResidual | None = None,
+        attn_gr: FourStreamGatedResidual | None = None,
+        mlp_gr: FourStreamGatedResidual | None = None,
+    ) -> None:
+        self.layer_idx = layer_idx
+        self.input_norm = input_norm
+        self.mixer = mixer
+        self.post_attn_norm = post_attn_norm
+        self.moe = moe
+        self.attn_res = attn_res or HyperConnectionResidual()
+        self.moe_res = moe_res or HyperConnectionResidual()
+        self.attn_gr = attn_gr
+        self.mlp_gr = mlp_gr
+
+    def forward_mixer_stage(self, h: Any) -> Any:
+        if self.attn_gr is not None:
+            mixed, inj = self.attn_gr.read(h)
+            m_out = self.mixer.forward(mixed)
+            return self.attn_gr.apply(h, m_out, inj)
+        assert self.input_norm is not None
+        m_out = self.mixer.forward(self.input_norm(h))
+        return self.attn_res.apply(h, m_out)
+
+    def prepare_moe_router_input(self, h_mid: Any) -> Any:
+        if self.mlp_gr is not None:
+            mixed, _ = self.mlp_gr.read(h_mid)
+            return mixed
+        assert self.post_attn_norm is not None
+        return self.post_attn_norm(h_mid)
+
+    def forward_moe_stage(
+        self,
+        h_mid: Any,
+        *,
+        next_pred_ids_dev: Any | None = None,
+        next_layer_idx: int | None = None,
+    ) -> Any:
+        if self.mlp_gr is not None:
+            mixed, inj = self.mlp_gr.read(h_mid)
+            moe_out = self.moe.forward(
+                mixed,
+                next_pred_ids_dev=next_pred_ids_dev,
+                next_layer_idx=next_layer_idx,
+            )
+            return self.mlp_gr.apply(h_mid, moe_out, inj)
+        assert self.post_attn_norm is not None
+        moe_out = self.moe.forward(
+            self.post_attn_norm(h_mid),
+            next_pred_ids_dev=next_pred_ids_dev,
+            next_layer_idx=next_layer_idx,
+        )
+        return self.moe_res.apply(h_mid, moe_out)
+
+
+class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
+    """Universal standalone MoE execution engine supporting `Qwen4`, `Qwen3.8`, `Qwen3.6`, `Qwen3`, `MiMo`, `OLMoE`."""
+
+    def __init__(
+        self,
+        *,
+        spec: ModelAdapterSpec,
+        manifest: ZMoeManifest,
+        budget_plan: TierAllocationPlan,
+        pool: TieredExpertPool,
+        embed_w: Any,
+        final_norm: RMSNorm | None,
+        lm_head_w: Any,
+        blocks: list[HybridMoEBlock],
+        final_gr: FourStreamGatedResidual | None = None,
+        ple_layer: PLEEngramLayer | None = None,
+        q38_ple_layer: Qwen38PLELayer | None = None,
+        q38_ple_layer_idx: int = -1,
+        mtp_weights: NativeMTPWeights | None = None,
+        backend: str = "mlx",
+        device: Any = None,
+    ) -> None:
+        self.spec = spec
+        self.manifest = manifest
+        self.budget_plan = budget_plan
+        self.pool = pool
+        self.blocks = blocks
+        self.final_norm = final_norm
+        self.final_gr = final_gr
+        self.num_streams = final_gr.num_streams if final_gr is not None else 1
+        self.ple_layer = ple_layer
+        self.q38_ple_layer = q38_ple_layer
+        self.q38_ple_layer_idx = int(q38_ple_layer_idx)
+        self.mtp_weights = mtp_weights
+        self.backend = backend
+        self.device = device
+        self.vocab_size, self.hidden_dim = embed_w.shape
+
+        self._embed_q4: tuple[Any, Any, Any] | None = None
+        self._embed_shifts_th: Any = None
+        if backend == "mlx":
+            self._torch_dtype = None
+            if isinstance(embed_w, PrepackedInt4Weight):
+                eq = mx.array(embed_w.qweight)
+                es = mx.array(embed_w.scales)
+                eb = mx.array(embed_w.biases)
+                mx.eval(eq, es, eb)
+                self._embed_q4 = (eq, es, eb)
+                self.embed_w = None
+            else:
+                self.embed_w = mx.array(embed_w.astype(np.float16))
+            if lm_head_w is embed_w and self._embed_q4 is not None:
+                self.lm_head_lin: Any = MLXDenseLinear(prepacked=self._embed_q4)
+            else:
+                self.lm_head_lin = MLXDenseLinear(lm_head_w)
+            self.lm_head_wt = self.lm_head_lin
+            self._embed_on_cpu = False
+        else:
+            dt = preferred_torch_dtype(device)
+            self._torch_dtype = dt
+            if isinstance(embed_w, PrepackedInt4Weight):
+                self._embed_on_cpu = False
+                eq = torch.as_tensor(embed_w.qweight.view(np.int32), device=device, dtype=torch.int32).contiguous()
+                es = torch.as_tensor(embed_w.scales, device=device, dtype=torch.float16).contiguous()
+                eb = torch.as_tensor(embed_w.biases, device=device, dtype=torch.float16).contiguous()
+                self._embed_q4 = (eq, es, eb)
+                self._embed_shifts_th = (torch.arange(8, device=device, dtype=torch.int32) * 4).view(1, 1, 8)
+                self.embed_w = None
+            else:
+                self._embed_on_cpu = (embed_w.shape[0] * embed_w.shape[1] * 2) > 1_000_000_000
+                emb_dev = "cpu" if self._embed_on_cpu else device
+                self.embed_w = torch.as_tensor(embed_w, device=emb_dev, dtype=dt)
+            if lm_head_w is embed_w and self._embed_q4 is not None and str(device).startswith("cuda"):
+                self.lm_head_lin = TorchDenseLinear(prepacked=self._embed_q4, device=device)
+            else:
+                self.lm_head_lin = TorchDenseLinear(lm_head_w, device=device)
+            self.lm_head_wt = self.lm_head_lin
+
+        self._token_history: list[int] = []
+        self._spec_hist_len: int | None = None
+        self._spec_verify_tokens: list[int] | None = None
+        self._spec_verify_hidden: Any = None
+        self._spec_last_bucket_m: int = 0
+        self._mtp_pending_hidden: Any = None
+        self._mtp_observer: Any = None
+        self._cg_enabled: bool = False
+        self._cg_max_seq_len: int = 0
+        self._cg_max_spec_m: int = 12
+        self._cg_pool: Any = None
+        self._cg_graphs: dict[tuple[int, bool, bool], tuple[Any, Any, Any, Any]] = {}
+        self._cold_cache_enabled: bool = False
+        self._cold_cache_cap: int = 0
+        self._cold_prefetch_stream: Any = None
+        self._rss_trace_gpu: Any = None
+        self._cold_cache_map_cpu: list[Any] = []
+        self._cold_cache_owner: list[list[int]] = []
+        self._cold_cache_tick: list[list[int]] = []
+        self._cold_cache_step: int = 0
+        self._cold_cache_win_start: int = 0
+
+    def attach_mtp_observer(self, runner: Any) -> None:
+        """Attach `NativeMTPRunner` so verified `(hidden_p, token_{p+1})` pairs keep MTP KV state synchronized."""
+        self._mtp_observer = runner
+
+    def resident_masks(self, *, include_warm: bool | None = None) -> list[Any]:
+        """Per-layer bool masks `[E]` of experts readable without a slow bus (PCIe UVA or NVMe)."""
+        masks: list[Any] = []
+        for idx, blk in enumerate(self.blocks):
+            tmap = self.pool.tier_map[idx]
+            warm_res = include_warm
+            if warm_res is None:
+                warm_res = not (self.backend == "torch" and bool(getattr(blk.moe, "use_cuda_uva_for_warm", False)))
+            res = tmap >= 0
+            if warm_res:
+                res = res | ((tmap <= -2) & (tmap != TIER_SSD_SENTINEL))
+            if self.backend == "mlx":
+                masks.append(mx.array(res))
+            else:
+                masks.append(torch.as_tensor(res, device=self.device, dtype=torch.bool))
+        return masks
+
+    def set_draft_resident(self, masks: list[Any] | None, mode: str = "drop") -> None:
+        """Enable/disable Resident-Subnet Self-Speculation routing on every MoE layer."""
+        for i, blk in enumerate(self.blocks):
+            blk.moe.router.draft_mask = None if masks is None else masks[i]
+            blk.moe.router.draft_mode = mode
+
+    def set_router_record(self, enabled: bool) -> list[list[Any]]:
+        """Start/stop tracing exact top-k ids per layer; returns the per-layer trace lists."""
+        traces: list[list[Any]] = []
+        for blk in self.blocks:
+            blk.moe.router.record = [] if enabled else None
+            traces.append(blk.moe.router.record if enabled else [])
+        return traces
+
+    @property
+    def is_mode_a(self) -> bool:
+        return all(b.moe.is_mode_a for b in self.blocks)
+
+    def seq_len(self) -> int:
+        return self.blocks[0].mixer.seq_len() if self.blocks else 0
+
+    def reset_cache(self) -> None:
+        self._token_history.clear()
+        self._spec_hist_len = None
+        self._spec_verify_tokens = None
+        self._spec_verify_hidden = None
+        self._mtp_pending_hidden = None
+        for b in self.blocks:
+            b.mixer.reset_state()
+        if self.q38_ple_layer is not None:
+            self.q38_ple_layer.reset_state()
+        if self._mtp_observer is not None:
+            self._mtp_observer.reset_state()
+
+    def begin_speculative(self, save_base_state: bool = True) -> None:
+        """Arm zero-replay ring-buffer / cursor rollback across all `L` hybrid sequence mixers & PLE."""
+        self._spec_hist_len = len(self._token_history)
+        self._spec_verify_tokens = None
+        self._spec_verify_hidden = None
+        for b in self.blocks:
+            if hasattr(b.mixer, "_cg_ring_state"):
+                b.mixer.begin_speculative(save_base_state=save_base_state)
+            else:
+                b.mixer.begin_speculative()
+        if self.q38_ple_layer is not None:
+            self.q38_ple_layer.begin_speculative()
+
+    def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
+        """Commit `n_accepted` of `total_verified` tokens in O(1) across all `L` layers (`0` replay!)."""
+        if self._spec_hist_len is not None:
+            keep = self._spec_hist_len + n_accepted
+            del self._token_history[keep:]
+            self._spec_hist_len = None
+        eff_total = max(total_verified, self._spec_last_bucket_m)
+        self._spec_last_bucket_m = 0
+        for b in self.blocks:
+            b.mixer.commit_speculative(n_accepted, eff_total)
+        if self.q38_ple_layer is not None:
+            self.q38_ple_layer.commit_speculative(n_accepted, eff_total)
+        if (
+            self._mtp_observer is not None
+            and n_accepted > 0
+            and self._spec_verify_tokens is not None
+            and self._spec_verify_hidden is not None
+        ):
+            acc_toks = self._spec_verify_tokens[:n_accepted]
+            acc_hid = self._spec_verify_hidden[:n_accepted]
+            self._advance_mtp_verified(acc_toks, acc_hid)
+        self._spec_verify_tokens = None
+        self._spec_verify_hidden = None
+
+    def _advance_mtp_verified(self, committed_tokens: list[int], committed_hidden: Any) -> None:
+        if self._mtp_observer is None or not committed_tokens:
+            return
+        n_c = len(committed_tokens)
+        if self._mtp_pending_hidden is not None and n_c > 1:
+            if self.backend == "mlx":
+                h_batch = mx.concatenate([self._mtp_pending_hidden, committed_hidden[: n_c - 1]], axis=0)
+            else:
+                h_batch = torch.cat([self._mtp_pending_hidden, committed_hidden[: n_c - 1]], dim=0)
+            self._mtp_observer.ingest_verified_pairs(h_batch, committed_tokens[:n_c])
+        elif self._mtp_pending_hidden is not None:
+            self._mtp_observer.ingest_verified_pairs(self._mtp_pending_hidden, [committed_tokens[0]])
+        elif n_c > 1:
+            self._mtp_observer.ingest_verified_pairs(committed_hidden[: n_c - 1], committed_tokens[1:n_c])
+        if self.backend == "mlx":
+            self._mtp_pending_hidden = committed_hidden[n_c - 1 : n_c]
+        else:
+            self._mtp_pending_hidden = committed_hidden[n_c - 1 : n_c].clone()
+
+    def export_prefix_state(self, cursor_kv: bool = False) -> Any:
+        """Snapshot hybrid state (`cursor_kv=True` stores O(1) KV cursors for both GQA & QSA without buffer cloning)."""
+        ple_st = self.q38_ple_layer.export_state() if self.q38_ple_layer is not None else None
+        mtp_st = self._mtp_observer.export_state() if self._mtp_observer is not None else None
+        pend = (
+            (self._mtp_pending_hidden if self.backend == "mlx" else self._mtp_pending_hidden.clone())
+            if self._mtp_pending_hidden is not None
+            else None
+        )
+        layer_states = []
+        for b in self.blocks:
+            if cursor_kv and isinstance(b.mixer, StandardGQAMixer):
+                layer_states.append(b.mixer.export_state(cursor_only=True))
+            else:
+                layer_states.append(b.mixer.export_state())
+        return (list(self._token_history), layer_states, ple_st, mtp_st, pend)
+
+    def import_prefix_state(self, state: Any) -> None:
+        if len(state) == 2:
+            hist, layer_states = state
+            ple_st = mtp_st = pend = None
+        else:
+            hist, layer_states, ple_st, mtp_st, pend = state
+        self._token_history = list(hist)
+        self._spec_hist_len = None
+        self._spec_verify_tokens = None
+        self._spec_verify_hidden = None
+        for b, st in zip(self.blocks, layer_states, strict=True):
+            b.mixer.import_state(st)
+        if self.q38_ple_layer is not None and ple_st is not None:
+            self.q38_ple_layer.import_state(ple_st)
+        if self._mtp_observer is not None and mtp_st is not None:
+            self._mtp_observer.import_state(mtp_st)
+        self._mtp_pending_hidden = (pend if self.backend == "mlx" else pend.clone()) if pend is not None else None
+
+    def lookup_token_embeddings(self, ids_list: list[int]) -> Any:
+        """Pure embedding lookup `[M, H]` without mutating `_token_history` (used by target trunk & NativeMTP)."""
+        if self.backend == "mlx":
+            idx_mx = mx.array(ids_list, dtype=mx.int32)
+            if self._embed_q4 is not None:
+                eq, es, eb = self._embed_q4
+                return mx.dequantize(eq[idx_mx], es[idx_mx], eb[idx_mx], group_size=64, bits=4).astype(mx.float16)
+            return self.embed_w[idx_mx]
+
+        if self._embed_q4 is not None:
+            eq, es, eb = self._embed_q4
+            idx = torch.tensor(ids_list, device=self.device, dtype=torch.int64)
+            rq = eq.index_select(0, idx)
+            rs = es.index_select(0, idx).to(torch.float32)
+            rb = eb.index_select(0, idx).to(torch.float32)
+            qu = ((rq.unsqueeze(-1) >> self._embed_shifts_th) & 0xF).reshape(len(ids_list), self.hidden_dim // 64, 64)
+            w = rb.unsqueeze(-1) + rs.unsqueeze(-1) * qu.to(torch.float32)
+            return w.reshape(len(ids_list), self.hidden_dim).to(self._torch_dtype)
+        if self._embed_on_cpu:
+            idx = torch.tensor(ids_list, device="cpu", dtype=torch.int64)
+            return self.embed_w.index_select(0, idx).to(self.device)
+        idx = torch.tensor(ids_list, device=self.device, dtype=torch.int64)
+        return self.embed_w.index_select(0, idx)
+
+    def embed_tokens(self, token_ids: list[int] | np.ndarray) -> Any:
+        ids_list = [int(t) for t in token_ids]
+        self._token_history.extend(ids_list)
+        h = self.lookup_token_embeddings(ids_list)
+        if self.ple_layer is not None:
+            h = h + self.ple_layer.forward(self._token_history, len(ids_list))
+        return h
+
+    def project_logits(self, hidden: Any, *, subset_wt: Any | None = None, already_normed: bool = False) -> Any:
+        if already_normed:
+            normed = hidden
+        elif self.final_gr is not None:
+            s_len = int(hidden.shape[0])
+            h4 = hidden.reshape(s_len, self.num_streams, self.hidden_dim)
+            normed, _ = self.final_gr.read(h4)
+        else:
+            assert self.final_norm is not None
+            normed = self.final_norm(hidden)
+
+        wt = self.lm_head_wt if subset_wt is None else subset_wt
+        if callable(wt):
+            return wt(normed)
+        if self.backend == "mlx":
+            return mx.matmul(normed, wt)
+        return normed @ wt
+
+    def forward_with_hidden(
+        self,
+        token_ids: list[int] | np.ndarray,
+        *,
+        enable_nvme_lookahead: bool = True,
+        last_logits_only: bool = False,
+    ) -> tuple[Any, Any]:
+        """Run full `L`-layer forward pass returning `(logits [M, V], mtp_state_hidden [M, H or 4*H])`."""
+        ids_list = [int(t) for t in token_ids]
+        cg_res = self._try_replay_cuda_graph(ids_list)
+        if cg_res is not None:
+            return cg_res
+
+        h_emb = self.embed_tokens(ids_list)
+        s_len = len(ids_list)
+        if self.final_gr is not None:
+            if self.backend == "mlx":
+                h: Any = mx.broadcast_to(h_emb[:, None, :], (s_len, self.num_streams, self.hidden_dim))
+            else:
+                h = h_emb.unsqueeze(1).expand(s_len, self.num_streams, self.hidden_dim).clone()
+        else:
+            h = h_emb
+
+        use_direct_pf = getattr(self.pool, "use_direct_arena", False) and self.pool.direct_prefetcher is not None
+        use_lookahead = (
+            enable_nvme_lookahead
+            and (not self.is_mode_a)
+            and (s_len <= 16)
+            and (use_direct_pf or self.pool.async_prefetcher is not None or not self.pool.nocache_ssd)
+        )
+        n_layers = len(self.blocks)
+        stager = None
+        if self.backend == "torch" and s_len > 16 and self.is_mode_a and self.blocks:
+            runner = getattr(self.blocks[0].moe, "cuda_runner", None)
+            stager = getattr(runner, "stager", None)
+            if stager is not None:
+                stager.reset()
+                stager.prefetch(self.blocks[0].moe.cuda_bank)
+
+        for idx, blk in enumerate(self.blocks):
+            if stager is not None and (idx + 1) < n_layers:
+                stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
+            if self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:
+                h = h + self.q38_ple_layer.forward(ids_list, h)
+            h_mid = blk.forward_mixer_stage(h)
+            next_pred_dev = None
+            next_l = None
+            if use_lookahead and (idx + 1) < n_layers:
+                nxt = self.blocks[idx + 1]
+                rin_nxt = nxt.prepare_moe_router_input(h_mid)
+                if use_direct_pf:
+                    # Prefetch top-9 highest-weight uncached SSD misses across all M tokens behind Layer l GPU MoE
+                    next_pred_dev = nxt.moe.router.predict_top_m(rin_nxt, top_m=9)
+                else:
+                    next_pred_dev, _ = nxt.moe.router(rin_nxt)
+                next_l = idx + 1
+            h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
+
+        if self.final_gr is not None:
+            mixed_final, _ = self.final_gr.read(h)
+            logits = self.project_logits(mixed_final[-1:] if last_logits_only else mixed_final, already_normed=True)
+            out_hidden = h.reshape(s_len, self.num_streams * self.hidden_dim)
+        else:
+            assert self.final_norm is not None
+            normed = self.final_norm(h)
+            logits = self.project_logits(normed[-1:] if last_logits_only else normed, already_normed=True)
+            out_hidden = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
+
+        if self._spec_hist_len is not None:
+            self._spec_verify_tokens = ids_list
+            self._spec_verify_hidden = out_hidden
+        elif self._mtp_observer is not None:
+            self._advance_mtp_verified(ids_list, out_hidden)
+
+        self.pool.step_lfu_decay()
+        return logits, out_hidden
+
+    def forward(self, token_ids: list[int] | np.ndarray) -> Any:
+        logits, _ = self.forward_with_hidden(token_ids)
+        return logits
+
+    def warm_session_experts(
+        self,
+        *,
+        min_hits: int = 1,
+        max_swaps: int | None = None,
+        keep_cpu_copy: bool = False,
+    ) -> int:
+        """Promote session-hot `Tier 2 SSD` experts into `Tier 1 Warm-2bit` RAM/UVA across all layers."""
+        if self.backend == "mlx" and HAS_MLX and getattr(self.pool, "use_direct_arena", False):
+            mx.synchronize()
+        keep_copy = keep_cpu_copy or (self.pool.hot_cap > 0)
+        total_swaps = 0
+        for idx, blk in enumerate(self.blocks):
+            swapped = self.pool.promote_session_lfu_to_warm(
+                idx,
+                min_hits=min_hits,
+                max_swaps=max_swaps,
+                keep_cpu_copy=keep_copy,
+            )
+            if swapped:
+                blk.moe.apply_warm_slot_updates(swapped)
+                total_swaps += len(swapped)
+        return total_swaps
+
+    def rebalance_hot_experts(self, hysteresis: int = 2) -> int:
+        """Promote newly hot experts across all layers into `Tier 0 4-bit` by fetching `experts_lo.bin`."""
+        if self.backend == "mlx" and HAS_MLX and getattr(self.pool, "use_direct_arena", False):
+            mx.synchronize()
+        total_swaps = 0
+        for idx, blk in enumerate(self.blocks):
+            keep_warm_cpu = not (self.backend == "torch" and bool(getattr(blk.moe, "use_cuda_uva_for_warm", False)))
+            deltas = self.pool.rebalance_layer_hot_set_delta(
+                idx, hysteresis=hysteresis, keep_warm_cpu_copy=keep_warm_cpu
+            )
+            if deltas:
+                blk.moe.apply_hot_warm_swaps(deltas)
+                total_swaps += len(deltas)
+        if total_swaps > 0:
+            self.reset_selective_cold_cache()
+            self._cg_graphs.clear()
+            if self._cg_enabled and HAS_TORCH:
+                self._cg_pool = torch.cuda.graphs.graph_pool_handle()
+        return total_swaps
+
+    @classmethod
+    def from_zmoe(
+        cls,
+        slab_dir: str | Path,
+        *,
+        profile: str | None = None,
+        memory_budget_gb: float | None = None,
+        vram_budget_gb: float | None = None,
+        policy: str = "auto",
+        nocache_ssd: bool = False,
+        cold_ssd: bool = False,
+        backend: str | None = None,
+        device: Any = None,
+        use_cuda_uva_for_warm: bool = False,
+    ) -> HybridMoEModel:
+        """Instantiate a complete `HybridMoEModel` directly from a `<model>.zmoe/` slab directory."""
+        from zeromoe.models.loader import load_hybrid_moe_from_zmoe
+
+        return load_hybrid_moe_from_zmoe(
+            cls,
+            slab_dir,
+            profile=profile,
+            memory_budget_gb=memory_budget_gb,
+            vram_budget_gb=vram_budget_gb,
+            policy=policy,
+            nocache_ssd=nocache_ssd,
+            cold_ssd=cold_ssd,
+            backend=backend,
+            device=device,
+            use_cuda_uva_for_warm=use_cuda_uva_for_warm,
+        )

@@ -42,6 +42,7 @@ class RawAsyncHttpServer:
         self._lock = asyncio.Lock()
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        headers_sent = False
         try:
             req_line = await reader.readline()
             if not req_line:
@@ -61,9 +62,14 @@ class RawAsyncHttpServer:
                     content_length = int(text_h.split(":", 1)[1].strip())
 
             raw_body = await reader.readexactly(content_length) if content_length > 0 else b""
-            await self._dispatch(method, path, raw_body, writer)
+            headers_sent = await self._dispatch(method, path, raw_body, writer)
         except Exception as exc:  # pragma: no cover
-            await self._send_json(writer, 500, {"error": {"message": str(exc), "type": "server_error"}})
+            if headers_sent:
+                err_ev = json.dumps({"error": {"message": str(exc), "type": "server_error"}})
+                writer.write(f"data: {err_ev}\n\ndata: [DONE]\n\n".encode())
+                await writer.drain()
+            else:
+                await self._send_json(writer, 500, {"error": {"message": str(exc), "type": "server_error"}})
         finally:
             writer.close()
             await writer.wait_closed()
@@ -80,22 +86,22 @@ class RawAsyncHttpServer:
         writer.write(hdr + body)
         await writer.drain()
 
-    async def _dispatch(self, method: str, path: str, raw_body: bytes, writer: asyncio.StreamWriter) -> None:
+    async def _dispatch(self, method: str, path: str, raw_body: bytes, writer: asyncio.StreamWriter) -> bool:
         if method == "GET" and path == "/health":
             await self._send_json(writer, 200, {"status": "ok", **build_engine_status(self.engine)})
-            return
+            return True
 
         if method == "GET" and path == "/v1/models":
             mid = self.engine.model.manifest.model_id
             await self._send_json(writer, 200, {"object": "list", "data": [{"id": mid, "object": "model"}]})
-            return
+            return True
 
         if method == "POST" and path in ("/v1/completions", "/v1/chat/completions"):
             try:
                 req = json.loads(raw_body.decode("utf-8") or "{}")
             except json.JSONDecodeError:
                 await self._send_json(writer, 400, {"error": {"message": "Invalid JSON body"}})
-                return
+                return True
 
             is_chat = path == "/v1/chat/completions"
             try:
@@ -118,7 +124,7 @@ class RawAsyncHttpServer:
                     400,
                     {"error": {"message": str(mm_err), "type": "invalid_request_error", "code": "multimodal_disabled"}},
                 )
-                return
+                return True
 
             max_toks = int(req.get("max_tokens", 256))
             temp = float(req.get("temperature", 0.0))
@@ -136,18 +142,8 @@ class RawAsyncHttpServer:
                 )
                 writer.write(hdr)
                 await writer.drain()
-                chunks: list[list[int]] = []
-                async with self._lock:
-                    res = self.engine.generate(
-                        prompt_ids,
-                        max_new_tokens=max_toks,
-                        temperature=temp,
-                        eos_token_ids=self.tokenizer.eos_token_ids,
-                        seed_reference_tokens=seed_ids,
-                        allowed_token_ids=allowed_ids,
-                        on_tokens=chunks.append,
-                    )
-                for c_ids in chunks:
+
+                def _emit_live_chunk(c_ids: list[int]) -> None:
                     piece = self.tokenizer.decode(c_ids)
                     choice = (
                         {"index": 0, "delta": {"content": piece}, "finish_reason": None}
@@ -162,9 +158,35 @@ class RawAsyncHttpServer:
                         "choices": [choice],
                     }
                     writer.write(f"data: {json.dumps(ev)}\n\n".encode())
+
+                async with self._lock:
+                    res = self.engine.generate(
+                        prompt_ids,
+                        max_new_tokens=max_toks,
+                        temperature=temp,
+                        eos_token_ids=self.tokenizer.eos_token_ids,
+                        seed_reference_tokens=seed_ids,
+                        allowed_token_ids=allowed_ids,
+                        on_tokens=_emit_live_chunk,
+                    )
+                stream_opts = req.get("stream_options") or {}
+                if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                    u_ev = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": mid,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(res.output_tokens),
+                            "total_tokens": len(prompt_ids) + len(res.output_tokens),
+                        },
+                    }
+                    writer.write(f"data: {json.dumps(u_ev)}\n\n".encode())
                 writer.write(b"data: [DONE]\n\n")
                 await writer.drain()
-                return
+                return True
 
             async with self._lock:
                 res = self.engine.generate(
@@ -204,9 +226,10 @@ class RawAsyncHttpServer:
                     },
                 },
             )
-            return
+            return True
 
         await self._send_json(writer, 404, {"error": {"message": f"Unknown endpoint {method} {path}"}})
+        return True
 
 
 async def serve_http(

@@ -16,6 +16,7 @@ class ModelAdapterSpec:
     router_scoring: str = "softmax"
     renormalize_topk: bool = True
     unit_offset_rmsnorm: bool = False
+    force_unit_offset_rmsnorm: bool = False
     has_shared_expert: bool = False
     has_shared_expert_gate: bool = False
     has_attn_output_gate: bool = False
@@ -56,11 +57,12 @@ QWEN4_MOE_SPEC = ModelAdapterSpec(
 
 QWEN3_8_MOE_SPEC = ModelAdapterSpec(
     family_id="qwen3_8_moe",
-    hf_model_types=("qwen3_8_moe", "qwen3_8_flash_next", "qwen38_moe"),
+    hf_model_types=("qwen3_8_moe", "qwen3_8_flash_next", "qwen38_moe", "qwen4_exp", "qwen4_exp_text"),
     mixer_cycle=("gdn", "gdn", "gdn", "qsa"),
     router_scoring="softmax",
     renormalize_topk=True,
     unit_offset_rmsnorm=True,
+    force_unit_offset_rmsnorm=True,
     has_shared_expert=True,
     has_shared_expert_gate=True,
     has_attn_output_gate=True,

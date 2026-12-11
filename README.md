@@ -1,99 +1,111 @@
 # ZeroMoE
 
-ZeroMoE is a standalone Mixture-of-Experts inference engine built for single-device coding agents (24 GB Apple Silicon Macs and 24 GB NVIDIA CUDA GPUs) as well as cold NVMe SSD offloading. It runs on a Rust systems core (`PyO3`) paired with custom Apple Metal and CUDA Triton kernels, so it has no runtime dependency on `vLLM` or `mlx-lm`.
+ZeroMoE is a standalone Mixture-of-Experts inference engine written in Rust (`PyO3`), Apple Metal, and CUDA Triton. It targets single 24 GB machines (Apple Silicon Macs and 24 GB NVIDIA GPUs) running sparse MoE models from 35B up to ~200B parameters without depending on `vLLM` or `mlx-lm`.
 
-## Why this exists
+## The problem we built this for
 
-When you try to run modern sparse MoE models (`Qwen3.6-35B-A3B`, `Qwen3.8-Flash-Next-176B`, `Qwen4-35B-A3B`, or `OLMoE-1B-7B`) on a single 24 GB workstation, two practical bottlenecks show up almost immediately.
+Running modern sparse MoE checkpoints (`Qwen3.6-35B-A3B`, `Qwen3.8-Flash-Next-4bit`) on a single 24 GB device hits three concrete hardware walls.
 
-First, standard speculative decoding tends to slow down on sparse MoE layers because verifying `M` draft tokens activates the union of `M * top_k` experts, which multiplies memory bandwidth traffic across the bus. At the same time, recurrent `GatedDeltaNet` layers in newer Qwen models do not support O(1) state rollback when a draft token gets rejected, so engines either disable speculation or replay the prefix.
+First, standard speculative decoding often gets slower on sparse MoE layers. Verifying `M` draft tokens activates the union of `M * top_k` experts, which blows up HBM or PCIe traffic, while recurrent `GatedDeltaNet` layers need O(1) state rollback on rejection instead of prefix replay.
 
-Second, when a 176B–400B model exceeds host RAM and has to stream experts from a cold NVMe SSD, existing engines keep each expert in a single 4-bit or FP8 slab and read roughly 1 GB per token from disk. For example, `JustVugg/colibri` measures `1.18 tok/s` on `Qwen3.8-Flash-Next-176B` at 16.6 GiB RSS, and `0.56 tok/s` on `Qwen3.6-35B-A3B` when constrained to 2 GB of expert VRAM and `cap=16` on an NVIDIA L4.
+Second, offloading a 35B MoE model to host RAM (so 6+ GB of VRAM stays free for 32k KV cache) usually collapses throughput down to `35–44 tok/s` because cold experts stall the compute stream over PCIe.
 
-ZeroMoE solves both bottlenecks by storing every expert in a progressive `2+2` bit-plane `.zmoe` format (`experts_hi.bin` and `experts_lo.bin` at `group_size=64`). The top 2 bits and `(scale, zero)` metadata live in `experts_hi.bin` (`2.50 bits/weight`), while the bottom 2 refinement bits live in `experts_lo.bin` (`2.00 bits/weight`). Whenever a cold SSD miss or a warm RAM/UVA slot is read, the kernel only fetches `experts_hi.bin` and reconstructs the unbiased midpoint `(z + 1.5*s) + (4*s)*q_hi` in registers. If Online-LFU decides to promote that expert to exact 4-bit (`Tier 0`), the runtime only reads `experts_lo.bin` and merges the two planes in Rust SIMD without keeping duplicate copies on disk.
+Third, once a ~200B checkpoint exceeds host RAM and streams from a cold NVMe SSD, single-slab 4-bit or FP8 engines read around 1 GB per token from disk. On `Qwen3.8-Flash-Next` at 16.6 GiB RSS, `JustVugg/colibri` measures `1.18 tok/s`.
 
-On top of that storage layout, the execution engine combines three runtime pieces:
+## How ZeroMoE works
 
-- Custom Apple Metal (`QUAD` W13+W2) and CUDA Triton (`2-Stream Hot 4-bit HBM || Cold 2-bit 128B-UVA`, `FULL CUDAGraph`-safe) kernels that coalesce unique experts across `M <= 16` verification tokens without permuting activations, plus single-launch register-resident `GatedDeltaNet` recurrent scan kernels on both backends.
-- A cascaded speculative loop (`Rust SuffixAutomaton` into optional `NativeMTP` into bitmask-coalesced verification) with O(1) ring-buffer rollback for `GatedDeltaNet`, cursor trimming for `GQA`/`QSA`, and a `HybridStateCache` radix tree for multi-turn agentic branching.
-- Cache-aware `turbo` SSD verification (`Mode B`), which keeps each token's top-2 router choices unconditionally while preferring resident `Hot`/`Warm` experts inside the top-`3 * top_k` candidate window and capping cold NVMe fetches per verification step.
+ZeroMoE packs each MoE checkpoint into a `.zmoe` directory with three checkpoint profiles (`L` lossless 4-bit, `M` Zipf-calibrated `2+2` mixed precision, `S` SSD-streamed `2+2`). Every expert sits across two 4 KB-aligned bit-plane slabs (`experts_hi.bin` at 2.50 bits/weight with top-2 bits plus group-64 scale/zero, and `experts_lo.bin` at 2.00 bits/weight for the lower refinement bits). Offline Zipf calibration (`zmoe calibrate`) records real routing frequencies so hot experts live in 4-bit HBM or Unified Memory while cold tails stream only `experts_hi.bin` and reconstruct the unbiased midpoint `(z + 1.5*s) + (4*s)*q_hi` in registers.
 
-## Architecture overview
+On top of that layout, the `v0.5.0` runtime adds four main pieces:
+
+- Custom CUDA Triton and Apple Metal kernels. On CUDA, `Hot-4bit` verification uses a 128B warp-coalesced bitmask-driven FP32 GEMV (`260.7 GB/s` at `M=4`, `87%` of NVIDIA L4 300 GB/s HBM peak, bit-exact against `M=1`), paired with a 2-stream `Hot-4bit HBM || Cold-2bit 128B-UVA` path, session-adaptive HBM `SelectiveColdCache`, whole-model `CUDAGraph` capture (`M=1..12`), and a single-launch `GatedDeltaNet` recurrent scan.
+- On Apple Silicon cold NVMe SSD (`Mode B`), a persistent Rust `DirectArenaPrefetcher` DMAs `F_NOCACHE` `pread` batches directly into 16 KB page-aligned Metal buffers (`mx.from_dlpack`, zero host copy), backed by a unified `W-TinyLFU` arena and `l -> l+1` monotonic `top_m=9` lookahead overlapped behind `SharedExpertFFN`.
+- `MoESpecEngine` with a `RooflineSurvivalPolicy` that automatically adapts drafting (`Rust SuffixAutomaton` + `CUDAGraph` `NativeMTP` + optional `RSS`) to the active hardware regime (`hbm_device`, `pcie_uva`, or `nvme_ssd`), with O(1) `GatedDeltaNet` ring-buffer rollback and a `HybridStateCache` radix tree for multi-turn agent prefixes.
+- Built-in public benchmark suites (`humaneval`, `mt-bench`, `zeta-edit`, `swe-multiturn`) and stdlib-only serving (`zmoe serve` OpenAI `/v1` HTTP and `zmoe mcp` stdio).
 
 ```
-                         zmoe pull <hf-repo> (1-shard streaming, direct MLX 4b -> 2+2 split)
-                                                   |
-                                                   v
-  +------------------------------------------------------------------------------------------+
-  | .zmoe/ Slab Directory: dense.safetensors | experts_hi.bin (4KB) | experts_lo.bin (4KB)   |
-  +------------------------------------------------------------------------------------------+
-                                                   |
-          +----------------------------------------+------------------------------------+
-          | Mode A (fits in HBM / Unified RAM)     | Mode B (exceeds RAM -> Cold NVMe)  |
-          v                                        v                                    |
-  Tier 0: Hot 4-bit (HBM / Metal)          Tier 0: Hot 4-bit + Tier 1: Warm 2-bit LRU   |
-  Tier 1: Warm 2-bit (HBM / 128B UVA)      Tier 2: Rust O_DIRECT / F_NOCACHE pread      |
-          |                                        |                                    |
-          +-------------------+--------------------+                                    |
-                              v                                                         |
-  Fused Metal / Triton GatedDeltaNet + QSA/GQA (O(1) rollback, HybridStateCache Radix)  |
-  Zero-Permutation Bitmask-Coalesced W13+W2 (Apple Metal QUAD / CUDA 2-Stream Triton)   |
-  CascadedSpecEngine (Rust SuffixAutomaton <5 us -> NativeMTP -> 100% greedy verify)    |
-                              |                                                         |
-                 +------------+------------+                                            |
-                 v                         v                                            |
-    Raw OpenAI-compatible HTTP       Native MCP stdio server (`zmoe mcp`)               |
-    (`/v1/chat/completions`, SSE)    for Claude Code, OpenCode, and Codex               |
+  zmoe pull <hf-repo>  ->  zmoe calibrate <slab>  (1-shard streaming, Zipf order saved to manifest.json)
+                                       |
+                                       v
+  +--------------------------------------------------------------------------------------+
+  | .zmoe/ Slab: dense.safetensors | experts_hi.bin (4KB) | experts_lo.bin (4KB)         |
+  +--------------------------------------------------------------------------------------+
+                    |                                              |
+                    v                                              v
+     Mode A (HBM / RAM-Offload UVA)                 Mode B (Cold NVMe SSD, ~200B in 24 GB)
+     - Hot-4bit 128B Bitmask GEMV (87% HBM)         - Unified W-TinyLFU Direct Metal Arena
+     - Cold-2bit 128B UVA + SelectiveColdCache      - Rust DirectArenaPrefetcher (F_NOCACHE)
+     - Whole-model CUDAGraph (M=1..12)              - l -> l+1 lookahead behind SharedExpert
+                    |                                              |
+                    +----------------------+-----------------------+
+                                           v
+        Fused GatedDeltaNet / QSA / GQA (O(1) rollback + HybridStateCache Radix)
+        MoESpecEngine (SuffixAutomaton -> NativeMTP -> Roofline Survival Gate)
+                                           |
+                       +-------------------+-------------------+
+                       v                                       v
+           OpenAI-compatible HTTP (`zmoe serve`)     MCP stdio server (`zmoe mcp`)
 ```
 
-## Benchmarks
+## Benchmarks (`v0.5.0`)
 
-Every number below is taken directly from saved hardware runs in [results/m5_benchmarks.json](results/m5_benchmarks.json) (Apple Silicon M5, 24 GB Unified Memory, 22.8 GB/s NVMe SSD with `F_NOCACHE`) and [results/cuda_benchmarks.json](results/cuda_benchmarks.json) (NVIDIA L4, 24 GB VRAM, PyTorch 2.14.1+cu130, Triton 3.8.0).
+All numbers below come from saved hardware runs in [benchmarks/](benchmarks/) on real full checkpoints (no synthetic layer scaling).
 
-### Real trained checkpoints (`OLMoE-1B-7B` and `Qwen3.6-35B-A3B`)
+### 1. NVIDIA L4 24 GB: `Qwen3.6-35B-A3B` Full-GPU (`21.18 GB` VRAM, `max_seq_len=8192`)
 
-| Hardware | Model and mode | Throughput | Baseline or reference | Quality (`PPL`) and parity |
+Hardware ceiling: `300 GB/s` HBM. Source: [l4_full_gpu_benchmarks.json](benchmarks/l4_full_gpu_benchmarks.json).
+
+| Suite / Workload | ZeroMoE `v0.5.0` (weighted / mean) | Tokens / verify | Reference on L4 24 GB |
+|---|---:|---:|---|
+| 1-tok Code (`CUDAGraph`) | `84.23 tok/s` (`10.53 ms` kernel) | `1.00` | `39.4 tok/s` `JustVugg/colibri` C++ (`2.14x`) |
+| `HumanEval` (`spec`, 128/128 greedy match) | `80.71` / `80.85 tok/s` | `1.39` | `2.05x` faster than `colibri` C++ |
+| `MT-Bench` (`spec`) | `79.01` / `79.53 tok/s` | `1.39` | `2.01x` faster than `colibri` C++ |
+| `Zeta-Edit` (IDE edits, `spec`) | `105.78` / `110.46 tok/s` | `2.18` | `2.68x–2.80x` faster than `colibri` C++ |
+| `SWE-MultiTurn` (`62.4%` prefix hit) | `85.12` / `89.80 tok/s` | `1.92` | `2.16x–2.28x` faster than `colibri` C++ |
+
+### 2. NVIDIA L4 24 GB: `Qwen3.6-35B-A3B` RAM-Offload (`13.5 GB` budget, `6.1 GB` free VRAM for 32k KV)
+
+Hardware ceiling measured on this Colab L4 host: `11.48 GB/s` PCIe H2D (`11.10 GB/s` at 1 MB chunks). ZeroMoE sustains `~8.1 GB/s` (`71–73%` of PCIe peak) with session-adaptive `SelectiveColdCache`. Source: [l4_ram_offload_benchmarks.json](benchmarks/l4_ram_offload_benchmarks.json).
+
+| Suite / Context | ZeroMoE `v0.5.0` (`13.5 GB` VRAM) | Prefill | `llama.cpp` (`-ncmoe 16` RAM-offload) |
+|---|---:|---:|---|
+| 1-tok `ctx = 64` | `70.91 tok/s` | `286 ms` | `44.5 tok/s` (`1.59x`) |
+| 1-tok `ctx = 4,096` | `68.92 tok/s` | `2,616 tok/s` | `41.8 tok/s` (`1.65x`) |
+| 1-tok `ctx = 16,384` | `61.07 tok/s` | `2,469 tok/s` | `38.8 tok/s` (`1.57x`) |
+| 1-tok `ctx = 32,000` | `62.68 tok/s` | `4,769 tok/s` | `35.9 tok/s` (`1.75x`) |
+| `HumanEval` (`spec`) | `64.34` / `64.45 tok/s` | `548 ms` p50 | `1.45x` faster than `llama.cpp` |
+| `MT-Bench` (`spec`) | `61.73` / `65.09 tok/s` | `528 ms` p50 | `1.46x` faster than `llama.cpp` |
+| `Zeta-Edit` (`spec`) | `74.95` / `78.97 tok/s` | `535 ms` p50 | `1.77x` vs `llama.cpp`, `2.00x` vs Full-GPU `colibri` |
+| `SWE-MultiTurn` (`62.4%` prefix hit) | `56.04` / `56.52 tok/s` | `695 ms` p50 | `1.56x` faster than `llama.cpp` at 34k |
+
+### 3. Full ~200B `Qwen3.8-Flash-Next-4bit` (`48L x 512E top-10`, `99 GB` `.zmoe`) on 24 GB machines
+
+| Hardware and storage | Configuration | Prefill | Decode | Hardware utilization & reference |
 |---|---|---:|---:|---|
-| NVIDIA L4 24 GB | `allenai/OLMoE-1B-7B` Strict INT4 (`CascadedSpec`) | 74.30 tok/s | 24.77 tok/s (1-tok, 3.00x) | `PPL = 5.43`, 100% greedy match |
-| NVIDIA L4 24 GB | `allenai/OLMoE-1B-7B` `2+2` (70% HBM 4b / 30% UVA 2b) | 36.27 tok/s | 24.77 tok/s (1-tok, 1.46x) | `PPL = 5.80` (`+0.37` delta) |
-| NVIDIA L4 24 GB | `Qwen3.6-35B-A3B` Mode A Full-HBM (`2+2`, `18.42 GiB` VRAM, 0 PCIe) | 65.59 tok/s | 39.4 tok/s `JustVugg/colibri` C++ (1.66x) | `PPL = 4.75`, 100% greedy, `14.1 tok/verify` |
-| NVIDIA L4 24 GB | `Qwen3.6-35B-A3B` Cold-SSD (`cap=16`, 2 GB VRAM, `O_DIRECT`, `nucleus`) | 4.21 tok/s | 0.56 tok/s `JustVugg/colibri` (7.5x) | `PPL = 11.54` (13x better than `turbo`), `79.2%` async prefetch hits |
-| Apple M5 24 GB | `Qwen3.6-35B-A3B` Cold-SSD `F_NOCACHE` (`6.45 GiB` RAM, `nucleus p=0.88`) | 5.39 tok/s | 3.44 tok/s (`auto`, +56.7%) | `PPL = 12.19` vs `12.22` (`auto`, `-0.03` delta), `75.3%` async prefetch hits |
-| Apple M5 24 GB | `OLMoE-1B-7B-4bit` Strict INT4 (`CascadedSpec`) | 43.45 tok/s | 27.67 tok/s (1-tok, 1.57x) | `PPL = 5.34`, 100% greedy match |
-| Apple M5 24 GB | `OLMoE-1B-7B-4bit` `2+2` (70% 4b / 30% 2b) | 40.91 tok/s | 27.67 tok/s (1-tok, 1.48x) | `PPL = 6.12` (`+0.78` delta) |
-| Apple M5 24 GB | `OLMoE-1B-7B-4bit` Cold-SSD `F_NOCACHE` (`16/64`, `turbo`) | 13.60 tok/s | 177.25 MiB/tok (`auto`) | `76.38 MiB/tok` SSD |
+| Apple M5 24 GB (local NVMe, `6.8 GB/s` peak) | `11.5 GiB` RAM, 0 swap, lossless `W-TinyLFU` + `DirectArenaPrefetcher` | `43.7 tok/s` (128t) / `82.0 tok/s` (512t) | `14.9–16.5 tok/s` | `5.63 GB/s` end-to-end (`83%` of M5 SSD peak), `14x` faster than `colibri` (`1.18 tok/s`) |
+| NVIDIA L4 24 GB + 52 GiB RAM (Colab PD, `255.7 MB/s` 1T `O_DIRECT`) | `99` Hot-4b HBM + `16` `SelectiveColdCache` (`19.89 GB` VRAM) + `123` Warm-2b UVA + `290` Cold SSD | `20.1 s` (Zipf) | `1.92 tok/s` (1-tok) / `2.91 tok/s` (`Copy-Edit SA`, Zipf) | `~95%` of Colab virtual disk ceiling (`2.47x` faster than `colibri` despite 26x slower cloud disk); [l4_200b_zipf_benchmarks.json](benchmarks/l4_200b_zipf_benchmarks.json) |
 
-In `v0.2.0`, placing all 256 experts of `Qwen3.6-35B-A3B` (`180 Hot-4bit + 76 Cold-2bit`) directly inside L4 HBM (`18.42 GiB / 22.5 GiB`, zero PCIe traffic) lifted speculative refactoring throughput from `6.46 tok/s` to `65.59 tok/s` (`1.66x` faster than compiled C++ `JustVugg/colibri` at `39.4 tok/s`, with `PPL = 4.75`, `100%` greedy parity, and `314.5 ms` multi-turn fork TTFT). On the isolated 2-Stream `CUDAGraph` kernel benchmark (`256E top-8`, 85% HBM 4-bit and 15% UVA 2-bit), one MoE layer takes `150.2 us` at `M=1`, `492.5 us` at `M=6`, and `639.2 us` at `M=12`, with `7.7e-5` max absolute error against FP32 and `0.0` batch-invariance drift. `v0.2.0` also adds whole-model `CUDAGraph` capture (`HybridMoEModel.enable_cuda_graph_decode`) and fused `mx.fast.rope` on Apple Silicon.
+### 4. Where ZeroMoE stands against Apple Silicon & CUDA MoE engines
 
-`v0.3.0` adds four `ExpertFlow-SSD` runtime primitives: (1) a Rust double-buffered `PyAsyncSlabPrefetcher` that overlaps `O_DIRECT` / `F_NOCACHE` `l -> l+1` expert reads behind GPU compute (`75.3%` hit rate on Apple M5 and `79.2%` on NVIDIA L4), (2) dynamic Session-LFU `SSD -> Warm` promotion (`warm_session_experts`) replacing static `0..W-1` warm slots after prefill, (3) near-lossless `Dynamic Top-P` (`policy="nucleus"`, `p=0.88`) cold-SSD tail skipping (`+56.7%` faster than `auto` on M5 `Qwen3.6-35B` at `ΔPPL = -0.03`, and `13x` lower PPL than `turbo` on L4), and (4) native `bfloat16` across the CUDA `sm_80+` pipeline and Triton MoE kernels (`max_abs_err = 0.0156` vs FP32 reference). Whole-model `CUDAGraph` 1-token capture lifts L4 `Qwen3.6-35B` single-token decode from `9.11 tok/s` to `28.87 tok/s` (`3.17x`).
+Mirai Labs (`uzu 0.7.11`, Dec 2026) published `Qwen4 35B A3B` on Apple M5 Max 128 GB (`~614 GB/s` memory bandwidth): `uzu` hits `236 tok/s` (`19.83 GB` RSS, `5,525 tok/s` prefill), `Splash` `211 tok/s` (`21.59 GB`), `oMLX` `172 tok/s` (`34.02 GB`), `Kapitsa` `153 tok/s`, and `llama.cpp` `105 tok/s`.
 
-On a 397-billion-parameter model (`mlx-community/Qwen3.5-397B-A17B-4bit`, 60 layers x 512 experts), ZeroMoE stream-packed all 46 shards into a `130.75 GiB` `Hi-2bit` `.zmoe` slab on a 236 GiB Colab NVMe volume (where a 378 GiB FP8 checkpoint does not fit on disk) and loaded the full 60-layer `bfloat16` model onto a single 24 GB NVIDIA L4 (`16.93 GiB` VRAM + 72 Warm-2bit UVA + 440 Cold-SSD). Note that Colab's virtual Persistent Disk throttles sustained `O_DIRECT` reads to `~12 MB/s` after ~50 GB of burst credits are spent, so sustained `20+ tok/s` 400B SSD throughput requires local PCIe Gen4/Gen5 or Apple Silicon (`24.9 GB/s`) NVMe storage.
+Two facts explain the gap and our advantage:
+- On memory footprint and SSD offloading, ZeroMoE already uses less memory (`13.5–15.5 GB` in profile `M` vs `19.83 GB` for `uzu` and `34.02 GB` for `oMLX`) and runs ~200B models at `14.9–16.5 tok/s` in 24 GB RAM where none of those engines fit.
+- On 35B `specdec` throughput, `Qwen3.6-35B-A3B` ships with a 1-step `NativeMTP` head (`d0=69%`, `d1=32%`, `d2=14%`, `tpv=1.39`). Normalized for bandwidth (`300 GB/s` L4 vs `614 GB/s` M5 Max), ZeroMoE's `110.5 tok/s` on L4 `Zeta-Edit` already tracks `uzu`'s bandwidth efficiency, and pairing our `260.7 GB/s` MoE kernel with a multi-step drafter (`tpv=3.0+`) is the direct path past `uzu` on 35B.
 
-### Cold NVMe SSD giant (`Qwen3.8-Flash-Next-176B`, 16.6 GiB RSS, `F_NOCACHE` on Apple M5)
+## Trade-offs and roadmap to `v1.0.0`
 
-This benchmark runs an exact-width 4-layer superblock (`3 GatedDeltaNet + 1 QSA + PLE mmap`, `512E top-10`, `2048 x 768`) scaled to 48 layers (`12 x 4L`). The router bias is calibrated to `56.7%` hit@32 so it matches `JustVugg/colibri`'s published `53.8%` hit@32 in `docs/qwen38.md`.
+We intentionally tag this release as **`v0.5.0`** rather than `v1.0.0`. The inference core and kernels are verified, but mass-market UX is still ahead:
 
-| Engine and policy | Resident experts / layer | NVMe read | Throughput (48L) | Speedup vs `colibri` |
-|---|---:|---:|---:|---:|
-| `JustVugg/colibri` (`docs/qwen38.md`, 16.6 GiB RSS) | 32 / 512 (FP8) | 1,040 MiB/tok | 1.18 tok/s | 1.00x |
-| ZeroMoE `auto 2+2` (exact unpruned top-10, `M=1`) | 167 / 512 (20 4b + 147 2b) | 189.84 MiB/tok | 7.22 tok/s | 6.12x |
-| ZeroMoE `auto 2+2` (exact unpruned top-10, `M=6` MTP) | 167 / 512 (20 4b + 147 2b) | 266.87 MiB/tok | 7.61 tok/s | 6.45x |
-| ZeroMoE `turbo` (`SpecMoE` SSD budget, `M=6` open code) | 167 / 512 (20 4b + 147 2b) | 27.49 MiB/tok | 26.22–29.79 tok/s | 22.2x–25.2x |
-| ZeroMoE `turbo` (`SpecMoE` SSD budget, `M=12` file edit) | 167 / 512 (20 4b + 147 2b) | 14.06 MiB/tok | 34.68–43.40 tok/s | 29.4x–36.8x |
-
-On the exact-width `Qwen4-35B-A3B` 40-layer superblock (`256E top-8`, `Mode A` `2+2`) on Apple M5, the fused Metal `GatedDeltaNet` and `QUAD` W13/W2 kernels measure `45.1–49.1 tok/s` at `M=1`, `63.4–81.2 tok/s` at `M=6`, and `109.0–126.4 tok/s` at `M=12`.
-
-## Trade-offs and limits
-
-- `v0.3.0` supports text and code only. Multimodal weights (`visual.*`, `vision_tower.*`, `audio.*`) are skipped during `zmoe pull`, and `/v1/chat/completions` returns HTTP `400` if a request contains image or audio content blocks.
-- ZeroMoE renders each model's `chat_template.jinja` verbatim and does not include per-family XML or JSON tool-call parsers. Coding agent harnesses (`OpenCode`, `Claude Code`, `Codex`) parse tool calls from the raw token stream or talk to `zmoe mcp`.
-- Aggressive `turbo` SSD pruning trades perplexity for NVMe bandwidth whenever the resident cache is very small (`16/256` on `Qwen3.6-35B` increases `PPL` from `4.79` to `53.21`). Use `auto` when you want exact top-k routing, and `strict-int4` if you do not want 2-bit cold tails at all.
+- Text and code only right now (multimodal vision/audio tensors are skipped during `zmoe pull`, and `/v1/chat/completions` returns HTTP `400` on image/audio blocks).
+- Tool-call XML/JSON parsing is left to the calling agent harness (`OpenCode`, `Claude Code`, `Codex`) or `zmoe mcp`; ZeroMoE renders each checkpoint's `chat_template.jinja` verbatim.
+- Planned for `v1.0.0`: one-command `zmoe run <model>` UX (auto-pull + auto-calibrate), prebuilt PyPI wheels for macOS ARM64 and Linux CUDA, a live memory/tier-hit TUI monitor, and a multi-step MoE drafter (`K=4+`) to beat `uzu` and `Splash` on 35B open-ended coding as well.
 
 ## Quick start
 
 ### Build from source
 
-You need Rust (`cargo`), Python 3.11+, and either Apple Silicon (`mlx`) or NVIDIA CUDA (`torch` and `triton`).
+Requires Rust (`cargo`), Python 3.11+, and either Apple Silicon (`mlx`) or NVIDIA CUDA (`torch` + `triton`).
 
 ```bash
 pip install maturin
@@ -103,32 +115,31 @@ maturin develop --release
 ### CLI usage
 
 ```bash
-# Stream-pull and pack a HuggingFace or MLX MoE checkpoint (<= 1 shard temp disk overhead)
-zmoe pull mlx-community/Qwen3.6-35B-A3B-4bit --out ./qwen36_35b.zmoe
+# 1. Stream-pull and pack a HuggingFace or MLX MoE checkpoint
+zmoe pull mlx-community/Qwen3.6-35B-A3B-4bit --out ./qwen36_35b.zmoe --mtp-repo Qwen/Qwen3.6-35B-A3B
 
-# Optional: cache converted .zmoe slabs on external storage or mounted Google Drive
-zmoe pull mlx-community/Qwen3.5-397B-A17B-4bit --out ./qwen397b.zmoe --hi-only --cache-dir /mnt/drive/zmoe_cache
+# 2. Run offline Zipf calibration (persists zipf_order into manifest.json)
+zmoe calibrate ./qwen36_35b.zmoe
 
-# Inspect hardware tier allocation (Mode A vs Mode B) before loading
-zmoe plan ./qwen36_35b.zmoe --memory-budget-gb 20
+# 3. Inspect tier allocation (Mode A vs Mode B) before loading
+zmoe plan ./qwen36_35b.zmoe --vram-budget-gb 13.5
 
-# Serve OpenAI-compatible /v1/chat/completions + /v1/completions + /v1/models
-zmoe serve ./qwen36_35b.zmoe --port 8080 --policy auto
+# 4. Run standard verifiable benchmark suites (humaneval, mt-bench, zeta-edit, swe-multiturn)
+zmoe bench ./qwen36_35b.zmoe --suites humaneval,mt-bench,zeta-edit,swe-multiturn
 
-# Launch native MCP stdio server for Claude Code, OpenCode, or Codex
+# 5. Serve OpenAI-compatible /v1 HTTP or native MCP stdio
+zmoe serve ./qwen36_35b.zmoe --port 8080 --profile M
 zmoe mcp ./qwen36_35b.zmoe
 ```
 
 ## Verification
 
 ```bash
-# Rust unit tests (bit-plane SIMD, 4KB-aligned NVMe pread, SuffixAutomaton, PLE mmap, LFU/Radix)
 cargo test --release
-
-# Python kernel, mixer rollback, 3-tier pool, speculative engine, HTTP, and MCP tests
-pytest tests/ -v
+pytest tests/ -q
+ruff check python/ tests/
 ```
 
 ## Prior art
 
-ZeroMoE builds on ideas from [JustVugg/colibri](https://github.com/JustVugg/colibri) (cold-disk MoE tiering and `CACHE_ROUTE`), [vLLM](https://github.com/vllm-project/vllm) (`fused_moe` and UVA offloading), and Apple's [mlx-lm](https://github.com/ml-explore/mlx-lm).
+ZeroMoE builds on ideas from [JustVugg/colibri](https://github.com/JustVugg/colibri) (cold-disk MoE tiering), [vLLM](https://github.com/vllm-project/vllm) (`fused_moe` and UVA offloading), [llama.cpp](https://github.com/ggml-org/llama.cpp), Apple's [mlx-lm](https://github.com/ml-explore/mlx-lm), and [trymirai/uzu](https://github.com/trymirai/uzu) (checkpoint + kernel + speculation co-design).

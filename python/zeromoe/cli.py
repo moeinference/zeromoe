@@ -1,4 +1,4 @@
-"""`zmoe` / `zeromoe` Command-Line Interface (`plan | pull | chat | serve | mcp | bench`)."""
+"""`zmoe` / `zeromoe` Command-Line Interface (`plan | pull | calibrate | chat | serve | mcp | bench`)."""
 
 from __future__ import annotations
 
@@ -11,30 +11,38 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from zeromoe.checkpoints import (
+    ExpertRecordLayout,
+    ZMoeManifest,
+    calibrate_slab_zipf,
+    convert_hf_checkpoint_to_zmoe,
+    fast_copy_slab_dir,
+    normalize_checkpoint_profile,
+    profile_to_runtime_policy,
+    pull_and_build_hf_slab,
+)
 from zeromoe.hw_profile import plan_tier_allocation, probe_hardware
 from zeromoe.kernels import HAS_MLX
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.serve.mcp_stdio import run_mcp_stdio_loop
 from zeromoe.serve.raw_http import build_engine_status, serve_http
 from zeromoe.serve.tokenizer_jinja import SlabTokenizer
-from zeromoe.slab_format import (
-    ExpertRecordLayout,
-    ZMoeManifest,
-    _fast_copy_slab_dir,
-    convert_hf_checkpoint_to_zmoe,
-    pull_and_build_hf_slab,
-)
-from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+from zeromoe.speculate import MoESpecEngine
 
 if HAS_MLX:
     import mlx.core as mx
 
 
-def _resolve_policy(args: argparse.Namespace) -> str:
+def _resolve_policy(args: argparse.Namespace, *, manifest_profile: str = "M") -> str:
     if getattr(args, "strict_int4", False):
         return "strict-int4"
+    if getattr(args, "nucleus", False):
+        return "nucleus"
     if getattr(args, "turbo", False):
         return "turbo"
+    prof = getattr(args, "profile", None)
+    if prof is not None:
+        return profile_to_runtime_policy(prof, fallback_manifest_profile=manifest_profile)
     return "auto"
 
 
@@ -61,15 +69,27 @@ def compute_sequence_ppl(model: HybridMoEModel, eval_tokens: list[int]) -> float
 
 
 def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--memory-budget-gb", type=float, default=None, help="Explicit RAM/VRAM budget in GiB")
-    p.add_argument("--strict-int4", action="store_true", help="Force 100% 4-bit cold/warm experts (Hi+Lo merged)")
-    p.add_argument("--turbo", action="store_true", help="Enable Post-TopK SSD Tail Budget pruning for cold SSD misses")
+    p.add_argument(
+        "--profile",
+        choices=["L", "M", "S", "l", "m", "s"],
+        default=None,
+        help="Checkpoint tier profile: L (Lossless INT4) | M (Progressive 2+2) | S (Compact 2-bit)",
+    )
+    p.add_argument("--memory-budget-gb", type=float, default=None, help="Explicit host/unified RAM budget in GiB")
+    p.add_argument("--vram-budget-gb", type=float, default=None, help="CUDA VRAM budget in GiB (rest via pinned UVA)")
+    p.add_argument("--max-seq-len", type=int, default=8192, help="Static KV capacity for CUDA Graph decode")
+    p.add_argument("--no-spec", action="store_true", help="Disable speculation (measure pure M=1 1-tok decode)")
     p.add_argument("--cold-ssd", action="store_true", help="Force 0 resident experts (100% cold NVMe SSD benchmark)")
     p.add_argument("--backend", choices=["mlx", "torch"], default=None, help="Override compute backend")
+    # Hidden backwards-compatible advanced policy flags
+    p.add_argument("--strict-int4", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--nucleus", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--turbo", action="store_true", help=argparse.SUPPRESS)
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
     hw = probe_hardware()
+    strict = bool(args.strict_int4 or (args.profile and normalize_checkpoint_profile(args.profile) == "L"))
     if args.slab and Path(args.slab).exists() and (Path(args.slab) / "manifest.json").exists():
         m = ZMoeManifest.load(Path(args.slab))
         dense_b = (Path(args.slab) / "dense.safetensors").stat().st_size
@@ -82,11 +102,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
             hot_4bit_expert_bytes=m.layout["hot_4bit_expert_bytes"],
             warm_2bit_expert_bytes=m.layout["hi_record_bytes"],
             memory_budget_gb=args.memory_budget_gb,
-            strict_int4=args.strict_int4,
+            vram_budget_gb=args.vram_budget_gb,
+            strict_int4=strict or (m.profile == "L" and args.profile is None),
+            hi_only=m.hi_only,
         )
         title = m.model_id
     else:
-        # Default architectural profile: Qwen3.8-Flash-Next-FP8 (48L, 512E top-10, 2048x768)
         lay = ExpertRecordLayout.from_dims(2048, 768)
         plan = plan_tier_allocation(
             hw,
@@ -97,7 +118,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             hot_4bit_expert_bytes=lay.hot_4bit_expert_bytes,
             warm_2bit_expert_bytes=lay.hi_record_bytes,
             memory_budget_gb=args.memory_budget_gb,
-            strict_int4=args.strict_int4,
+            vram_budget_gb=args.vram_budget_gb,
+            strict_int4=strict,
         )
         title = args.slab or "Qwen/Qwen3.8-Flash-Next-FP8 (48L x 512E)"
 
@@ -106,13 +128,14 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_pull(args: argparse.Namespace) -> int:
+    norm_prof = normalize_checkpoint_profile(args.profile, hi_only=args.hi_only)
     src = Path(args.source)
     out = Path(args.output) if args.output else Path(f"{src.name}.zmoe")
     cdir = Path(args.cache_dir) if args.cache_dir else None
     if src.exists() and src.is_dir():
-        cached_slab = (cdir / f"{src.name}.zmoe") if cdir is not None else None
+        cached_slab = (cdir / f"{src.name}-{norm_prof.lower()}.zmoe") if cdir is not None else None
         if cached_slab is not None and (cached_slab / "manifest.json").exists():
-            _fast_copy_slab_dir(cached_slab, out)
+            fast_copy_slab_dir(cached_slab, out)
             manifest = ZMoeManifest.load(out)
             status = "staged_from_cache"
         else:
@@ -121,9 +144,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
                 out,
                 delete_shards_after_pack=not args.keep_shards and args.delete_local_shards,
                 hi_only=args.hi_only,
+                profile=norm_prof,
+                mtp_repo_id=args.mtp_repo,
             )
             if cached_slab is not None:
-                _fast_copy_slab_dir(out, cached_slab)
+                fast_copy_slab_dir(out, cached_slab)
             status = "converted"
     else:
         manifest = pull_and_build_hf_slab(
@@ -132,22 +157,64 @@ def cmd_pull(args: argparse.Namespace) -> int:
             delete_shards_after_pack=not args.keep_shards,
             cache_dir=cdir,
             hi_only=args.hi_only,
+            profile=norm_prof,
+            mtp_repo_id=args.mtp_repo,
         )
         status = "ready"
+
+    if getattr(args, "calibrate", False):
+        calibrate_slab_zipf(out, physically_reorder=bool(getattr(args, "reorder", False)))
+        manifest = ZMoeManifest.load(out)
+
     print(json.dumps({"status": status, "slab_dir": str(out), "manifest": asdict(manifest)}, indent=2))
     return 0
 
 
-def _load_engine_and_tok(args: argparse.Namespace) -> tuple[CascadedSpecEngine, SlabTokenizer]:
-    model = HybridMoEModel.from_zmoe(
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    zipf_order = calibrate_slab_zipf(
         args.slab,
+        physically_reorder=bool(args.reorder),
         memory_budget_gb=args.memory_budget_gb,
-        policy=_resolve_policy(args),
-        cold_ssd=args.cold_ssd,
         backend=args.backend,
     )
+    manifest = ZMoeManifest.load(Path(args.slab))
+    print(
+        json.dumps(
+            {
+                "status": "calibrated",
+                "slab_dir": str(args.slab),
+                "physically_zipf_sorted": manifest.physically_zipf_sorted,
+                "layer0_top8": zipf_order[0][:8] if zipf_order else [],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabTokenizer]:
+    manifest = ZMoeManifest.load(Path(args.slab))
+    vram = getattr(args, "vram_budget_gb", None)
+    policy = _resolve_policy(args, manifest_profile=manifest.profile)
+    model = HybridMoEModel.from_zmoe(
+        args.slab,
+        profile=getattr(args, "profile", None),
+        memory_budget_gb=args.memory_budget_gb,
+        vram_budget_gb=vram,
+        policy=policy,
+        cold_ssd=args.cold_ssd,
+        backend=args.backend,
+        use_cuda_uva_for_warm=vram is not None,
+    )
+    no_spec = bool(getattr(args, "no_spec", False))
+    max_seq = int(getattr(args, "max_seq_len", 8192))
+    if model.backend == "torch":
+        if not no_spec:
+            model.enable_selective_cold_cache()
+        model.enable_cuda_graph_decode(max_seq_len=max_seq, max_spec_m=1 if no_spec else 12)
     tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
-    engine = CascadedSpecEngine(model)
+    max_draft = 0 if no_spec else None
+    engine = MoESpecEngine(model, max_draft_tokens=max_draft)
     return engine, tok
 
 
@@ -160,7 +227,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
         print(tok.decode(res.output_tokens))
         sys.stderr.write(
             f"\n[ZeroMoE] {res.tok_per_sec:.1f} tok/s | TTFT {res.prefill_ms:.1f} ms | "
-            f"{res.mean_tokens_per_verify:.2f} tok/verify\n"
+            f"{res.mean_tokens_per_verify:.2f} tok/verify ({res.spec_regime})\n"
         )
         return 0
 
@@ -192,6 +259,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
+    suite = getattr(args, "suite", None)
+    endpoint = getattr(args, "endpoint", None)
+    if suite or endpoint:
+        from zeromoe.bench.runner import run_standard_benchmark_cli
+
+        return run_standard_benchmark_cli(args)
+
     engine, tok = _load_engine_and_tok(args)
     code_sample = (
         "class FastLRUCache:\n"
@@ -207,13 +281,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
     p_ids = tok.encode(prompt_str)
     seed_ids = tok.encode(code_sample)
 
-    # 1. Warmup + Cold/First turn
     res_turn1 = engine.generate(
         p_ids,
         max_new_tokens=args.max_tokens,
         seed_reference_tokens=seed_ids,
     )
-    # 2. Second turn hitting HybridStateCache Radix+DeltaNet prefix!
     follow_ids = [*p_ids, *res_turn1.output_tokens[:16], *tok.encode("\nNow add clear():\n")]
     res_turn2 = engine.generate(
         follow_ids,
@@ -222,7 +294,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
     )
 
     report: dict[str, Any] = {
-        "policy": _resolve_policy(args),
+        "policy": _resolve_policy(args, manifest_profile=engine.model.manifest.profile),
+        "profile": engine.model.manifest.profile,
         "turn1": asdict(res_turn1),
         "turn2_multi_turn_agent": asdict(res_turn2),
         "engine_status": build_engine_status(engine),
@@ -239,32 +312,80 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench_agentic(args: argparse.Namespace) -> int:
+    from zeromoe.bench.agentic import run_agentic_benchmark
+
+    manifest = ZMoeManifest.load(Path(args.slab))
+    vram = getattr(args, "vram_budget_gb", None)
+    model = HybridMoEModel.from_zmoe(
+        args.slab,
+        profile=getattr(args, "profile", None),
+        memory_budget_gb=args.memory_budget_gb,
+        vram_budget_gb=vram,
+        policy=_resolve_policy(args, manifest_profile=manifest.profile),
+        cold_ssd=args.cold_ssd,
+        backend=args.backend,
+        use_cuda_uva_for_warm=vram is not None,
+    )
+    tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
+    repo = args.repo or str(Path(__file__).resolve().parents[2])
+    contexts = [int(c) for c in args.contexts.split(",") if c.strip()]
+    report = run_agentic_benchmark(
+        model,
+        tok,
+        repo_root=repo,
+        contexts=contexts,
+        decode_tokens=args.decode_tokens,
+        model_name=Path(args.slab).name,
+        eos_token_ids=set(tok.eos_token_ids) if getattr(tok, "eos_token_ids", None) else None,
+    )
+    print(report.to_markdown())
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(report.to_json() + "\n", encoding="utf-8")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zmoe", description="ZeroMoE standalone hierarchical MoE inference engine")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_plan = sub.add_parser("plan", help="Probe hardware NVMe/VRAM and compute 3-tier 2+2 expert allocation")
     p_plan.add_argument("slab", nargs="?", default=None, help="Optional .zmoe directory")
+    p_plan.add_argument("--profile", choices=["L", "M", "S", "l", "m", "s"], default=None)
     p_plan.add_argument("--memory-budget-gb", type=float, default=None)
-    p_plan.add_argument("--strict-int4", action="store_true")
+    p_plan.add_argument("--vram-budget-gb", type=float, default=None)
+    p_plan.add_argument("--strict-int4", action="store_true", help=argparse.SUPPRESS)
     p_plan.set_defaults(func=cmd_plan)
 
-    p_pull = sub.add_parser("pull", help="Convert HuggingFace repo or local checkpoint into .zmoe 2+2 slab")
+    p_pull = sub.add_parser("pull", help="Convert HuggingFace repo or local checkpoint into .zmoe L/M/S slab")
     p_pull.add_argument("source", help="HuggingFace repo_id or local checkpoint path")
     p_pull.add_argument("-o", "--output", default=None, help="Target .zmoe output path")
     p_pull.add_argument(
+        "--profile",
+        choices=["L", "M", "S", "l", "m", "s"],
+        default="M",
+        help="Checkpoint tier profile: L (Lossless INT4) | M (Progressive 2+2, default) | S (Compact 2-bit)",
+    )
+    p_pull.add_argument(
         "--cache-dir",
         default=None,
-        help="Persistent .zmoe cache dir (e.g. /content/drive/MyDrive/zmoe_cache) for 16 MiB sequential staging",
+        help="Persistent .zmoe cache dir for 16 MiB sequential staging",
     )
     p_pull.add_argument("--keep-shards", action="store_true", help="Do not delete downloaded staging shards")
     p_pull.add_argument("--delete-local-shards", action="store_true", help="Delete local source shards after packing")
-    p_pull.add_argument(
-        "--hi-only",
-        action="store_true",
-        help="Pack only 2.50-b/w experts_hi.bin (0-byte experts_lo.bin) to fit 200B-400B giants in half the SSD space",
-    )
+    p_pull.add_argument("--hi-only", action="store_true", help="Alias for --profile S (2.50-b/w experts_hi.bin only)")
+    p_pull.add_argument("--calibrate", action="store_true", help="Run Zipf expert rank calibration after conversion")
+    p_pull.add_argument("--reorder", action="store_true", help="Physically permute experts on disk by Zipf rank")
+    p_pull.add_argument("--mtp-repo", default=None, help="Optional HF repo_id to graft official mtp.* weights")
     p_pull.set_defaults(func=cmd_pull)
+
+    p_cal = sub.add_parser("calibrate", help="Calibrate per-layer Zipf expert ranks (0 ms cold-start ordering)")
+    p_cal.add_argument("slab", help="Path to <model>.zmoe directory")
+    p_cal.add_argument("--reorder", action="store_true", help="Physically permute experts & router rows on disk")
+    p_cal.add_argument("--memory-budget-gb", type=float, default=None)
+    p_cal.add_argument("--backend", choices=["mlx", "torch"], default=None)
+    p_cal.set_defaults(func=cmd_calibrate)
 
     p_chat = sub.add_parser("chat", help="Run single-prompt or interactive CLI session")
     p_chat.add_argument("slab", help="Path to <model>.zmoe directory")
@@ -285,13 +406,39 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_flags(p_mcp)
     p_mcp.set_defaults(func=cmd_mcp)
 
-    p_bench = sub.add_parser("bench", help="Run coding speed + multi-turn Radix TTFT + SSD/PPL benchmark")
-    p_bench.add_argument("slab", help="Path to <model>.zmoe directory")
+    p_bench = sub.add_parser("bench", help="Run standard verifiable benchmarks (HumanEval, MT-Bench, SPEED, Zeta, SWE)")
+    p_bench.add_argument("slab", nargs="?", default=None, help="Path to <model>.zmoe directory (omit with --endpoint)")
+    p_bench.add_argument(
+        "--suite",
+        choices=["humaneval", "mt-bench", "speed-bench", "zeta-edit", "swe-multiturn", "roofline-ctx", "all"],
+        default=None,
+        help="Standard public benchmark suite to run (or omit for quick 2-turn smoke check)",
+    )
+    p_bench.add_argument(
+        "--endpoint",
+        default=None,
+        help="Benchmark any external OpenAI-compatible /v1 endpoint (uzu mirai server, llama-server, vLLM, zmoe serve)",
+    )
+    p_bench.add_argument("--model-name", default=None, help="Model ID for --endpoint requests")
+    p_bench.add_argument("--limit", type=int, default=None, help="Number of prompts/trajectories to evaluate")
     p_bench.add_argument("--max-tokens", type=int, default=64)
     p_bench.add_argument("--verify-ppl", action="store_true", help="Evaluate sequence perplexity alongside tok/s")
     p_bench.add_argument("--json-out", default=None, help="Save JSON benchmark report to path")
+    p_bench.add_argument("--md-out", default=None, help="Save Markdown benchmark report to path")
     _add_runtime_flags(p_bench)
     p_bench.set_defaults(func=cmd_bench)
+
+    p_ag = sub.add_parser(
+        "bench-agentic",
+        help="Agentic coding benchmark: batch 1, long contexts, TTFT + decode tok/s + % of physics",
+    )
+    p_ag.add_argument("slab", help="Path to <model>.zmoe directory")
+    p_ag.add_argument("--contexts", default="4096,16384,32768", help="Comma-separated context checkpoints")
+    p_ag.add_argument("--decode-tokens", type=int, default=128)
+    p_ag.add_argument("--repo", default=None, help="Source tree used as tool results (default: ZeroMoE itself)")
+    p_ag.add_argument("--json-out", default=None)
+    _add_runtime_flags(p_ag)
+    p_ag.set_defaults(func=cmd_bench_agentic)
 
     return parser
 

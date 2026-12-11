@@ -45,6 +45,45 @@ def _detect_host_ram_bytes() -> int:
     return 16 * 1024**3
 
 
+def _detect_darwin_reclaimable_bytes() -> int | None:
+    """Estimate swap-safe unified memory headroom on macOS (invariant to clean file-backed page cache)."""
+    if platform.system() != "Darwin":
+        return None
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True, timeout=1.5)
+        page_sz = 16384
+        first = out.splitlines()[0]
+        if "page size of" in first:
+            page_sz = int(first.split("page size of", 1)[1].split("bytes", 1)[0].strip())
+        kv: dict[str, int] = {}
+        for line in out.splitlines()[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            val_s = v.strip().rstrip(".")
+            if val_s.isdigit():
+                kv[k.strip()] = int(val_s)
+        reclaim_pages = (
+            kv.get("Pages free", 0)
+            + kv.get("Pages inactive", 0)
+            + kv.get("Pages speculative", 0)
+            + kv.get("Pages purgeable", 0)
+        )
+        reclaim_b = reclaim_pages * page_sz
+        # File-backed clean pages inside `Pages active` (e.g. recently read model shards) are evictable without swap
+        host_ram = _detect_host_ram_bytes()
+        wired_comp_anon = (
+            kv.get("Pages wired down", 0)
+            + kv.get("Pages occupied by compressor", 0)
+            + kv.get("Anonymous pages", 0)
+        ) * page_sz
+        non_anon_b = max(0, host_ram - wired_comp_anon) if wired_comp_anon > 0 else 0
+        best = max(reclaim_b, non_anon_b)
+        return best if best > 0 else None
+    except Exception:
+        return None
+
+
 def measure_nvme_bandwidth_gb_s(probe_dir: str | Path | None = None, probe_mb: int = 32) -> float:
     """Run a 100-150ms 4KB-aligned parallel Rust `NvmeSlabReader` probe (`F_NOCACHE`/`O_DIRECT`)."""
     base = Path(probe_dir) if probe_dir is not None else Path(tempfile.gettempdir())
@@ -135,8 +174,11 @@ def plan_tier_allocation(
     hot_4bit_expert_bytes: int,
     warm_2bit_expert_bytes: int,
     memory_budget_gb: float | None = None,
+    vram_budget_gb: float | None = None,
     kv_reserve_gb: float = 1.5,
     strict_int4: bool = False,
+    hi_only: bool = False,
+    reclaimable_bytes: int | None = None,
 ) -> TierAllocationPlan:
     """Compute safe `(Hot 4-bit, Warm 2-bit UVA/RAM, Cold NVMe SSD)` slots per layer.
 
@@ -144,7 +186,15 @@ def plan_tier_allocation(
     `Tier 0 + Tier 1`, and switches to `mode_b_nvme_stream` whenever `Tier 2 > 0`.
     """
     kv_bytes = int(kv_reserve_gb * (1024**3))
-    if memory_budget_gb is not None:
+    if vram_budget_gb is not None and not hw.is_unified_memory:
+        vram_cap = min(int(hw.vram_bytes * 0.90), int(vram_budget_gb * (1024**3)))
+        host_uva_cap = (
+            max(0, int(memory_budget_gb * (1024**3)) - vram_cap)
+            if memory_budget_gb is not None
+            else int(hw.host_ram_bytes * 0.65)
+        )
+        total_budget = vram_cap + host_uva_cap
+    elif memory_budget_gb is not None:
         total_budget = int(memory_budget_gb * (1024**3))
         if hw.is_unified_memory:
             vram_cap = total_budget
@@ -156,6 +206,14 @@ def plan_tier_allocation(
     else:
         if hw.is_unified_memory:
             total_budget = min(hw.vram_bytes, int(hw.host_ram_bytes * 0.82))
+            # If the full 2-bit model cannot fit in unified RAM (Mode B SSD streaming), cap default budget to live
+            # swap-safe macOS headroom so out-of-the-box `zmoe chat/serve` never triggers unified memory swapping.
+            min_mode_a_bytes = dense_trunk_bytes + kv_bytes + num_layers * num_experts * warm_2bit_expert_bytes
+            if min_mode_a_bytes > total_budget:
+                reclaim = reclaimable_bytes if reclaimable_bytes is not None else _detect_darwin_reclaimable_bytes()
+                if reclaim is not None:
+                    safe_cap = max(dense_trunk_bytes + kv_bytes + int(1.0 * 1024**3), reclaim - int(1.0 * 1024**3))
+                    total_budget = min(total_budget, safe_cap)
             vram_cap = total_budget
             host_uva_cap = 0
         else:
@@ -170,7 +228,10 @@ def plan_tier_allocation(
     if hw.is_unified_memory:
         # On Apple Silicon Unified Memory, balance 4-bit Hot vs 2-bit Warm within `per_layer_vram`
         # so we maximize total resident experts first (avoiding SSD hits whenever 2-bit fits all E!)
-        if per_layer_vram >= num_experts * hot_4bit_expert_bytes:
+        if hi_only:
+            n_hot = 0
+            n_warm = min(num_experts, per_layer_vram // max(1, warm_2bit_expert_bytes))
+        elif per_layer_vram >= num_experts * hot_4bit_expert_bytes:
             n_hot = num_experts
             n_warm = 0
         elif not strict_int4 and per_layer_vram >= num_experts * warm_unit_bytes:
@@ -180,7 +241,6 @@ def plan_tier_allocation(
             n_hot = min(num_experts, extra // upgrade_cost)
             n_warm = num_experts - n_hot
         else:
-            # SSD overflow (`Mode B`): dedicate ~35% of expert budget to top LFU 4-bit Hot, 65% to 2-bit Warm
             if strict_int4:
                 n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
                 n_warm = 0
@@ -190,11 +250,16 @@ def plan_tier_allocation(
                 rem = per_layer_vram - n_hot * hot_4bit_expert_bytes
                 n_warm = min(num_experts - n_hot, rem // max(1, warm_unit_bytes))
     else:
-        # Discrete CUDA GPU: fill VRAM with 4-bit Hot (or 2-bit if VRAM tight), Pinned UVA RAM with 2-bit Warm
-        n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
-        rem_vram = per_layer_vram - n_hot * hot_4bit_expert_bytes
-        per_layer_uva = (host_uva_cap // max(1, num_layers)) + rem_vram
-        n_warm = min(num_experts - n_hot, per_layer_uva // max(1, warm_unit_bytes))
+        # Discrete CUDA GPU: fill VRAM with 4-bit Hot (or 2-bit if hi_only), Pinned UVA RAM with 2-bit Warm
+        if hi_only:
+            n_hot = 0
+            tot_layer_b = per_layer_vram + (host_uva_cap // max(1, num_layers))
+            n_warm = min(num_experts, tot_layer_b // max(1, warm_2bit_expert_bytes))
+        else:
+            n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
+            rem_vram = per_layer_vram - n_hot * hot_4bit_expert_bytes
+            per_layer_uva = (host_uva_cap // max(1, num_layers)) + rem_vram
+            n_warm = min(num_experts - n_hot, per_layer_uva // max(1, warm_unit_bytes))
 
     n_resident = n_hot + n_warm
     n_ssd = max(0, num_experts - n_resident)

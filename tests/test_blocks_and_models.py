@@ -329,8 +329,327 @@ def test_hf_checkpoint_converter_100_percent_tensor_accounting_ledger(tmp_path: 
     logits = model.forward([1, 2, 3])
     assert logits.shape == (3, 64)
 
+
+def test_qwen4_exp_text_4stream_ple_mtp_stage_packer_and_int4_dense(tmp_path: Path) -> None:
+    """End-to-end verification of `qwen4_exp_text` (`Qwen3.8-Flash-Next`), INT4 dense trunk, PLE, MTP, & StagePacker."""
+    from zeromoe.slab_format import PrepackedInt4Weight, load_dense_trunk
+    from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+    from zeromoe.speculate.mtp_dflash import StaircaseConfidenceGate
+
+    hf_dir = tmp_path / "hf_qwen38_mini"
+    hf_dir.mkdir()
+    h_dim = 512  # >= 512 so 4-bit Group-64 dense trunk quantization triggers!
+    inter_dim = 128
+    vocab = 128
+    num_e = 8
+    top_k = 2
+    hc_count = 4
+    hc_w = hc_count * h_dim
+    hc_low = 64
+    ple_heads = 4  # (ngram_size=3 - 1) * heads_per_ngram=2
+    ple_hdim = 64  # multiple of 32 for q4_g32
+    ple_dim = ple_heads * ple_hdim
+
+    cfg = {
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "model_type": "qwen4_exp_text",
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "num_experts": num_e,
+            "num_experts_per_tok": top_k,
+            "hidden_size": h_dim,
+            "moe_intermediate_size": inter_dim,
+            "vocab_size": vocab,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_low,
+            "head_dim": 64,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 8,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "indexer_n_heads": 2,
+            "indexer_head_dim": 64,
+            "indexer_budget": 16,
+            "indexer_compress_ratio": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ple_conv_kernel_size": 4,
+            "ple_layer_ids": [2],
+            "eos_token_id": 2,
+            "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 10000000},
+            "mtp": {"rope_theta": 10000000, "num_hidden_layers": 1},
+        },
+        "quantization": {"group_size": 32, "bits": 4},
+    }
+    (hf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    rng = np.random.default_rng(2026)
+
+    def _rn(shape: tuple[int, ...], scale: float = 0.04) -> np.ndarray:
+        return (rng.standard_normal(shape) * scale).astype(np.float16)
+
+    tensors: dict[str, np.ndarray] = {
+        "vision_tower.patch_embed.proj.weight": _rn((16, 16)),
+        "language_model.model.embed_tokens.weight": _rn((vocab, h_dim)),
+        "language_model.lm_head.weight": _rn((vocab, h_dim)),
+        "language_model.model.hyper_connection_mixer.hc_norm.weight": np.zeros((hc_w,), dtype=np.float16),
+        "language_model.model.hyper_connection_mixer.input_mix_weight_down.weight": _rn((hc_low, hc_w)),
+        "language_model.model.hyper_connection_mixer.input_mix_weight_up.weight": _rn((hc_w, hc_low)),
+    }
+
+    def _add_hc(pfx: str) -> None:
+        tensors[f"{pfx}.hc_norm.weight"] = np.zeros((hc_w,), dtype=np.float16)
+        tensors[f"{pfx}.input_mix_weight_down.weight"] = _rn((hc_low, hc_w))
+        tensors[f"{pfx}.input_mix_weight_up.weight"] = _rn((hc_w, hc_low))
+        tensors[f"{pfx}.block_inject_weight.weight"] = _rn((hc_count, hc_w))
+
+    def _pack_mlx_g32(arr_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        lead = arr_f32.shape[:-1]
+        in_d = arr_f32.shape[-1]
+        grp = arr_f32.reshape(*lead, in_d // 32, 32)
+        bi = grp.min(axis=-1).astype(np.float16)
+        sc = np.maximum((grp.max(axis=-1) - bi.astype(np.float32)) / 15.0, 1e-4).astype(np.float16)
+        qn = np.clip(
+            np.round((grp - bi[..., None].astype(np.float32)) / sc[..., None].astype(np.float32)), 0, 15
+        ).astype(np.uint32)
+        qw = qn.reshape(*lead, in_d // 8, 8)
+        shifts = np.arange(8, dtype=np.uint32) * 4
+        packed = np.bitwise_or.reduce(qw << shifts, axis=-1).astype(np.uint32)
+        return packed, sc, bi
+
+    for l_i in range(2):
+        lp = f"language_model.model.layers.{l_i}"
+        _add_hc(f"{lp}.attn_hyper_connection")
+        _add_hc(f"{lp}.mlp_hyper_connection")
+        if l_i == 0:
+            qkv_d = 2 * (4 * 64) + 8 * 64
+            z_d = 8 * 64
+            tensors[f"{lp}.linear_attn.in_proj_qkv.weight"] = _rn((qkv_d, h_dim))
+            tensors[f"{lp}.linear_attn.in_proj_z.weight"] = _rn((z_d, h_dim))
+            tensors[f"{lp}.linear_attn.in_proj_a.weight"] = _rn((8, h_dim))
+            tensors[f"{lp}.linear_attn.in_proj_b.weight"] = _rn((8, h_dim))
+            tensors[f"{lp}.linear_attn.conv1d.weight"] = _rn((qkv_d, 1, 4))
+            tensors[f"{lp}.linear_attn.norm.weight"] = np.ones((64,), dtype=np.float16)
+            tensors[f"{lp}.linear_attn.out_proj.weight"] = _rn((h_dim, z_d))
+            tensors[f"{lp}.linear_attn.dt_bias"] = np.zeros((8,), dtype=np.float32)
+            tensors[f"{lp}.linear_attn.A_log"] = np.zeros((8,), dtype=np.float32)
+        else:
+            tensors[f"{lp}.self_attn.q_proj.weight"] = _rn((8 * 128, h_dim))
+            tensors[f"{lp}.self_attn.k_proj.weight"] = _rn((2 * 64, h_dim))
+            tensors[f"{lp}.self_attn.v_proj.weight"] = _rn((2 * 64, h_dim))
+            tensors[f"{lp}.self_attn.o_proj.weight"] = _rn((h_dim, 8 * 64))
+            tensors[f"{lp}.self_attn.q_norm.weight"] = np.zeros((64,), dtype=np.float16)
+            tensors[f"{lp}.self_attn.k_norm.weight"] = np.zeros((64,), dtype=np.float16)
+            tensors[f"{lp}.self_attn.indexer.index_qk_proj.weight"] = _rn(((2 + 1) * 64, h_dim))
+            tensors[f"{lp}.self_attn.indexer.q_layernorm.weight"] = np.zeros((64,), dtype=np.float16)
+            tensors[f"{lp}.self_attn.indexer.k_layernorm.weight"] = np.zeros((64,), dtype=np.float16)
+
+            # Layer 1 PLE (`ple_layer_ids = [2]`) with 2 MLX 4-bit Group-32 shards!
+            tensors[f"{lp}.ple.key_proj.weight"] = _rn((hc_w, ple_dim))
+            tensors[f"{lp}.ple.value_proj.weight"] = _rn((h_dim, ple_dim))
+            tensors[f"{lp}.ple.norm_key.weight"] = np.zeros((hc_w,), dtype=np.float16)
+            tensors[f"{lp}.ple.norm_query.weight"] = np.zeros((hc_w,), dtype=np.float16)
+            tensors[f"{lp}.ple.norm_conv.weight"] = np.zeros((hc_w,), dtype=np.float16)
+            tensors[f"{lp}.ple.conv1d.weight"] = _rn((hc_w, 1, 4))
+            tensors[f"{lp}.ple.ple_embedding.layer_multipliers"] = np.array(
+                [0x517CC1B727220A95, 0x2545F4914F6CDD1D, 0x14057B7EF767814F], dtype=np.int64
+            )
+            tensors[f"{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"] = np.array([16, 16, 16, 16], dtype=np.int64)
+            tensors[f"{lp}.ple.ple_embedding.ngram_heads_offsets"] = np.array([0, 16, 32, 48], dtype=np.int64)
+            for p_i in range(2):
+                pq, ps, pb = _pack_mlx_g32((rng.standard_normal((32, ple_hdim)) * 0.05).astype(np.float32))
+                tensors[f"{lp}.ple.ple_embedding.ngram_embedding.shards.{p_i}.weight"] = pq
+                tensors[f"{lp}.ple.ple_embedding.ngram_embedding.shards.{p_i}.scales"] = ps
+                tensors[f"{lp}.ple.ple_embedding.ngram_embedding.shards.{p_i}.biases"] = pb
+
+        tensors[f"{lp}.mlp.gate.weight"] = _rn((num_e, h_dim))
+        tensors[f"{lp}.mlp.shared_expert_gate.weight"] = _rn((1, h_dim))
+        tensors[f"{lp}.mlp.shared_expert.gate_proj.weight"] = _rn((inter_dim, h_dim))
+        tensors[f"{lp}.mlp.shared_expert.up_proj.weight"] = _rn((inter_dim, h_dim))
+        tensors[f"{lp}.mlp.shared_expert.down_proj.weight"] = _rn((h_dim, inter_dim))
+
+        # 3D MLX switch_mlp with group_size=32 -> exercises Rust `py_repack_mlx_q4_switch_layer`!
+        for proj_n, shp in (
+            ("gate_proj", (num_e, inter_dim, h_dim)),
+            ("up_proj", (num_e, inter_dim, h_dim)),
+            ("down_proj", (num_e, h_dim, inter_dim)),
+        ):
+            sq, ss, sb = _pack_mlx_g32((rng.standard_normal(shp) * 0.04).astype(np.float32))
+            tensors[f"{lp}.mlp.switch_mlp.{proj_n}.weight"] = sq
+            tensors[f"{lp}.mlp.switch_mlp.{proj_n}.scales"] = ss
+            tensors[f"{lp}.mlp.switch_mlp.{proj_n}.biases"] = sb
+
+    # Full 4-stream `mtp.*` decoder block
+    tensors["mtp.pre_fc_norm_embedding.weight"] = np.zeros((h_dim,), dtype=np.float16)
+    tensors["mtp.pre_fc_norm_hidden.weight"] = np.zeros((hc_w,), dtype=np.float16)
+    tensors["mtp.fc_embedding.weight"] = _rn((h_dim, h_dim))
+    tensors["mtp.fc_hidden.weight"] = _rn((h_dim, h_dim))
+    tensors["mtp.hyper_connection_mixer.hc_norm.weight"] = np.full((hc_w,), 2.5, dtype=np.float16)  # >0.35 mean!
+    tensors["mtp.hyper_connection_mixer.input_mix_weight_down.weight"] = _rn((hc_low, hc_w))
+    tensors["mtp.hyper_connection_mixer.input_mix_weight_up.weight"] = _rn((hc_w, hc_low))
+    _add_hc("mtp.layers.0.attn_hyper_connection")
+    _add_hc("mtp.layers.0.mlp_hyper_connection")
+    tensors["mtp.layers.0.self_attn.q_proj.weight"] = _rn((8 * 128, h_dim))
+    tensors["mtp.layers.0.self_attn.k_proj.weight"] = _rn((2 * 64, h_dim))
+    tensors["mtp.layers.0.self_attn.v_proj.weight"] = _rn((2 * 64, h_dim))
+    tensors["mtp.layers.0.self_attn.o_proj.weight"] = _rn((h_dim, 8 * 64))
+    tensors["mtp.layers.0.self_attn.q_norm.weight"] = np.zeros((64,), dtype=np.float16)
+    tensors["mtp.layers.0.self_attn.k_norm.weight"] = np.zeros((64,), dtype=np.float16)
+    tensors["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"] = _rn(((2 + 1) * 64, h_dim))
+    tensors["mtp.layers.0.self_attn.indexer.q_layernorm.weight"] = np.zeros((64,), dtype=np.float16)
+    tensors["mtp.layers.0.self_attn.indexer.k_layernorm.weight"] = np.zeros((64,), dtype=np.float16)
+    tensors["mtp.layers.0.mlp.gate.weight"] = _rn((num_e, h_dim))
+    tensors["mtp.layers.0.mlp.shared_expert_gate.weight"] = _rn((1, h_dim))
+    tensors["mtp.layers.0.mlp.shared_expert.gate_proj.weight"] = _rn((inter_dim, h_dim))
+    tensors["mtp.layers.0.mlp.shared_expert.up_proj.weight"] = _rn((inter_dim, h_dim))
+    tensors["mtp.layers.0.mlp.shared_expert.down_proj.weight"] = _rn((h_dim, inter_dim))
+    tensors["mtp.layers.0.mlp.experts.gate_up_proj"] = _rn((num_e, 2 * inter_dim, h_dim))
+    tensors["mtp.layers.0.mlp.experts.down_proj"] = _rn((num_e, h_dim, inter_dim))
+
+    save_file(tensors, str(hf_dir / "model.safetensors"))
+    out_zmoe = tmp_path / "qwen38_out.zmoe"
+    manifest = convert_hf_checkpoint_to_zmoe(hf_dir, out_zmoe, hi_only=True)
+    assert manifest.has_ple_table is True
+    assert manifest.ple_format == "q4_g32"
+    assert manifest.has_native_mtp is True
+    assert (out_zmoe / "mtp_slab" / "experts_hi.bin").exists()
+
+    # Verify 4-bit dense trunk PrepackedInt4Weight storage
+    loaded_dense = load_dense_trunk(out_zmoe)
+    assert isinstance(loaded_dense["embed_tokens.weight"], PrepackedInt4Weight)
+    assert isinstance(loaded_dense["lm_head.weight"], PrepackedInt4Weight)
+    assert isinstance(loaded_dense["layers.0.mixer.in_proj.weight"], PrepackedInt4Weight)
+
+    for backend in ("mlx", "torch"):
+        if backend == "mlx" and not HAS_MLX:
+            continue
+        if backend == "torch" and not HAS_TORCH:
+            continue
+
+        # Cold-SSD Mode B (`hi_only=True`: exercises zero-copy `direct_arena` on MLX & `PyStageBankPacker` on Torch)
+        m_ssd = HybridMoEModel.from_zmoe(out_zmoe, cold_ssd=True, policy="auto", backend=backend)
+        assert m_ssd.is_mode_a is False
+        assert m_ssd.q38_ple_layer is not None
+        assert m_ssd.mtp_weights is not None and m_ssd.mtp_weights.kind == "qwen38_4stream"
+        if backend == "mlx":
+            assert m_ssd.pool.use_direct_arena is True
+            assert m_ssd.pool.stage_packer is None
+        else:
+            assert m_ssd.pool.stage_packer is not None
+
+        prompt = [4, 7, 11, 15, 4, 7, 11, 19, 23, 27]
+        eng_1tok = CascadedSpecEngine(m_ssd, max_draft_tokens=0)
+        res_1tok = eng_1tok.generate(prompt, max_new_tokens=10, use_radix_cache=False)
+
+        # Force NativeMTP drafting (`base_threshold=0.0`) to exercise multi-token Qwen38PLE + GDN + QSA rollback!
+        eng_spec = CascadedSpecEngine(
+            m_ssd,
+            max_draft_tokens=5,
+            max_mtp_draft_tokens=3,
+            enable_suffix_automaton=False,
+            confidence_gate=StaircaseConfidenceGate(base_threshold=0.0, step_slope=0.0),
+        )
+        res_spec = eng_spec.generate(prompt, max_new_tokens=10, use_radix_cache=False)
+        assert res_spec.mtp_drafted > 0
+        assert res_spec.output_tokens == res_1tok.output_tokens
+
     # Verify unknown tensor triggers 100% Tensor Accounting Ledger failure!
     tensors["model.layers.0.mystery_unaccounted.weight"] = np.ones((4, 4), dtype=np.float16)
     save_file(tensors, str(hf_dir / "model.safetensors"))
     with pytest.raises(ValueError, match="100% Tensor Accounting Ledger failure"):
         convert_hf_checkpoint_to_zmoe(hf_dir, tmp_path / "bad.zmoe")
+
+
+def test_gdn_sigmoid_output_gate_cross_backend() -> None:
+    """Verify Qwen3.8 `output_gate_type='sigmoid'` differs from `'silu'` and matches across MLX & PyTorch."""
+    rng = np.random.default_rng(123)
+    h, nh, dk, dv = 64, 4, 16, 16
+    qkv_d = 3 * nh * dk
+    in_w = (rng.standard_normal((qkv_d + nh * dv + 2 * nh, h)) * 0.1).astype(np.float16)
+    conv_w = (rng.standard_normal((qkv_d, 1, 4)) * 0.1).astype(np.float16)
+    out_n = np.ones((dv,), dtype=np.float16)
+    out_p = (rng.standard_normal((h, nh * dv)) * 0.1).astype(np.float16)
+    x_np = (rng.standard_normal((5, h)) * 0.2).astype(np.float16)
+
+    outs: dict[tuple[str, str], np.ndarray] = {}
+    for gate in ("silu", "sigmoid"):
+        for backend in ("mlx", "torch"):
+            if backend == "mlx" and not HAS_MLX:
+                continue
+            if backend == "torch" and not HAS_TORCH:
+                continue
+            m = GatedDeltaNetMixer(
+                hidden_dim=h,
+                num_heads=nh,
+                head_k_dim=dk,
+                head_v_dim=dv,
+                in_proj_w=in_w,
+                conv_w=conv_w,
+                out_norm_w=out_n,
+                out_proj_w=out_p,
+                output_gate_type=gate,
+                backend=backend,
+                device="cpu" if backend == "torch" else None,
+            )
+            if backend == "mlx":
+                import mlx.core as mx
+
+                y = m.forward(mx.array(x_np))
+                mx.eval(y)
+                outs[(gate, backend)] = np.array(y, dtype=np.float32)
+            else:
+                import torch
+
+                y = m.forward(torch.as_tensor(x_np))
+                outs[(gate, backend)] = y.detach().float().numpy()
+
+    for gate in ("silu", "sigmoid"):
+        if (gate, "mlx") in outs and (gate, "torch") in outs:
+            assert float(np.max(np.abs(outs[(gate, "mlx")] - outs[(gate, "torch")]))) < 5e-3
+    b0 = "torch" if ("silu", "torch") in outs else "mlx"
+    assert float(np.max(np.abs(outs[("silu", b0)] - outs[("sigmoid", b0)]))) > 1e-3
+
+
+def test_rss_engine_lossless_parity_and_lut_extract(tmp_path: Path) -> None:
+    """Verify `ResidentSubnetSpecEngine` matches 1-token greedy decoding and `_extract_hi2_from_hot4` LUT is exact."""
+    from zeromoe.runtime.expert_pool import _BYTE_Q4_TO_HI2_LUT
+    from zeromoe.speculate.rss_engine import ResidentSubnetSpecEngine
+
+    rng = np.random.default_rng(99)
+    q4 = rng.integers(0, 1 << 32, size=(32, 16), dtype=np.uint32)
+    pair = q4.reshape(32, 8, 2)
+    w0, w1 = pair[:, :, 0], pair[:, :, 1]
+    ref = np.zeros((32, 8), dtype=np.uint32)
+    for j in range(8):
+        ref |= (((w0 >> (4 * j + 2)) & 0x3) << (2 * j)).astype(np.uint32)
+        ref |= (((w1 >> (4 * j + 2)) & 0x3) << (16 + 2 * j)).astype(np.uint32)
+    raw = np.ascontiguousarray(q4).view(np.uint8).reshape(32, 32, 2)
+    got = (
+        np.ascontiguousarray(
+            _BYTE_Q4_TO_HI2_LUT[raw[:, :, 0]] | (_BYTE_Q4_TO_HI2_LUT[raw[:, :, 1]] << 4), dtype=np.uint8
+        )
+        .view(np.uint32)
+        .reshape(32, 8)
+    )
+    assert np.array_equal(ref, got)
+
+    slab_dir = tmp_path / "qwen4_rss.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+    backend = "mlx" if HAS_MLX else "torch"
+    model = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=8.0, policy="strict-int4", backend=backend)
+    prompt = [5, 12, 33, 41]
+    model.reset_cache()
+    lg, _ = model.forward_with_hidden(prompt, last_logits_only=True)
+    nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().cpu().numpy()))
+    ref_out = [nxt]
+    for _ in range(9):
+        lg = model.forward([nxt])
+        nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().cpu().numpy()))
+        ref_out.append(nxt)
+
+    eng = ResidentSubnetSpecEngine(model, draft_k=3, draft_mode="drop")
+    res = eng.generate(prompt, max_new_tokens=10)
+    assert res.output_tokens == ref_out

@@ -6,7 +6,13 @@ from typing import Any
 
 import numpy as np
 
-from zeromoe.blocks.mixers import MLXDenseLinear, preferred_torch_dtype
+from zeromoe.blocks.router_residual import (
+    FourStreamGatedResidual,
+    HyperConnectionResidual,
+    MoERouter,
+    SharedExpertFFN,
+)
+from zeromoe.checkpoints import UnpackedHiExpert, UnpackedHot4Expert
 from zeromoe.kernels import (
     HAS_MLX,
     HAS_TORCH,
@@ -15,201 +21,57 @@ from zeromoe.kernels import (
     Metal2Plus2LayerBank,
     build_metal_bank_from_numpy,
     get_uva_tensor_view,
+    metal_moe_2plus2_arena_forward,
     metal_moe_2plus2_forward,
 )
 from zeromoe.runtime.expert_pool import TIER_SSD_SENTINEL, TieredExpertPool
-from zeromoe.slab_format import UnpackedHiExpert, UnpackedHot4Expert
 
 if HAS_MLX:
     import mlx.core as mx
 
 if HAS_TORCH:
     import torch
-    import torch.nn.functional as F
+
+try:
+    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON
+except ImportError:  # pragma: no cover
+    HAS_FUSED_TRITON = False
+
+__all__ = [
+    "FourStreamGatedResidual",
+    "HyperConnectionResidual",
+    "MoERouter",
+    "SharedExpertFFN",
+    "TieredMoELayer",
+]
 
 
-class MoERouter:
-    """Universal top-k MoE router supporting `softmax` & `sigmoid` scoring, bias, and group-limited top-k."""
-
-    def __init__(
-        self,
-        weight: np.ndarray,
-        *,
-        top_k: int,
-        scoring: str = "softmax",
-        renormalize: bool = True,
-        routed_scaling_factor: float = 1.0,
-        score_bias: np.ndarray | None = None,
-        n_group: int = 1,
-        topk_group: int = 1,
-        backend: str = "mlx",
-        device: Any = None,
-    ) -> None:
-        if scoring not in ("softmax", "sigmoid"):
-            raise ValueError(f"Unsupported router scoring={scoring}")
-        self.num_experts, self.hidden_dim = weight.shape
-        self.top_k = int(top_k)
-        self.scoring = scoring
-        self.renormalize = renormalize
-        self.routed_scaling_factor = float(routed_scaling_factor)
-        self.n_group = int(n_group)
-        self.topk_group = int(topk_group)
-        self.backend = backend
-        self.device = device
-
-        if backend == "mlx":
-            self.wt = mx.array(weight.T.astype(np.float16))
-            self.bias = mx.array(score_bias.astype(np.float32)) if score_bias is not None else None
-        else:
-            dt = preferred_torch_dtype(device)
-            self.wt = torch.as_tensor(weight.T, device=device, dtype=dt)
-            self.bias = (
-                torch.as_tensor(score_bias.astype(np.float32), device=device) if score_bias is not None else None
-            )
-
-    def __call__(self, x: Any, *, resident_mask: Any | None = None) -> tuple[Any, Any]:
-        """Return `(topk_ids [M, top_k] int32, topk_weights [M, top_k] fp16)`."""
-        if self.backend == "mlx":
-            logits = mx.matmul(x, self.wt).astype(mx.float32)
-            probs = mx.softmax(logits, axis=-1) if self.scoring == "softmax" else mx.sigmoid(logits)
-            sel_scores = probs + self.bias[None, :] if self.bias is not None else probs
-
-            if self.n_group > 1 and self.topk_group < self.n_group:
-                m_tok = int(x.shape[0])
-                epg = self.num_experts // self.n_group
-                grp = sel_scores.reshape(m_tok, self.n_group, epg)
-                grp_max = mx.max(grp, axis=-1)
-                keep_g = mx.argpartition(-grp_max, self.topk_group - 1, axis=-1)[:, : self.topk_group]
-                g_idx = mx.arange(self.n_group)[None, :, None]
-                keep_mask = mx.any(g_idx == keep_g[:, None, :], axis=-1)
-                sel_scores = mx.where(keep_mask[:, :, None], grp, mx.array(-1e9, dtype=mx.float32)).reshape(
-                    m_tok, self.num_experts
-                )
-
-            if resident_mask is not None and self.num_experts > self.top_k + 2:
-                # SpecMoE Cache-Aware Top-M Routing: true top-2 preserved unconditionally;
-                # inside the top-(3 * top_k) candidate window, resident Hot/Warm experts win tail slots.
-                cand_m = min(self.num_experts, max(self.top_k + 4, self.top_k * 3))
-                top_j = min(2, self.top_k)
-                j_vals = mx.sort(sel_scores, axis=-1)[:, -top_j : -top_j + 1]
-                m_vals = mx.sort(sel_scores, axis=-1)[:, -cand_m : -cand_m + 1]
-                in_top_j = sel_scores >= j_vals
-                in_cand = sel_scores >= m_vals
-                boost = mx.where(in_top_j, 2.0, mx.where(in_cand & resident_mask[None, :], 1.0, 0.0))
-                eff_scores = sel_scores + boost
-                topk_ids = mx.argpartition(-eff_scores, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
-            else:
-                topk_ids = mx.argpartition(-sel_scores, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
-
-            topk_w = mx.take_along_axis(probs, topk_ids, axis=-1)
-            if self.renormalize:
-                topk_w = topk_w / (mx.sum(topk_w, axis=-1, keepdims=True) + 1e-9)
-            if self.routed_scaling_factor != 1.0:
-                topk_w = topk_w * self.routed_scaling_factor
-            return topk_ids, topk_w.astype(x.dtype)
-
-        # PyTorch backend
-        logits = (x @ self.wt).to(torch.float32)
-        probs = torch.softmax(logits, dim=-1) if self.scoring == "softmax" else torch.sigmoid(logits)
-        sel_scores = probs + self.bias[None, :] if self.bias is not None else probs
-
-        if self.n_group > 1 and self.topk_group < self.n_group:
-            m_tok = int(x.shape[0])
-            epg = self.num_experts // self.n_group
-            grp = sel_scores.reshape(m_tok, self.n_group, epg)
-            grp_max = grp.max(dim=-1).values
-            keep_g = torch.topk(grp_max, k=self.topk_group, dim=-1).indices
-            mask = torch.zeros_like(grp_max, dtype=torch.bool)
-            mask.scatter_(1, keep_g, True)
-            sel_scores = grp.masked_fill(~mask.unsqueeze(-1), -1e9).reshape(m_tok, self.num_experts)
-
-        if resident_mask is not None and self.num_experts > self.top_k + 2:
-            cand_m = min(self.num_experts, max(self.top_k + 4, self.top_k * 3))
-            top_j = min(2, self.top_k)
-            cand_vals, _ = torch.topk(sel_scores, k=cand_m, dim=-1)
-            j_thresh = cand_vals[:, top_j - 1 : top_j]
-            m_thresh = cand_vals[:, cand_m - 1 : cand_m]
-            in_top_j = sel_scores >= j_thresh
-            in_cand = sel_scores >= m_thresh
-            eff_scores = sel_scores + torch.where(
-                in_top_j,
-                2.0,
-                torch.where(in_cand & resident_mask[None, :], 1.0, 0.0),
-            )
-            topk_ids = torch.topk(eff_scores, k=self.top_k, dim=-1).indices.to(torch.int32)
-        else:
-            topk_ids = torch.topk(sel_scores, k=self.top_k, dim=-1).indices.to(torch.int32)
-
-        topk_w = torch.gather(probs, dim=-1, index=topk_ids.to(torch.int64))
-        if self.renormalize:
-            topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-9)
-        if self.routed_scaling_factor != 1.0:
-            topk_w = topk_w * self.routed_scaling_factor
-        return topk_ids, topk_w.to(x.dtype)
+def _next_stage_bucket(n_items: int, cap: int) -> int:
+    b = 4
+    while b < n_items and b < cap:
+        b *= 2
+    return min(b, cap)
 
 
-class SharedExpertFFN:
-    """Always-active resident SwiGLU Shared Expert (`Qwen3.6`, `Qwen3.8-Flash-Next`, `Qwen4`)."""
-
-    def __init__(
-        self,
-        w13: np.ndarray,
-        w2: np.ndarray,
-        *,
-        gate_w: np.ndarray | None = None,
-        backend: str = "mlx",
-        device: Any = None,
-    ) -> None:
-        self.inter_dim = w13.shape[0] // 2
-        self.backend = backend
-        if backend == "mlx":
-            self.w13_lin = MLXDenseLinear(w13)
-            self.w2_lin = MLXDenseLinear(w2)
-            self.gate_wt = mx.array(gate_w.T.astype(np.float16)) if gate_w is not None else None
-        else:
-            dt = preferred_torch_dtype(device)
-            self.w13_t = torch.as_tensor(w13.T, device=device, dtype=dt)
-            self.w2_t = torch.as_tensor(w2.T, device=device, dtype=dt)
-            self.gate_wt = torch.as_tensor(gate_w.T, device=device, dtype=dt) if gate_w is not None else None
-
-    def __call__(self, x: Any) -> Any:
-        if self.backend == "mlx":
-            gu = self.w13_lin(x)
-            g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
-            out = self.w2_lin((g * mx.sigmoid(g)) * u)
-            if self.gate_wt is not None:
-                out = out * mx.sigmoid(mx.matmul(x, self.gate_wt))
-            return out
-        gu = x @ self.w13_t
-        g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
-        act_f32 = F.silu(g.to(torch.float32)) * u.to(torch.float32)
-        if x.dtype == torch.float16:
-            act_f32 = act_f32.clamp(-65000.0, 65000.0)
-        out = act_f32.to(x.dtype) @ self.w2_t
-        if self.gate_wt is not None:
-            out = out * torch.sigmoid(x @ self.gate_wt)
-        return out
+_STATIC_STAGE_META_MLX: dict[tuple[int, int, int], tuple[Any, ...]] = {}
 
 
-class HyperConnectionResidual:
-    """Optional `B`-branch gated residual stream (`Qwen3.8-Flash-Next` / `Qwen4` 4-branch hyper-connections).
-
-    When `alpha_w` is `None`, acts as a zero-overhead standard identity residual `x + sublayer_out`.
-    """
-
-    def __init__(self, alpha_w: np.ndarray | None = None, *, backend: str = "mlx", device: Any = None) -> None:
-        self.backend = backend
-        if alpha_w is None:
-            self.scale = None
-        elif backend == "mlx":
-            self.scale = mx.array(alpha_w.astype(np.float16))
-        else:
-            self.scale = torch.as_tensor(alpha_w, device=device, dtype=preferred_torch_dtype(device))
-
-    def apply(self, residual: Any, sublayer_out: Any) -> Any:
-        if self.scale is None:
-            return residual + sublayer_out
-        return residual + sublayer_out * self.scale
+def _get_static_stage_meta_mlx(n_pad: int, k: int, n: int) -> tuple[Any, ...]:
+    key = (n_pad, k, n)
+    cached = _STATIC_STAGE_META_MLX.get(key)
+    if cached is None:
+        is_hot = mx.zeros((n_pad,), dtype=mx.uint32)
+        slot_lut = mx.arange(n_pad, dtype=mx.uint32)
+        hw13 = mx.zeros((1, 2 * n, k // 8), dtype=mx.uint32)
+        hs13 = mx.zeros((1, 2 * n, k // 64), dtype=mx.float16)
+        hz13 = mx.zeros((1, 2 * n, k // 64), dtype=mx.float16)
+        hw2 = mx.zeros((1, k, n // 8), dtype=mx.uint32)
+        hs2 = mx.zeros((1, k, n // 64), dtype=mx.float16)
+        hz2 = mx.zeros((1, k, n // 64), dtype=mx.float16)
+        mx.eval(is_hot, slot_lut, hw13, hs13, hz13, hw2, hs2, hz2)
+        cached = (is_hot, slot_lut, hw13, hs13, hz13, hw2, hs2, hz2)
+        _STATIC_STAGE_META_MLX[key] = cached
+    return cached
 
 
 class TieredMoELayer:
@@ -226,6 +88,7 @@ class TieredMoELayer:
         device: Any = None,
         use_cuda_uva_for_warm: bool = False,
         cuda_runner: CudaTwoStreamMoERunner | None = None,
+        direct_arena_mx: Any = None,
     ) -> None:
         self.layer_idx = int(layer_idx)
         self.router = router
@@ -242,6 +105,13 @@ class TieredMoELayer:
         self.metal_bank: Metal2Plus2LayerBank | None = None
         self.cuda_bank: Cuda2Plus2LayerBank | None = None
         self._resident_mask_dev: Any = None
+        self._direct_arena_mx: Any = direct_arena_mx
+        if self._direct_arena_mx is None and backend == "mlx" and HAS_MLX and getattr(pool, "use_direct_arena", False):
+            shared_ar = getattr(pool, "_mlx_direct_arena_array", None)
+            if shared_ar is None:
+                shared_ar = mx.from_dlpack(pool.direct_arena_u32_view)
+                pool._mlx_direct_arena_array = shared_ar  # type: ignore[attr-defined]
+            self._direct_arena_mx = shared_ar
         self.cuda_runner = cuda_runner
         if backend == "torch" and self.cuda_runner is None:
             self.cuda_runner = CudaTwoStreamMoERunner(device=device)
@@ -303,7 +173,6 @@ class TieredMoELayer:
             self._resident_mask_dev = mx.array(tmap_np != TIER_SSD_SENTINEL)
             return
 
-        # PyTorch / CUDA backend
         dev = self.device
 
         def _th_stk(items: list[Any], idx: int, shape: tuple[int, ...], dt: Any, *, uva: bool = False) -> Any:
@@ -324,7 +193,6 @@ class TieredMoELayer:
             and self.cuda_bank.hot_w13.shape[0] == max(1, len(hot_items))
             and self.cuda_bank.cold_w13.shape[0] == max(1, len(cold_items))
         ):
-            # In-place update preserves CUDAGraph pointer addresses when hot/cold caps match!
             self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, dtype=torch.int32))
             if hot_items:
                 self.cuda_bank.hot_w13.copy_(_th_stk(hot_items, 0, (2 * n, k // 8), torch.int32))
@@ -358,12 +226,35 @@ class TieredMoELayer:
         self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
 
     def apply_warm_slot_updates(self, swapped_slots: list[tuple[int, UnpackedHiExpert]]) -> None:
-        """In-place update of promoted `Tier 1 Warm-2bit` slots (zero reallocation, UVA/HBM & CUDAGraph safe)."""
+        """In-place update of promoted `Tier 1 Warm-2bit` slots."""
         if not swapped_slots:
             return
         tmap_np = self.pool.tier_map[self.layer_idx]
         if self.backend == "mlx":
-            self.sync_resident_device_bank()
+            assert self.metal_bank is not None
+            for w_slot, ce in swapped_slots:
+                self.metal_bank.cold_w13[w_slot] = mx.array(ce.w13_q_hi)
+                self.metal_bank.cold_s13[w_slot] = mx.array(ce.w13_scale)
+                self.metal_bank.cold_z13[w_slot] = mx.array(ce.w13_zero)
+                self.metal_bank.cold_w2[w_slot] = mx.array(ce.w2_q_hi)
+                self.metal_bank.cold_s2[w_slot] = mx.array(ce.w2_scale)
+                self.metal_bank.cold_z2[w_slot] = mx.array(ce.w2_zero)
+            is_hot_lut = (tmap_np >= 0).astype(np.uint32)
+            slot_lut = np.where(tmap_np >= 0, tmap_np, np.where(tmap_np <= -2, -(tmap_np + 2), 0)).astype(np.uint32)
+            self.metal_bank.is_hot_lut = mx.array(is_hot_lut)
+            self.metal_bank.slot_lut = mx.array(slot_lut)
+            self._resident_mask_dev = mx.array(tmap_np != TIER_SSD_SENTINEL)
+            mx.eval(
+                self.metal_bank.cold_w13,
+                self.metal_bank.cold_s13,
+                self.metal_bank.cold_z13,
+                self.metal_bank.cold_w2,
+                self.metal_bank.cold_s2,
+                self.metal_bank.cold_z2,
+                self.metal_bank.is_hot_lut,
+                self.metal_bank.slot_lut,
+                self._resident_mask_dev,
+            )
             return
 
         assert self.cuda_bank is not None
@@ -376,6 +267,44 @@ class TieredMoELayer:
             self.cuda_bank.cold_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
             self.cuda_bank.cold_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
         self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
+        self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+
+    def apply_hot_warm_swaps(
+        self,
+        deltas: list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]],
+    ) -> None:
+        """Patch swapped Hot-4bit / Warm-2bit slots in-place without reallocating VRAM or breaking CUDAGraphs."""
+        if not deltas:
+            return
+        tmap_np = self.pool.tier_map[self.layer_idx]
+        if self.backend == "mlx":
+            self.sync_resident_device_bank()
+            return
+        assert self.cuda_bank is not None
+        dev = self.device
+        for hot_slot, he, w_slot, ce in deltas:
+            self.cuda_bank.hot_w13[hot_slot].copy_(torch.from_numpy(he.w13_q4.view(np.int32)), non_blocking=True)
+            self.cuda_bank.hot_s13[hot_slot].copy_(torch.from_numpy(he.w13_scale), non_blocking=True)
+            self.cuda_bank.hot_z13[hot_slot].copy_(torch.from_numpy(he.w13_zero), non_blocking=True)
+            self.cuda_bank.hot_w2[hot_slot].copy_(torch.from_numpy(he.w2_q4.view(np.int32)), non_blocking=True)
+            self.cuda_bank.hot_s2[hot_slot].copy_(torch.from_numpy(he.w2_scale), non_blocking=True)
+            self.cuda_bank.hot_z2[hot_slot].copy_(torch.from_numpy(he.w2_zero), non_blocking=True)
+            if w_slot is not None and ce is not None:
+                c_w13 = getattr(self.cuda_bank.cold_w13, "_zmoe_host", self.cuda_bank.cold_w13)
+                c_s13 = getattr(self.cuda_bank.cold_s13, "_zmoe_host", self.cuda_bank.cold_s13)
+                c_z13 = getattr(self.cuda_bank.cold_z13, "_zmoe_host", self.cuda_bank.cold_z13)
+                c_w2 = getattr(self.cuda_bank.cold_w2, "_zmoe_host", self.cuda_bank.cold_w2)
+                c_s2 = getattr(self.cuda_bank.cold_s2, "_zmoe_host", self.cuda_bank.cold_s2)
+                c_z2 = getattr(self.cuda_bank.cold_z2, "_zmoe_host", self.cuda_bank.cold_z2)
+                c_w13[w_slot].copy_(torch.from_numpy(ce.w13_q_hi.view(np.int32)))
+                c_s13[w_slot].copy_(torch.from_numpy(ce.w13_scale))
+                c_z13[w_slot].copy_(torch.from_numpy(ce.w13_zero))
+                c_w2[w_slot].copy_(torch.from_numpy(ce.w2_q_hi.view(np.int32)))
+                c_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
+                c_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
+        self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
+        if self.cuda_bank.cache_map is not None:
+            self.cuda_bank.cache_map.fill_(-1)
         self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
 
     def predict_expert_ids(self, normed_x: Any) -> list[int]:
@@ -392,6 +321,7 @@ class TieredMoELayer:
         *,
         next_pred_ids_dev: Any | None = None,
         next_layer_idx: int | None = None,
+        stage_override: tuple[Any, ...] | None = None,
     ) -> Any:
         use_cache_route = (not self.is_mode_a) and (self.pool.policy == "turbo")
         topk_ids, topk_weights = self.router(
@@ -399,14 +329,43 @@ class TieredMoELayer:
             resident_mask=self._resident_mask_dev if use_cache_route else None,
         )
 
-        if self.is_mode_a:
-            # Mode A Fast Path: 100% resident in HBM + Warm UVA -> ZERO host syncs, FULL CUDA Graph / Metal ready!
+        is_rss_draft = self.router.draft_mask is not None
+        if (
+            self.is_mode_a
+            and (not is_rss_draft)
+            and int(x.shape[0]) > 16
+            and self.pool.hot_cap > 0
+            and self.pool.warm_cap > 0
+        ):
+            eids_list = (
+                np.array(topk_ids, dtype=np.int32).reshape(-1).tolist()
+                if self.backend == "mlx"
+                else topk_ids.detach().cpu().numpy().reshape(-1).tolist()
+            )
+            self.pool.lfu.record_layer(self.layer_idx, eids_list)
+        if self.is_mode_a or is_rss_draft:
             if self.backend == "mlx":
                 assert self.metal_bank is not None
                 routed_out = metal_moe_2plus2_forward(x, topk_ids, topk_weights, self.metal_bank)
             else:
                 assert self.cuda_bank is not None and self.cuda_runner is not None
-                routed_out = self.cuda_runner.forward(x, topk_ids, topk_weights, self.cuda_bank)
+                skip_cold = is_rss_draft and self.use_cuda_uva_for_warm
+                routed_out = self.cuda_runner.forward(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    self.cuda_bank,
+                    skip_cold=skip_cold,
+                    stage_override=stage_override,
+                )
+        elif self.backend == "mlx" and self._direct_arena_mx is not None:
+            return self._forward_mode_b_mlx_direct_arena(
+                x,
+                topk_ids,
+                topk_weights,
+                next_pred_ids_dev=next_pred_ids_dev,
+                next_layer_idx=next_layer_idx,
+            )
         else:
             routed_out = self._forward_mode_b_with_nvme_stage(
                 x,
@@ -417,8 +376,58 @@ class TieredMoELayer:
             )
 
         if self.shared_expert is not None:
-            routed_out = routed_out + self.shared_expert(x)
+            if HAS_FUSED_TRITON and self.backend == "torch" and x.is_cuda:
+                routed_out = self.shared_expert.forward_and_add_cuda(x, routed_out)
+            else:
+                routed_out = routed_out + self.shared_expert(x)
         return routed_out
+
+    def _forward_mode_b_mlx_direct_arena(
+        self,
+        x: Any,
+        topk_ids: Any,
+        topk_weights: Any,
+        *,
+        next_pred_ids_dev: Any | None = None,
+        next_layer_idx: int | None = None,
+    ) -> Any:
+        """Zero-copy Apple Metal Mode B: overlap `Layer l` GPU MoE + `Layer l+1` Mixer behind `l+1` NVMe DMA."""
+        assert self.metal_bank is not None and self._direct_arena_mx is not None
+        if next_pred_ids_dev is not None and next_layer_idx is not None:
+            mx.eval(topk_ids, topk_weights, next_pred_ids_dev)
+            pred_eids = np.array(next_pred_ids_dev, dtype=np.int32).reshape(-1).tolist()
+        else:
+            mx.eval(topk_ids, topk_weights)
+            pred_eids = None
+        shared_out = None
+        if self.shared_expert is not None:
+            shared_out = self.shared_expert(x)
+            mx.async_eval(shared_out)
+        ids_np = np.array(topk_ids, dtype=np.int32)
+        w_np = np.array(topk_weights, dtype=np.float32)
+        enc_ids_np, res_w_np = self.pool.resolve_step_experts_direct_arena(self.layer_idx, ids_np, w_np)
+        if pred_eids is not None and next_layer_idx is not None:
+            self.pool.submit_direct_prefetch(next_layer_idx, pred_eids)
+        m_tok = int(x.shape[0])
+        stride_u32 = self.pool.direct_arena_stride_u32
+        if m_tok <= 512:
+            routed_out = metal_moe_2plus2_arena_forward(
+                x, enc_ids_np, res_w_np, self.metal_bank, self._direct_arena_mx, stride_u32
+            )
+        else:
+            parts = [
+                metal_moe_2plus2_arena_forward(
+                    x[s : s + 512],
+                    enc_ids_np[s : s + 512],
+                    res_w_np[s : s + 512],
+                    self.metal_bank,
+                    self._direct_arena_mx,
+                    stride_u32,
+                )
+                for s in range(0, m_tok, 512)
+            ]
+            routed_out = mx.concatenate(parts, axis=0)
+        return (routed_out + shared_out) if shared_out is not None else routed_out
 
     def _forward_mode_b_with_nvme_stage(
         self,
@@ -430,9 +439,22 @@ class TieredMoELayer:
         next_layer_idx: int | None = None,
     ) -> Any:
         """Mode B: resolve resident hits + batch-pread `Tier 2` NVMe SSD misses via Rust `TieredExpertPool`."""
+        m_tok = int(x.shape[0])
+        max_chunk = max(1, self.pool.stage_cap // max(1, int(topk_ids.shape[1])))
+        if m_tok > max_chunk:
+            parts = [
+                self._forward_mode_b_with_nvme_stage(
+                    x[s : s + max_chunk],
+                    topk_ids[s : s + max_chunk],
+                    topk_weights[s : s + max_chunk],
+                    next_pred_ids_dev=next_pred_ids_dev if s == 0 else None,
+                    next_layer_idx=next_layer_idx if s == 0 else None,
+                )
+                for s in range(0, m_tok, max_chunk)
+            ]
+            return mx.concatenate(parts, axis=0) if self.backend == "mlx" else torch.cat(parts, dim=0)
         if self.backend == "mlx":
             if next_pred_ids_dev is not None and next_layer_idx is not None:
-                # Single fused GPU barrier for BOTH layer l router AND layer l+1 lookahead (halves Metal stalls!)
                 mx.eval(topk_ids, topk_weights, next_pred_ids_dev)
                 pred_eids = np.array(next_pred_ids_dev, dtype=np.int32).reshape(-1).tolist()
                 self.pool.prefetch_layer_hints(next_layer_idx, pred_eids)
@@ -447,10 +469,117 @@ class TieredMoELayer:
             ids_np = topk_ids.detach().cpu().numpy().astype(np.int32)
             w_np = topk_weights.detach().float().cpu().numpy()
 
+        if self.pool.stage_packer is not None and self.pool.policy != "strict-int4":
+            res_ids, res_w, staged_eids = self.pool.resolve_step_experts_packed(self.layer_idx, ids_np, w_np)
+            tmap_np = self.pool.tier_map[self.layer_idx]
+            is_ssd_lut = tmap_np == TIER_SSD_SENTINEL
+            stage_lut = np.full((self.num_experts,), -1, dtype=np.int32)
+            if staged_eids:
+                stage_lut[np.asarray(staged_eids, dtype=np.int32)] = np.arange(len(staged_eids), dtype=np.int32)
+
+            valid = res_ids >= 0
+            clipped = np.clip(res_ids, 0, self.num_experts - 1)
+            ssd_mask = valid & is_ssd_lut[clipped]
+            resident_ids = np.where(ssd_mask, -1, res_ids)
+            stage_local_ids = np.where(ssd_mask, stage_lut[clipped], -1)
+
+            k, n = self.hidden_dim, self.inter_dim
+            if self.backend == "mlx":
+                assert self.metal_bank is not None
+                out = mx.zeros_like(x)
+                w_mx = mx.array(res_w.astype(np.float16))
+                if np.any(resident_ids >= 0):
+                    out = out + metal_moe_2plus2_forward(x, mx.array(resident_ids), w_mx, self.metal_bank)
+                if staged_eids:
+                    n_pad = _next_stage_bucket(len(staged_eids), self.pool.stage_cap)
+                    is_hot_m, slot_m, hw13, hs13, hz13, hw2, hs2, hz2 = _get_static_stage_meta_mlx(n_pad, k, n)
+                    assert (
+                        self.pool.stage_w13_q is not None
+                        and self.pool.stage_w13_s is not None
+                        and self.pool.stage_w13_z is not None
+                        and self.pool.stage_w2_q is not None
+                        and self.pool.stage_w2_s is not None
+                        and self.pool.stage_w2_z is not None
+                    )
+                    stage_bank = Metal2Plus2LayerBank(
+                        is_hot_lut=is_hot_m,
+                        slot_lut=slot_m,
+                        hot_w13=hw13,
+                        hot_s13=hs13,
+                        hot_z13=hz13,
+                        hot_w2=hw2,
+                        hot_s2=hs2,
+                        hot_z2=hz2,
+                        cold_w13=mx.array(self.pool.stage_w13_q[:n_pad]),
+                        cold_s13=mx.array(self.pool.stage_w13_s[:n_pad]),
+                        cold_z13=mx.array(self.pool.stage_w13_z[:n_pad]),
+                        cold_w2=mx.array(self.pool.stage_w2_q[:n_pad]),
+                        cold_s2=mx.array(self.pool.stage_w2_s[:n_pad]),
+                        cold_z2=mx.array(self.pool.stage_w2_z[:n_pad]),
+                        hidden_dim=k,
+                        inter_dim=n,
+                    )
+                    out = out + metal_moe_2plus2_forward(x, mx.array(stage_local_ids), w_mx, stage_bank)
+                return out
+
+            assert self.cuda_bank is not None and self.cuda_runner is not None
+            dev = self.device
+            out = torch.zeros_like(x)
+            w_th = torch.as_tensor(res_w, device=dev, dtype=x.dtype)
+            if np.any(resident_ids >= 0):
+                out = out + self.cuda_runner.forward(
+                    x,
+                    torch.as_tensor(resident_ids, device=dev, dtype=torch.int32),
+                    w_th,
+                    self.cuda_bank,
+                )
+            if staged_eids:
+                n_st = len(staged_eids)
+                assert (
+                    self.pool.stage_w13_q is not None
+                    and self.pool.stage_w13_s is not None
+                    and self.pool.stage_w13_z is not None
+                    and self.pool.stage_w2_q is not None
+                    and self.pool.stage_w2_s is not None
+                    and self.pool.stage_w2_z is not None
+                )
+                s_tmap = -(np.arange(n_st, dtype=np.int32) + 2)
+                dummy_h13 = torch.empty((1, 2 * n, k // 8), device=dev, dtype=torch.int32)
+                dummy_hs13 = torch.empty((1, 2 * n, k // 64), device=dev, dtype=torch.float16)
+                dummy_h2 = torch.empty((1, k, n // 8), device=dev, dtype=torch.int32)
+                dummy_hs2 = torch.empty((1, k, n // 64), device=dev, dtype=torch.float16)
+                stage_cbank = Cuda2Plus2LayerBank(
+                    tier_map=torch.as_tensor(s_tmap, device=dev, dtype=torch.int32),
+                    hot_w13=dummy_h13,
+                    hot_s13=dummy_hs13,
+                    hot_z13=dummy_hs13,
+                    hot_w2=dummy_h2,
+                    hot_s2=dummy_hs2,
+                    hot_z2=dummy_hs2,
+                    cold_w13=torch.as_tensor(
+                        self.pool.stage_w13_q[:n_st].view(np.int32), device=dev, dtype=torch.int32
+                    ),
+                    cold_s13=torch.as_tensor(self.pool.stage_w13_s[:n_st], device=dev, dtype=torch.float16),
+                    cold_z13=torch.as_tensor(self.pool.stage_w13_z[:n_st], device=dev, dtype=torch.float16),
+                    cold_w2=torch.as_tensor(self.pool.stage_w2_q[:n_st].view(np.int32), device=dev, dtype=torch.int32),
+                    cold_s2=torch.as_tensor(self.pool.stage_w2_s[:n_st], device=dev, dtype=torch.float16),
+                    cold_z2=torch.as_tensor(self.pool.stage_w2_z[:n_st], device=dev, dtype=torch.float16),
+                    hidden_dim=k,
+                    inter_dim=n,
+                    has_hot=False,
+                    has_cold=True,
+                )
+                out = out + self.cuda_runner.forward(
+                    x,
+                    torch.as_tensor(stage_local_ids, device=dev, dtype=torch.int32),
+                    w_th,
+                    stage_cbank,
+                )
+            return out
+
         res_ids, res_w, staged = self.pool.resolve_step_experts(self.layer_idx, ids_np, w_np)
         tmap_np = self.pool.tier_map[self.layer_idx]
 
-        # Vectorized split into resident slots vs staged SSD slots (`-1` sentinel masks out the other partition!)
         staged_eids = sorted(staged.keys())
         is_ssd_lut = tmap_np == TIER_SSD_SENTINEL
         stage_lut = np.full((self.num_experts,), -1, dtype=np.int32)
@@ -496,7 +625,6 @@ class TieredMoELayer:
                 )
             return out
 
-        # PyTorch / CUDA Mode B
         assert self.cuda_bank is not None and self.cuda_runner is not None
         dev = self.device
         out = torch.zeros_like(x)

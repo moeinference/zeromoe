@@ -208,3 +208,100 @@ def test_cuda_or_cpu_2plus2_reference_and_triton_runner() -> None:
     err = float(np.max(np.abs(y_out.float().cpu().numpy() - ref_np)))
     assert err < 1.5e-2
     _ = reference_2plus2_moe_pytorch
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="Requires Apple Silicon MLX Metal")
+def test_apple_metal_direct_arena_zero_copy_mode_b_parity(tmp_path) -> None:
+    import json
+
+    import mlx.core as mx
+    from safetensors.numpy import save_file
+
+    from zeromoe.blocks import MoERouter, SharedExpertFFN, TieredMoELayer
+    from zeromoe.checkpoints import convert_hf_checkpoint_to_zmoe
+    from zeromoe.runtime.expert_pool import TieredExpertPool
+
+    hf_dir = tmp_path / "hf_tiny"
+    hf_dir.mkdir()
+    k_dim, n_dim, num_e, top_k = 128, 64, 12, 4
+    (hf_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "num_hidden_layers": 1,
+                "num_experts": num_e,
+                "num_experts_per_tok": top_k,
+                "hidden_size": k_dim,
+                "moe_intermediate_size": n_dim,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(2026)
+    tensors: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": (rng.standard_normal((64, k_dim)) * 0.05).astype(np.float16),
+        "model.norm.weight": np.ones((k_dim,), dtype=np.float16),
+        "lm_head.weight": (rng.standard_normal((64, k_dim)) * 0.05).astype(np.float16),
+        "model.layers.0.input_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+        "model.layers.0.post_attention_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+        "model.layers.0.self_attn.q_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+        "model.layers.0.self_attn.k_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+        "model.layers.0.self_attn.v_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+        "model.layers.0.self_attn.o_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+        "model.layers.0.mlp.gate.weight": (rng.standard_normal((num_e, k_dim)) * 0.2).astype(np.float16),
+    }
+    for e in range(num_e):
+        p = f"model.layers.0.mlp.experts.{e}."
+        tensors[p + "gate_proj.weight"] = (rng.standard_normal((n_dim, k_dim)) * 0.08).astype(np.float16)
+        tensors[p + "up_proj.weight"] = (rng.standard_normal((n_dim, k_dim)) * 0.08).astype(np.float16)
+        tensors[p + "down_proj.weight"] = (rng.standard_normal((k_dim, n_dim)) * 0.08).astype(np.float16)
+    save_file(tensors, str(hf_dir / "model.safetensors"))
+
+    slab_dir = tmp_path / "tiny.zmoe"
+    convert_hf_checkpoint_to_zmoe(hf_dir, slab_dir)
+
+    router_w = tensors["model.layers.0.mlp.gate.weight"].astype(np.float32)
+    sh_w13 = (rng.standard_normal((2 * n_dim, k_dim)) * 0.05).astype(np.float16)
+    sh_w2 = (rng.standard_normal((k_dim, n_dim)) * 0.05).astype(np.float16)
+
+    pool_ref = TieredExpertPool(
+        slab_dir, hot_slots_per_layer=2, warm_slots_per_layer=3, use_direct_arena=False, nocache_ssd=True
+    )
+    pool_dir = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=2,
+        warm_slots_per_layer=3,
+        use_direct_arena=True,
+        direct_arena_slots=32,
+        nocache_ssd=True,
+    )
+    layer_ref = TieredMoELayer(
+        layer_idx=0,
+        router=MoERouter(router_w, top_k=top_k, backend="mlx"),
+        pool=pool_ref,
+        shared_expert=SharedExpertFFN(sh_w13, sh_w2, backend="mlx"),
+        backend="mlx",
+    )
+    layer_dir = TieredMoELayer(
+        layer_idx=0,
+        router=MoERouter(router_w, top_k=top_k, backend="mlx"),
+        pool=pool_dir,
+        shared_expert=SharedExpertFFN(sh_w13, sh_w2, backend="mlx"),
+        backend="mlx",
+    )
+
+    for m_tok in (1, 4, 32):
+        x_np = (rng.standard_normal((m_tok, k_dim)) * 0.5).astype(np.float16)
+        x_mx = mx.array(x_np)
+        y_ref = layer_ref.forward(x_mx)
+        y_dir = layer_dir.forward(x_mx)
+        mx.eval(y_ref, y_dir)
+        max_diff = float(np.max(np.abs(np.array(y_ref, dtype=np.float32) - np.array(y_dir, dtype=np.float32))))
+        assert max_diff < 1e-2, f"Direct arena mismatch for M={m_tok}: {max_diff}"
+
+    # Verify repeat execution hits the zero-copy direct_arena LRU with 0 extra NVMe bytes read!
+    bytes_before = pool_dir.telemetry.nvme_bytes_read
+    y_cached = layer_dir.forward(x_mx)
+    mx.eval(y_cached)
+    assert pool_dir.telemetry.nvme_bytes_read == bytes_before
+

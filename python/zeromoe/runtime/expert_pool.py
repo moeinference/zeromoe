@@ -6,10 +6,18 @@ import ctypes
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from zeromoe._rs import PyAlignedArena, PyAsyncSlabPrefetcher, PyNvmeSlabReader, PyOnlineLfuTracker
+from zeromoe._rs import (
+    PyAlignedArena,
+    PyAsyncSlabPrefetcher,
+    PyDirectArenaPrefetcher,
+    PyNvmeSlabReader,
+    PyOnlineLfuTracker,
+    PyStageBankPacker,
+)
 from zeromoe.slab_format import (
     ExpertRecordLayout,
     UnpackedHiExpert,
@@ -59,6 +67,8 @@ class TieredExpertPool:
         nocache_ssd: bool = False,
         lfu_decay_interval: int = 256,
         defer_warm_load: bool = False,
+        use_direct_arena: bool = False,
+        direct_arena_slots: int | None = None,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
@@ -80,24 +90,33 @@ class TieredExpertPool:
             policy == "auto" and self.num_experts < 128 and warm_slots_per_layer == 0
         )
 
+        self.use_direct_arena = bool(use_direct_arena and policy != "strict-int4")
+
         # Within the requested warm_slots_per_layer budget, carve out up to 8 dynamic LRU slots per layer
-        # for recently fetched SSD experts so total RSS never exceeds the declared budget!
+        # for recently fetched SSD experts unless unified zero-copy direct_arena is active (where hi_arena itself
+        # acts as a 640+ slot cross-layer zero-copy LRU cache, giving 100% of warm_slots_per_layer to resident RAM!).
         raw_warm = max(0, warm_slots_per_layer)
         self.ssd_lru_cap = (
-            min(8, raw_warm // 8) if (raw_warm >= 32 and (hot_slots_per_layer + raw_warm) < self.num_experts) else 0
+            0
+            if self.use_direct_arena
+            else (
+                min(8, raw_warm // 8)
+                if (raw_warm >= 32 and (hot_slots_per_layer + raw_warm) < self.num_experts)
+                else 0
+            )
         )
         adj_warm = raw_warm - self.ssd_lru_cap
 
-        if self.manifest.hi_only:
-            if policy == "strict-int4":
-                raise ValueError("Cannot use strict-int4 policy on a hi_only (2-bit) .zmoe slab")
-            total_res = min(self.num_experts, max(0, hot_slots_per_layer) + adj_warm)
-            self.hot_cap = 0
-            self.warm_cap = total_res
-        else:
-            self.hot_cap = min(self.num_experts, max(0, hot_slots_per_layer))
-            self.warm_cap = min(self.num_experts - self.hot_cap, adj_warm)
-        self.stage_cap = max(16, ssd_stage_slots)
+        self.hot_cap = 0 if self.manifest.hi_only else min(self.num_experts, max(0, hot_slots_per_layer))
+        self.warm_cap = (
+            min(self.num_experts, max(0, hot_slots_per_layer) + adj_warm)
+            if self.manifest.hi_only
+            else min(self.num_experts - self.hot_cap, adj_warm)
+        )
+        self.stage_cap = max(16, ssd_stage_slots, min(160, self.num_experts))
+
+        if self.manifest.hi_only and policy == "strict-int4":
+            raise ValueError("Cannot use strict-int4 policy on a hi_only (2-bit) .zmoe slab")
 
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
@@ -113,21 +132,97 @@ class TieredExpertPool:
             self.layout.lo_record_bytes,
             nocache=nocache_ssd,
         )
-        self.hi_arena = PyAlignedArena(max(self.stage_cap, self.num_experts), self.layout.hi_record_bytes)
-        self.lo_arena = PyAlignedArena(max(self.stage_cap, self.num_experts), self.layout.lo_record_bytes)
+        hi_slots = (
+            max(self.stage_cap, self.num_experts, int(direct_arena_slots or 640))
+            if self.use_direct_arena
+            else max(self.stage_cap, self.num_experts)
+        )
+        need_lo_arena = (not self.manifest.hi_only) and (self.hot_cap > 0 or self.policy == "strict-int4")
+        lo_slots = max(self.stage_cap, self.num_experts) if need_lo_arena else 1
+        self.hi_arena = PyAlignedArena(hi_slots, self.layout.hi_record_bytes)
+        self.lo_arena = PyAlignedArena(lo_slots, self.layout.lo_record_bytes)
 
-        # Permanent zero-copy NumPy view directly onto 4KB-aligned Rust AlignedArena memory (`0` PyBytes copies!)
+        # Permanent zero-copy NumPy view directly onto 16KB-aligned Rust AlignedArena memory (`0` PyBytes copies!)
         self._hi_cbuf = (ctypes.c_uint8 * self.hi_arena.total_bytes()).from_address(self.hi_arena.ptr_address())
-        self._hi_arena_view = np.ctypeslib.as_array(self._hi_cbuf).reshape(
-            self.hi_arena.num_slots(), self.hi_arena.slot_stride()
+        raw_hi_u8 = np.ctypeslib.as_array(self._hi_cbuf)
+        used_hi = self.hi_arena.num_slots() * self.hi_arena.slot_stride()
+        self._hi_arena_view = raw_hi_u8[:used_hi].reshape(self.hi_arena.num_slots(), self.hi_arena.slot_stride())
+        self.direct_arena_u32_view: np.ndarray = raw_hi_u8.view(np.uint32)
+        self.direct_arena_stride_u32: int = self.hi_arena.slot_stride() // 4
+        self._direct_win_cap: int = min(96, max(16, self.hi_arena.num_slots() // 16))
+        self._direct_prot_cap: int = max(16, self.hi_arena.num_slots() - self._direct_win_cap)
+        self._direct_protected: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self._direct_probation: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self._direct_free_slots: list[int] = list(range(self.hi_arena.num_slots() - 1, -1, -1))
+        self._direct_active_slots: set[int] = set()
+        self._direct_prefetched_keys: set[tuple[int, int]] = set()
+        self._lfu_np: np.ndarray = np.zeros((self.num_layers, self.num_experts), dtype=np.uint32)
+        self.direct_prefetcher: PyDirectArenaPrefetcher | None = (
+            PyDirectArenaPrefetcher(
+                str(self.slab_dir / "experts_hi.bin"),
+                self.num_layers,
+                self.num_experts,
+                self.layout.hi_record_bytes,
+                nocache=nocache_ssd,
+            )
+            if self.use_direct_arena
+            else None
         )
         self._ssd_lru: list[OrderedDict[int, UnpackedHiExpert]] = [OrderedDict() for _ in range(self.num_layers)]
+
+        # Zero-copy Rust LRU arena + persistent static StageBankPacker (`0` np.stack on Mode B SSD misses!)
+        self.lru_arena: PyAlignedArena | None = None
+        self._ssd_lru_slot_map: list[OrderedDict[int, int]] = [OrderedDict() for _ in range(self.num_layers)]
+        self._ssd_lru_free_slots: list[list[int]] = [
+            list(range(self.ssd_lru_cap - 1, -1, -1)) for _ in range(self.num_layers)
+        ]
+        if self.ssd_lru_cap > 0 and not self.use_direct_arena:
+            self.lru_arena = PyAlignedArena(self.num_layers * self.ssd_lru_cap, self.layout.hi_record_bytes)
+
+        self.stage_packer: PyStageBankPacker | None = None
+        self._stage_cbufs: list[object] = []
+        self.stage_w13_q: np.ndarray | None = None
+        self.stage_w13_s: np.ndarray | None = None
+        self.stage_w13_z: np.ndarray | None = None
+        self.stage_w2_q: np.ndarray | None = None
+        self.stage_w2_s: np.ndarray | None = None
+        self.stage_w2_z: np.ndarray | None = None
+        need_legacy_stage = (
+            (not self.use_direct_arena)
+            and ((self.hot_cap + self.warm_cap) < self.num_experts)
+            and self.policy != "strict-int4"
+        )
+        if need_legacy_stage:
+            k, n = self.layout.hidden_dim, self.layout.inter_dim
+            self.stage_packer = PyStageBankPacker(self.stage_cap, k, n)
+            shapes_dts: list[tuple[tuple[int, int, int], Any]] = [
+                ((self.stage_cap, 2 * n, k // 16), np.uint32),
+                ((self.stage_cap, 2 * n, k // 64), np.float16),
+                ((self.stage_cap, 2 * n, k // 64), np.float16),
+                ((self.stage_cap, k, n // 16), np.uint32),
+                ((self.stage_cap, k, n // 64), np.float16),
+                ((self.stage_cap, k, n // 64), np.float16),
+            ]
+            views: list[np.ndarray] = []
+            for b_idx, (shp, dt) in enumerate(shapes_dts):
+                nbytes = self.stage_packer.buf_total_bytes(b_idx)
+                cb = (ctypes.c_uint8 * nbytes).from_address(self.stage_packer.buf_ptr(b_idx))
+                self._stage_cbufs.append(cb)
+                views.append(np.ctypeslib.as_array(cb).view(dt).reshape(shp))
+            (
+                self.stage_w13_q,
+                self.stage_w13_s,
+                self.stage_w13_z,
+                self.stage_w2_q,
+                self.stage_w2_s,
+                self.stage_w2_z,
+            ) = views
 
         # ExpertFlow-SSD: true double-buffered Rust async O_DIRECT / F_NOCACHE prefetcher for Mode B
         self.async_prefetcher: PyAsyncSlabPrefetcher | None = None
         self._pf_cbufs: list[object] = []
         self._pf_views: list[np.ndarray] = []
-        if (self.hot_cap + self.warm_cap) < self.num_experts and self.policy != "strict-int4":
+        if need_legacy_stage:
             pf_slots = max(self.stage_cap, min(160, self.num_experts))
             self.async_prefetcher = PyAsyncSlabPrefetcher(
                 str(self.slab_dir / "experts_hi.bin"),
@@ -158,36 +253,169 @@ class TieredExpertPool:
         self.telemetry = PoolTelemetry()
         self._populate_initial_resident_tiers(load_warm=not defer_warm_load)
 
+    def wait_direct_prefetch(self) -> None:
+        """Synchronize any in-flight zero-copy background `PyDirectArenaPrefetcher` job."""
+        if self.direct_prefetcher is not None:
+            self.telemetry.nvme_bytes_read += self.direct_prefetcher.wait()
+
+    def invalidate_direct_arena_cache(self) -> None:
+        """Reset direct-arena SLRU slot mappings after `hi_arena` is used as scratch during tier population/swaps."""
+        self.wait_direct_prefetch()
+        self._direct_protected.clear()
+        self._direct_probation.clear()
+        self._direct_active_slots.clear()
+        self._direct_prefetched_keys.clear()
+        self._direct_free_slots = list(range(self.hi_arena.num_slots() - 1, -1, -1))
+
+    def release_init_scratch(self) -> None:
+        """Shrink initialization `hi_arena` to 1 slot once a pure Mode A warm-only pool finishes device upload."""
+        if (not self.use_direct_arena) and (self.hot_cap + self.warm_cap) >= self.num_experts and self.hot_cap == 0:
+            self.hi_arena = PyAlignedArena(1, self.layout.hi_record_bytes)
+            self._hi_cbuf = (ctypes.c_uint8 * self.hi_arena.total_bytes()).from_address(self.hi_arena.ptr_address())
+            raw_hi_u8 = np.ctypeslib.as_array(self._hi_cbuf)
+            self._hi_arena_view = raw_hi_u8[: self.hi_arena.slot_stride()].reshape(1, self.hi_arena.slot_stride())
+            self.direct_arena_u32_view = raw_hi_u8.view(np.uint32)
+            self._direct_free_slots = [0]
+
+    def _lookup_or_promote_direct_slot(self, key: tuple[int, int]) -> int | None:
+        ar_slot = self._direct_protected.get(key)
+        if ar_slot is not None:
+            self._direct_protected.move_to_end(key)
+            return ar_slot
+        ar_slot = self._direct_probation.pop(key, None)
+        if ar_slot is not None:
+            self._direct_protected[key] = ar_slot
+            if len(self._direct_protected) > self._direct_prot_cap:
+                dem_k, dem_s = self._direct_protected.popitem(last=False)
+                self._direct_probation[dem_k] = dem_s
+            return ar_slot
+        return None
+
+    def _has_direct_cached(self, key: tuple[int, int]) -> bool:
+        return (key in self._direct_protected) or (key in self._direct_probation)
+
+    def step_lfu_decay(self) -> bool:
+        """Advance online LFU step counter and decay both Rust and NumPy W-TinyLFU frequency tables in lockstep."""
+        decayed = bool(self.lfu.step_and_maybe_decay())
+        if decayed:
+            self._lfu_np >>= 1
+        return decayed
+
+    def _alloc_direct_slot(self, key: tuple[int, int], forbidden: set[int]) -> int:
+        ar_slot: int | None = None
+        if self._direct_free_slots:
+            ar_slot = self._direct_free_slots.pop()
+        else:
+            for ev_k, cand_s in self._direct_probation.items():
+                if cand_s not in forbidden:
+                    ar_slot = cand_s
+                    del self._direct_probation[ev_k]
+                    self._direct_prefetched_keys.discard(ev_k)
+                    break
+            if ar_slot is None:
+                for ev_k, cand_s in self._direct_protected.items():
+                    if cand_s not in forbidden:
+                        ar_slot = cand_s
+                        del self._direct_protected[ev_k]
+                        self._direct_prefetched_keys.discard(ev_k)
+                        break
+        if ar_slot is None:
+            raise RuntimeError("Direct arena exhausted: num_slots smaller than active + prefetched expert set")
+
+        # W-TinyLFU frequency-guarded admission: multi-hit session experts enter `_direct_protected` directly
+        # whenever protected space is available or their LFU frequency >= the oldest protected victim's frequency!
+        c_new = int(self._lfu_np[key[0], key[1]])
+        if c_new >= 2:
+            if len(self._direct_protected) < self._direct_prot_cap:
+                self._direct_protected[key] = ar_slot
+                return ar_slot
+            vic_k = next(iter(self._direct_protected))
+            if c_new >= int(self._lfu_np[vic_k[0], vic_k[1]]):
+                _, vic_s = self._direct_protected.popitem(last=False)
+                self._direct_probation[vic_k] = vic_s
+                self._direct_protected[key] = ar_slot
+                return ar_slot
+
+        self._direct_probation[key] = ar_slot
+        while (
+            len(self._direct_probation) > self._direct_win_cap
+            and len(self._direct_protected) < self._direct_prot_cap
+        ):
+            # If probation overflows while protected still has room (e.g. cold prefill), spill into protected
+            sp_k, sp_s = self._direct_probation.popitem(last=False)
+            self._direct_protected[sp_k] = sp_s
+        return ar_slot
+
+    def submit_direct_prefetch(self, next_layer_idx: int, predicted_expert_ids: list[int]) -> int:
+        """DMA top weight-sorted `l+1` SSD misses directly into disjoint `hi_arena` slots behind `Layer l` GPU MoE."""
+        if self.direct_prefetcher is None or next_layer_idx >= self.num_layers:
+            return 0
+        self.wait_direct_prefetch()
+        tmap = self.tier_map[next_layer_idx]
+        forbidden = set(self._direct_active_slots)
+        tasks: list[tuple[int, int, int]] = []
+        seen: set[int] = set()
+        for raw_e in predicted_expert_ids:
+            eid = int(raw_e)
+            if (
+                0 <= eid < self.num_experts
+                and eid not in seen
+                and tmap[eid] == TIER_SSD_SENTINEL
+                and not self._has_direct_cached((next_layer_idx, eid))
+            ):
+                seen.add(eid)
+                key = (next_layer_idx, eid)
+                ar_slot = self._alloc_direct_slot(key, forbidden)
+                forbidden.add(ar_slot)
+                self._direct_prefetched_keys.add(key)
+                tasks.append((next_layer_idx, eid, ar_slot))
+        if not tasks:
+            return 0
+        self.direct_prefetcher.submit(self.hi_arena, tasks)
+        return len(tasks)
+
     def populate_layer_warm(self, l_idx: int) -> None:
-        """Populate `Tier 1 Warm-2bit` for a single layer (enables zero-duplicate streaming into Pinned UVA)."""
+        """Populate `Tier 1 Warm-2bit` for a single layer following `manifest.layer_expert_order` (`0 ms` Zipf init)."""
         if self.warm_cap <= 0:
             return
-        start_e = self.hot_cap
-        w_tasks = [(l_idx, start_e + u, u) for u in range(self.warm_cap)]
+        order = self.manifest.layer_expert_order(l_idx)
+        warm_eids = order[self.hot_cap : self.hot_cap + self.warm_cap]
+        w_tasks = [(l_idx, int(eid), u) for u, eid in enumerate(warm_eids)]
         self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, w_tasks)
-        for u in range(self.warm_cap):
-            eid = start_e + u
+        for u, eid in enumerate(warm_eids):
+            eid_i = int(eid)
             hi_exp = self._unpack_hi_from_row(self._hi_arena_view[u], copy=True)
             self.warm_bank[l_idx][u] = hi_exp
-            self.warm_slot_owner[l_idx][u] = eid
-            self.tier_map[l_idx, eid] = -(u + 2)
+            self.warm_slot_owner[l_idx][u] = eid_i
+            self.tier_map[l_idx, eid_i] = -(u + 2)
+        if self.use_direct_arena:
+            self.invalidate_direct_arena_cache()
 
     def _populate_initial_resident_tiers(self, *, load_warm: bool = True) -> None:
+        has_zipf_prior = self.manifest.zipf_order is not None or self.manifest.physically_zipf_sorted
         for l_idx in range(self.num_layers):
+            order = self.manifest.layer_expert_order(l_idx)
             if self.hot_cap > 0:
-                hi_tasks = [(l_idx, e, e) for e in range(self.hot_cap)]
-                lo_tasks = [(l_idx, e, e) for e in range(self.hot_cap)]
+                hot_eids = [int(eid) for eid in order[: self.hot_cap]]
+                hi_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
+                lo_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
                 self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, hi_tasks)
                 self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, lo_tasks)
-                for e in range(self.hot_cap):
-                    hi_exp = parse_hi_record(self.hi_arena.read_slot_bytes(e, self.layout.hi_record_bytes), self.layout)
-                    lo_raw = self.lo_arena.read_slot_bytes(e, self.layout.lo_record_bytes)
-                    self.hot_bank[l_idx][e] = promote_hi_and_lo_to_hot4(hi_exp, lo_raw, self.layout)
-                    self.hot_slot_owner[l_idx][e] = e
-                    self.tier_map[l_idx, e] = e
+                for slot, eid in enumerate(hot_eids):
+                    hi_exp = parse_hi_record(
+                        self.hi_arena.read_slot_bytes(slot, self.layout.hi_record_bytes), self.layout
+                    )
+                    lo_raw = self.lo_arena.read_slot_bytes(slot, self.layout.lo_record_bytes)
+                    self.hot_bank[l_idx][slot] = promote_hi_and_lo_to_hot4(hi_exp, lo_raw, self.layout)
+                    self.hot_slot_owner[l_idx][slot] = eid
+                    self.tier_map[l_idx, eid] = slot
+                if has_zipf_prior:
+                    self.lfu.record_layer(l_idx, hot_eids)
 
             if load_warm and self.warm_cap > 0:
                 self.populate_layer_warm(l_idx)
+        if self.use_direct_arena:
+            self.invalidate_direct_arena_cache()
 
     def _unpack_hi_from_row(self, row: np.ndarray, *, copy: bool = False) -> UnpackedHiExpert:
         lay = self.layout
@@ -228,11 +456,18 @@ class TieredExpertPool:
             return 0
         tmap = self.tier_map[next_layer_idx]
         lru = self._ssd_lru[next_layer_idx]
+        lru_fast = self._ssd_lru_slot_map[next_layer_idx]
         ssd_eids: list[int] = []
         seen: set[int] = set()
         for raw_e in predicted_expert_ids:
             e = int(raw_e)
-            if 0 <= e < self.num_experts and e not in seen and tmap[e] == TIER_SSD_SENTINEL and e not in lru:
+            if (
+                0 <= e < self.num_experts
+                and e not in seen
+                and tmap[e] == TIER_SSD_SENTINEL
+                and e not in lru
+                and e not in lru_fast
+            ):
                 seen.add(e)
                 ssd_eids.append(e)
         if not ssd_eids:
@@ -277,6 +512,8 @@ class TieredExpertPool:
         flat_ids = ids.reshape(-1)
         valid_mask = (flat_ids >= 0) & (flat_ids < self.num_experts)
         valid_eids = flat_ids[valid_mask]
+        if valid_eids.size > 0:
+            np.add.at(self._lfu_np[layer_idx], valid_eids, 1)
         self.lfu.record_layer(layer_idx, valid_eids.tolist())
 
         codes_flat = np.where(valid_mask, tmap[np.clip(flat_ids, 0, self.num_experts - 1)], -999)
@@ -320,7 +557,12 @@ class TieredExpertPool:
                         continue
                     w_val = float(row_w[k_i])
                     norm_w = w_val / orig_sum
-                    is_uncached_ssd = bool(ssd_mask_2d[m, k_i]) and (eid not in lru_layer) and (eid not in pf_map)
+                    is_uncached_ssd = (
+                        bool(ssd_mask_2d[m, k_i])
+                        and (eid not in lru_layer)
+                        and (eid not in self._ssd_lru_slot_map[layer_idx])
+                        and (eid not in pf_map)
+                    )
                     if (
                         is_uncached_ssd
                         and rank_i >= 2
@@ -367,9 +609,13 @@ class TieredExpertPool:
 
             # SpecMoE Expert-Budgeted Verification: cap unique Cold-SSD fetches per layer verify step
             lru_layer = self._ssd_lru[layer_idx]
+            lru_fast_layer = self._ssd_lru_slot_map[layer_idx]
             uncached_mask = ssd_mask_2d.copy()
             if lru_layer:
                 for cached_eid in lru_layer:
+                    uncached_mask &= ids != cached_eid
+            if lru_fast_layer:
+                for cached_eid in lru_fast_layer:
                     uncached_mask &= ids != cached_eid
             rem_ssd_eids = np.unique(ids[uncached_mask])
             ssd_budget = self.max_ssd_per_step_1tok if m_tok <= 1 else self.max_ssd_per_step_spec
@@ -447,6 +693,355 @@ class TieredExpertPool:
 
         return ids, weights, staged
 
+    def _cache_record_in_lru_arena(self, layer_idx: int, eid: int, src_ptr: int) -> None:
+        if self.ssd_lru_cap <= 0 or self.lru_arena is None:
+            return
+        smap = self._ssd_lru_slot_map[layer_idx]
+        if eid in smap:
+            smap.move_to_end(eid)
+            return
+        free_list = self._ssd_lru_free_slots[layer_idx]
+        if free_list:
+            local_slot = free_list.pop()
+        else:
+            _, local_slot = smap.popitem(last=False)
+        global_slot = layer_idx * self.ssd_lru_cap + local_slot
+        self.lru_arena.write_slot_from_ptr(global_slot, src_ptr, self.layout.hi_record_bytes)
+        smap[eid] = local_slot
+
+    def resolve_step_experts_packed(
+        self,
+        layer_idx: int,
+        topk_ids: np.ndarray,
+        topk_weights: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        """Zero-`np.stack` Mode B resolver scattering flat SSD `hi_record`s into static `StageBankPacker` slots."""
+        assert self.stage_packer is not None and self.policy != "strict-int4"
+        ids = topk_ids.astype(np.int32, copy=True)
+        weights = topk_weights.astype(np.float32, copy=True)
+        tmap = self.tier_map[layer_idx]
+
+        flat_ids = ids.reshape(-1)
+        valid_mask = (flat_ids >= 0) & (flat_ids < self.num_experts)
+        valid_eids = flat_ids[valid_mask]
+        if valid_eids.size > 0:
+            np.add.at(self._lfu_np[layer_idx], valid_eids, 1)
+        self.lfu.record_layer(layer_idx, valid_eids.tolist())
+
+        codes_flat = np.where(valid_mask, tmap[np.clip(flat_ids, 0, self.num_experts - 1)], -999)
+        self.telemetry.tier0_hot_hits += int(np.count_nonzero(codes_flat >= 0))
+        self.telemetry.tier1_warm_hits += int(np.count_nonzero((codes_flat <= -2) & (codes_flat != -999)))
+
+        ssd_mask_2d = codes_flat.reshape(ids.shape) == TIER_SSD_SENTINEL
+
+        pf_buf_idx = 0
+        pf_map: dict[int, int] = {}
+        if self.async_prefetcher is not None:
+            pf_buf_idx, pf_eids, pf_bytes = self.async_prefetcher.wait_layer(layer_idx)
+            self.telemetry.nvme_bytes_read += pf_bytes
+            if pf_eids:
+                pf_map = {int(e): i for i, e in enumerate(pf_eids)}
+
+        if not np.any(ssd_mask_2d):
+            return ids, weights, []
+
+        smap = self._ssd_lru_slot_map[layer_idx]
+        if self.policy == "nucleus":
+            top_k_slots = max(1, int(ids.shape[1]))
+            min_keep = max(2, top_k_slots // 2)
+            for m in np.nonzero(np.any(ssd_mask_2d, axis=1))[0]:
+                row_w = weights[m]
+                orig_sum = float(row_w.sum())
+                if orig_sum <= 1e-8:
+                    continue
+                order = np.argsort(-row_w)
+                cum_p = 0.0
+                active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                pruned_any = False
+                for rank_i, k_i in enumerate(order):
+                    eid = int(ids[m, k_i])
+                    if eid < 0:
+                        continue
+                    w_val = float(row_w[k_i])
+                    norm_w = w_val / orig_sum
+                    is_uncached = bool(ssd_mask_2d[m, k_i]) and (eid not in smap) and (eid not in pf_map)
+                    if (
+                        is_uncached
+                        and rank_i >= 2
+                        and active_cnt > min_keep
+                        and (cum_p >= self.nucleus_p or norm_w < self.min_ssd_weight)
+                    ):
+                        ids[m, k_i] = -1
+                        weights[m, k_i] = 0.0
+                        ssd_mask_2d[m, k_i] = False
+                        active_cnt -= 1
+                        pruned_any = True
+                        self.telemetry.tier2_nucleus_pruned += 1
+                    else:
+                        cum_p += norm_w
+                if pruned_any:
+                    w_sum = float(weights[m].sum())
+                    if w_sum > 1e-8:
+                        weights[m] *= orig_sum / w_sum
+
+        elif self.policy == "turbo":
+            m_tok = int(ids.shape[0])
+            top_k_slots = max(1, int(ids.shape[1]))
+            eff_tau = max(self.tau_ssd_turbo, 1.15 / float(top_k_slots))
+            min_keep = max(2, top_k_slots // 3)
+            binc = np.bincount(valid_eids, minlength=self.num_experts)
+            for m in np.nonzero(np.any(ssd_mask_2d, axis=1))[0]:
+                pruned_any = False
+                orig_sum = float(weights[m].sum())
+                active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                for k_i in np.nonzero(ssd_mask_2d[m])[0]:
+                    eid = int(ids[m, k_i])
+                    if binc[eid] == 1 and float(weights[m, k_i]) < eff_tau and active_cnt > min_keep:
+                        ids[m, k_i] = -1
+                        weights[m, k_i] = 0.0
+                        ssd_mask_2d[m, k_i] = False
+                        active_cnt -= 1
+                        pruned_any = True
+                        self.telemetry.tier2_turbo_pruned += 1
+                if pruned_any:
+                    w_sum = float(weights[m].sum())
+                    if w_sum > 1e-8 and orig_sum > 1e-8:
+                        weights[m] *= orig_sum / w_sum
+
+            uncached_mask = ssd_mask_2d.copy()
+            if smap:
+                for cached_eid in smap:
+                    uncached_mask &= ids != cached_eid
+            if pf_map:
+                for pf_eid in pf_map:
+                    uncached_mask &= ids != pf_eid
+            rem_ssd_eids = np.unique(ids[uncached_mask])
+            ssd_budget = self.max_ssd_per_step_1tok if m_tok <= 1 else self.max_ssd_per_step_spec
+            if rem_ssd_eids.size > ssd_budget:
+                masses = np.array([float(weights[ids == int(e)].sum()) for e in rem_ssd_eids], dtype=np.float32)
+                keep_order = np.argsort(-masses)[:ssd_budget]
+                allowed_ssd = {int(rem_ssd_eids[i]) for i in keep_order}
+                for m in np.nonzero(np.any(uncached_mask, axis=1))[0]:
+                    pruned_row = False
+                    orig_sum = float(weights[m].sum())
+                    active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                    for k_i in np.nonzero(uncached_mask[m])[0]:
+                        eid = int(ids[m, k_i])
+                        if eid not in allowed_ssd and active_cnt > 1:
+                            ids[m, k_i] = -1
+                            weights[m, k_i] = 0.0
+                            ssd_mask_2d[m, k_i] = False
+                            active_cnt -= 1
+                            pruned_row = True
+                            self.telemetry.tier2_turbo_pruned += 1
+                    if pruned_row:
+                        w_sum = float(weights[m].sum())
+                        if w_sum > 1e-8 and orig_sum > 1e-8:
+                            weights[m] *= orig_sum / w_sum
+
+        ssd_eids_active = ids[ssd_mask_2d]
+        self.telemetry.tier2_ssd_hits += int(ssd_eids_active.size)
+        ssd_needed: list[int] = np.unique(ssd_eids_active).astype(int).tolist()
+        if not ssd_needed:
+            return ids, weights, []
+
+        # Map each sorted SSD expert directly to its 4KB-aligned Rust memory address (`0` NumPy copies!)
+        ptr_by_eid: dict[int, int] = {}
+        disk_misses: list[int] = []
+        pf_base = self.async_prefetcher.arena_ptr(pf_buf_idx) if self.async_prefetcher is not None else 0
+        pf_stride = self.async_prefetcher.arena_slot_stride(pf_buf_idx) if self.async_prefetcher is not None else 0
+
+        for eid in ssd_needed:
+            if eid in smap and self.lru_arena is not None:
+                smap.move_to_end(eid)
+                g_slot = layer_idx * self.ssd_lru_cap + smap[eid]
+                ptr_by_eid[eid] = self.lru_arena.slot_ptr(g_slot)
+                self.telemetry.tier1_warm_hits += 1
+            elif eid in pf_map:
+                src_p = pf_base + pf_map[eid] * pf_stride
+                ptr_by_eid[eid] = src_p
+                self.telemetry.async_prefetch_hits += 1
+                self._cache_record_in_lru_arena(layer_idx, eid, src_p)
+            else:
+                disk_misses.append(eid)
+
+        if disk_misses:
+            self.telemetry.async_prefetch_misses += len(disk_misses)
+            tasks_hi = [(layer_idx, eid, idx) for idx, eid in enumerate(disk_misses)]
+            self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
+            for idx, eid in enumerate(disk_misses):
+                src_p = self.hi_arena.slot_ptr(idx)
+                ptr_by_eid[eid] = src_p
+                self._cache_record_in_lru_arena(layer_idx, eid, src_p)
+
+        ordered_ptrs = [ptr_by_eid[eid] for eid in ssd_needed]
+        self.stage_packer.scatter_from_ptrs(ordered_ptrs)
+        return ids, weights, ssd_needed
+
+    def resolve_step_experts_direct_arena(
+        self,
+        layer_idx: int,
+        topk_ids: np.ndarray,
+        topk_weights: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Zero-copy Mode B resolver mapping SSD experts directly into 16KB-aligned `hi_arena` slots (`-(slot + 2)`).
+
+        Eliminates `StageBankPacker` scatters, `lru_arena` copies, and `mx.array` uploads: NVMe `pread_batch` DMAs
+        missing `hi_record`s straight into `hi_arena` slots which Apple Metal reads in-place via `mx.from_dlpack`.
+        """
+        assert self.policy != "strict-int4"
+        self.wait_direct_prefetch()
+        ids = topk_ids.astype(np.int32, copy=True)
+        weights = topk_weights.astype(np.float32, copy=True)
+        tmap = self.tier_map[layer_idx]
+
+        flat_ids = ids.reshape(-1)
+        valid_mask = (flat_ids >= 0) & (flat_ids < self.num_experts)
+        valid_eids = flat_ids[valid_mask]
+        if valid_eids.size > 0:
+            np.add.at(self._lfu_np[layer_idx], valid_eids, 1)
+        self.lfu.record_layer(layer_idx, valid_eids.tolist())
+
+        codes_flat = np.where(valid_mask, tmap[np.clip(flat_ids, 0, self.num_experts - 1)], -999)
+        self.telemetry.tier0_hot_hits += int(np.count_nonzero(codes_flat >= 0))
+        self.telemetry.tier1_warm_hits += int(np.count_nonzero((codes_flat <= -2) & (codes_flat != -999)))
+
+        ssd_mask_2d = codes_flat.reshape(ids.shape) == TIER_SSD_SENTINEL
+        if not np.any(ssd_mask_2d):
+            self._direct_active_slots.clear()
+            return ids, weights
+
+        if self.policy == "nucleus":
+            top_k_slots = max(1, int(ids.shape[1]))
+            min_keep = max(2, top_k_slots // 2)
+            for m in np.nonzero(np.any(ssd_mask_2d, axis=1))[0]:
+                row_w = weights[m]
+                orig_sum = float(row_w.sum())
+                if orig_sum <= 1e-8:
+                    continue
+                order = np.argsort(-row_w)
+                cum_p = 0.0
+                active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                pruned_any = False
+                for rank_i, k_i in enumerate(order):
+                    eid = int(ids[m, k_i])
+                    if eid < 0:
+                        continue
+                    w_val = float(row_w[k_i])
+                    norm_w = w_val / orig_sum
+                    is_uncached = bool(ssd_mask_2d[m, k_i]) and not self._has_direct_cached((layer_idx, eid))
+                    if (
+                        is_uncached
+                        and rank_i >= 2
+                        and active_cnt > min_keep
+                        and (cum_p >= self.nucleus_p or norm_w < self.min_ssd_weight)
+                    ):
+                        ids[m, k_i] = -1
+                        weights[m, k_i] = 0.0
+                        ssd_mask_2d[m, k_i] = False
+                        active_cnt -= 1
+                        pruned_any = True
+                        self.telemetry.tier2_nucleus_pruned += 1
+                    else:
+                        cum_p += norm_w
+                if pruned_any:
+                    w_sum = float(weights[m].sum())
+                    if w_sum > 1e-8:
+                        weights[m] *= orig_sum / w_sum
+
+        elif self.policy == "turbo":
+            m_tok = int(ids.shape[0])
+            top_k_slots = max(1, int(ids.shape[1]))
+            eff_tau = max(self.tau_ssd_turbo, 1.15 / float(top_k_slots))
+            min_keep = max(2, top_k_slots // 3)
+            binc = np.bincount(valid_eids, minlength=self.num_experts)
+            for m in np.nonzero(np.any(ssd_mask_2d, axis=1))[0]:
+                pruned_any = False
+                orig_sum = float(weights[m].sum())
+                active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                for k_i in np.nonzero(ssd_mask_2d[m])[0]:
+                    eid = int(ids[m, k_i])
+                    if binc[eid] == 1 and float(weights[m, k_i]) < eff_tau and active_cnt > min_keep:
+                        ids[m, k_i] = -1
+                        weights[m, k_i] = 0.0
+                        ssd_mask_2d[m, k_i] = False
+                        active_cnt -= 1
+                        pruned_any = True
+                        self.telemetry.tier2_turbo_pruned += 1
+                if pruned_any:
+                    w_sum = float(weights[m].sum())
+                    if w_sum > 1e-8 and orig_sum > 1e-8:
+                        weights[m] *= orig_sum / w_sum
+
+            cand_ssd = np.unique(ids[ssd_mask_2d])
+            uncached_eids = [int(e) for e in cand_ssd if not self._has_direct_cached((layer_idx, int(e)))]
+            ssd_budget = self.max_ssd_per_step_1tok if m_tok <= 1 else self.max_ssd_per_step_spec
+            if len(uncached_eids) > ssd_budget:
+                masses = np.array([float(weights[ids == e].sum()) for e in uncached_eids], dtype=np.float32)
+                keep_order = np.argsort(-masses)[:ssd_budget]
+                allowed_uncached = {uncached_eids[int(i)] for i in keep_order}
+                drop_set = set(uncached_eids) - allowed_uncached
+                for m in np.nonzero(np.any(ssd_mask_2d, axis=1))[0]:
+                    pruned_row = False
+                    orig_sum = float(weights[m].sum())
+                    active_cnt = int(np.count_nonzero(ids[m] >= 0))
+                    for k_i in np.nonzero(ssd_mask_2d[m])[0]:
+                        eid = int(ids[m, k_i])
+                        if eid in drop_set and active_cnt > 1:
+                            ids[m, k_i] = -1
+                            weights[m, k_i] = 0.0
+                            ssd_mask_2d[m, k_i] = False
+                            active_cnt -= 1
+                            pruned_row = True
+                            self.telemetry.tier2_turbo_pruned += 1
+                    if pruned_row:
+                        w_sum = float(weights[m].sum())
+                        if w_sum > 1e-8 and orig_sum > 1e-8:
+                            weights[m] *= orig_sum / w_sum
+
+        ssd_eids_active = ids[ssd_mask_2d]
+        self.telemetry.tier2_ssd_hits += int(ssd_eids_active.size)
+        ssd_needed: list[int] = np.unique(ssd_eids_active).astype(int).tolist()
+        if not ssd_needed:
+            self._direct_active_slots.clear()
+            return ids, weights
+
+        slot_for_eid: dict[int, int] = {}
+        disk_misses: list[int] = []
+        for eid in ssd_needed:
+            key = (layer_idx, eid)
+            was_pf = key in self._direct_prefetched_keys
+            ar_slot = self._lookup_or_promote_direct_slot(key)
+            if ar_slot is not None:
+                slot_for_eid[eid] = ar_slot
+                if was_pf:
+                    self._direct_prefetched_keys.discard(key)
+                    self.telemetry.async_prefetch_hits += 1
+                else:
+                    self.telemetry.tier1_warm_hits += 1
+            else:
+                disk_misses.append(eid)
+
+        forbidden = set(slot_for_eid.values())
+        if disk_misses:
+            self.telemetry.async_prefetch_misses += len(disk_misses)
+            tasks_hi: list[tuple[int, int, int]] = []
+            for eid in disk_misses:
+                key = (layer_idx, eid)
+                ar_slot = self._alloc_direct_slot(key, forbidden)
+                forbidden.add(ar_slot)
+                slot_for_eid[eid] = ar_slot
+                tasks_hi.append((layer_idx, eid, ar_slot))
+            self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
+
+        self._direct_active_slots = forbidden
+        enc_lut = np.arange(self.num_experts, dtype=np.int32)
+        for eid, ar_slot in slot_for_eid.items():
+            enc_lut[eid] = -(ar_slot + 2)
+        valid_out = ids >= 0
+        encoded_ids = np.where(valid_out, enc_lut[np.clip(ids, 0, self.num_experts - 1)], -1)
+        return encoded_ids.astype(np.int32, copy=False), weights
+
     def promote_session_lfu_to_warm(
         self,
         layer_idx: int,
@@ -510,33 +1105,46 @@ class TieredExpertPool:
             self.warm_slot_owner[layer_idx][w_slot] = p_eid
             tmap[p_eid] = -(w_slot + 2)
             self._ssd_lru[layer_idx].pop(p_eid, None)
+            old_lru_slot = self._ssd_lru_slot_map[layer_idx].pop(p_eid, None)
+            if old_lru_slot is not None:
+                self._ssd_lru_free_slots[layer_idx].append(old_lru_slot)
             swapped.append((w_slot, exp_obj))
             self.telemetry.lfu_promotions_to_warm += 1
+        if self.use_direct_arena:
+            self.invalidate_direct_arena_cache()
         return swapped
 
     def rebalance_layer_hot_set(self, layer_idx: int, hysteresis: int = 2) -> int:
         """Promote newly hot Cold/Warm experts into `Tier 0 Hot 4-bit` by fetching their `Lo-2bit` plane."""
+        return len(self.rebalance_layer_hot_set_delta(layer_idx, hysteresis=hysteresis))
+
+    def rebalance_layer_hot_set_delta(
+        self,
+        layer_idx: int,
+        *,
+        hysteresis: int = 2,
+        keep_warm_cpu_copy: bool = True,
+    ) -> list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]]:
+        """In-place hot/warm LFU swap returning `[(hot_slot, new_hot, warm_slot_or_None, demoted_hi_or_None)]`."""
         if self.hot_cap == 0 or self.hot_cap >= self.num_experts:
-            return 0
+            return []
         tmap = self.tier_map[layer_idx]
         is_hot = [bool(tmap[e] >= 0) for e in range(self.num_experts)]
         promote, demote = self.lfu.rebalance_diff(layer_idx, is_hot, self.hot_cap, hysteresis)
         n_swaps = min(len(promote), len(demote))
         if n_swaps == 0:
-            return 0
+            return []
 
         promote = promote[:n_swaps]
         demote = demote[:n_swaps]
 
-        # Batch fetch Hi (if not already in Warm) and Lo planes for promoted experts
+        # Batch fetch Hi (if not already cached in CPU warm_bank) and Lo planes for promoted experts
         hi_tasks: list[tuple[int, int, int]] = []
         hi_lookup: dict[int, UnpackedHiExpert] = {}
         for idx, p_eid in enumerate(promote):
             code = int(tmap[p_eid])
-            if code <= -2:
-                w_slot = -(code + 2)
-                w_exp = self.warm_bank[layer_idx][w_slot]
-                assert w_exp is not None
+            w_exp = self.warm_bank[layer_idx][-(code + 2)] if code <= -2 else None
+            if w_exp is not None:
                 hi_lookup[p_eid] = w_exp
             else:
                 hi_tasks.append((layer_idx, p_eid, idx))
@@ -547,10 +1155,13 @@ class TieredExpertPool:
                 hi_lookup[p_eid] = parse_hi_record(
                     self.hi_arena.read_slot_bytes(slot_i, self.layout.hi_record_bytes), self.layout
                 )
+            if self.use_direct_arena:
+                self.invalidate_direct_arena_cache()
 
         lo_tasks = [(layer_idx, p_eid, idx) for idx, p_eid in enumerate(promote)]
         self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, lo_tasks)
 
+        deltas: list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]] = []
         for idx in range(n_swaps):
             p_eid = promote[idx]
             d_eid = demote[idx]
@@ -559,25 +1170,35 @@ class TieredExpertPool:
 
             # If promoted expert was occupying a Warm slot, hand that Warm slot to the demoted expert!
             p_old_code = int(tmap[p_eid])
+            w_slot_out: int | None = None
+            demoted_hi: UnpackedHiExpert | None = None
             if p_old_code <= -2:
                 w_slot = -(p_old_code + 2)
-                # Extract Hi-2bit from the demoted 4-bit hot expert without reading disk!
                 old_hot = self.hot_bank[layer_idx][hot_slot]
                 assert old_hot is not None
                 demoted_hi = _extract_hi2_from_hot4(old_hot)
-                self.warm_bank[layer_idx][w_slot] = demoted_hi
+                self.warm_bank[layer_idx][w_slot] = demoted_hi if keep_warm_cpu_copy else None
                 self.warm_slot_owner[layer_idx][w_slot] = d_eid
                 tmap[d_eid] = -(w_slot + 2)
+                w_slot_out = w_slot
             else:
                 tmap[d_eid] = TIER_SSD_SENTINEL
 
             lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
-            self.hot_bank[layer_idx][hot_slot] = promote_hi_and_lo_to_hot4(hi_lookup[p_eid], lo_raw, self.layout)
+            new_hot = promote_hi_and_lo_to_hot4(hi_lookup[p_eid], lo_raw, self.layout)
+            self.hot_bank[layer_idx][hot_slot] = new_hot
             self.hot_slot_owner[layer_idx][hot_slot] = p_eid
             tmap[p_eid] = hot_slot
             self.telemetry.lfu_promotions_to_4bit += 1
+            deltas.append((hot_slot, new_hot, w_slot_out, demoted_hi))
 
-        return n_swaps
+        return deltas
+
+
+_BYTE_Q4_TO_HI2_LUT = np.array(
+    [(((b >> 6) & 0x3) << 2) | ((b >> 2) & 0x3) for b in range(256)],
+    dtype=np.uint8,
+)
 
 
 def _extract_hi2_from_hot4(hot: UnpackedHot4Expert) -> UnpackedHiExpert:
@@ -585,13 +1206,11 @@ def _extract_hi2_from_hot4(hot: UnpackedHot4Expert) -> UnpackedHiExpert:
 
     def _pack_q4_to_hi2(q4_u32: np.ndarray) -> np.ndarray:
         out_r, words4 = q4_u32.shape
-        pair = q4_u32.reshape(out_r, words4 // 2, 2)
-        w0, w1 = pair[:, :, 0], pair[:, :, 1]
-        acc = np.zeros((out_r, words4 // 2), dtype=np.uint32)
-        for j in range(8):
-            acc |= (((w0 >> (4 * j + 2)) & 0x3) << (2 * j)).astype(np.uint32)
-            acc |= (((w1 >> (4 * j + 2)) & 0x3) << (16 + 2 * j)).astype(np.uint32)
-        return acc
+        raw = np.ascontiguousarray(q4_u32).view(np.uint8).reshape(out_r, words4 * 2, 2)
+        hi_lo = _BYTE_Q4_TO_HI2_LUT[raw[:, :, 0]]
+        hi_hi = _BYTE_Q4_TO_HI2_LUT[raw[:, :, 1]]
+        packed_u8 = np.ascontiguousarray(hi_lo | (hi_hi << 4), dtype=np.uint8)
+        return packed_u8.view(np.uint32).reshape(out_r, words4 // 2)
 
     return UnpackedHiExpert(
         w13_q_hi=_pack_q4_to_hi2(hot.w13_q4),
