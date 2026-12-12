@@ -72,11 +72,11 @@ def run_supervisor() -> int:
         sup_log.flush()
 
     repo_root = Path(os.environ.get("ZEROMOE_REPO_DIR", "/content/zeromoe"))
-    slab_dir = Path(os.environ.get("ZEROMOE_SLAB_DIR", "/content/zmoe_cache/models/qwen3.6-35b-a3b.zmoe"))
-    ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_ckpt"))
-    prebuilt_repo = os.environ.get("ZEROMOE_TEACHER_REPO", "moeinference/Qwen3.6-35B-A3B-zmoe")
-    hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-ckpt")
-    hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B")
+    slab_dir = Path(os.environ.get("ZEROMOE_SLAB_DIR", "/content/zmoe_cache/models/qwen4-35b-a3b.zmoe"))
+    ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_qwen4_ckpt"))
+    prebuilt_repo = os.environ.get("ZEROMOE_TEACHER_REPO", "moeinference/Qwen4-35B-A3B-zmoe")
+    hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen4-35B-ckpt")
+    hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen4-35B-A3B")
     max_hours = float(os.environ.get("ZEROMOE_MAX_HOURS", "9.0"))
     max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "28000"))
     warmup_steps = int(os.environ.get("ZEROMOE_WARMUP_STEPS", "400"))
@@ -87,8 +87,8 @@ def run_supervisor() -> int:
     grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "1"))
     anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "224"))
     student_passes = int(os.environ.get("ZEROMOE_STUDENT_PASSES", "4"))
-    on_policy_every = int(os.environ.get("ZEROMOE_ON_POLICY_EVERY", "32"))
-    on_policy_gen_tokens = int(os.environ.get("ZEROMOE_ON_POLICY_GEN_TOKENS", "256"))
+    on_policy_every = int(os.environ.get("ZEROMOE_ON_POLICY_EVERY", "48"))
+    on_policy_gen_tokens = int(os.environ.get("ZEROMOE_ON_POLICY_GEN_TOKENS", "128"))
     max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
 
     _emit(

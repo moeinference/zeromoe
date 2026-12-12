@@ -41,11 +41,12 @@ class ModelAdapterSpec:
 
 QWEN4_MOE_SPEC = ModelAdapterSpec(
     family_id="qwen4_moe",
-    hf_model_types=("qwen4_moe", "qwen4"),
+    hf_model_types=("qwen4_moe", "qwen4_moe_text", "qwen4"),
     mixer_cycle=("gdn", "gdn", "gdn", "qsa"),
     router_scoring="softmax",
     renormalize_topk=True,
     unit_offset_rmsnorm=True,
+    force_unit_offset_rmsnorm=True,
     has_shared_expert=True,
     has_shared_expert_gate=True,
     has_attn_output_gate=True,

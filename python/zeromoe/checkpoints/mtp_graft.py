@@ -20,12 +20,14 @@ from zeromoe.checkpoints.manifest import (
 
 
 def infer_default_mtp_repo(repo_id: str | None) -> str | None:
-    """Infer upstream HF checkpoint carrying `mtp.*` weights when an `mlx-community/*-4bit` repo omits them."""
+    """Infer upstream HF checkpoint carrying `mtp.*` weights when an MLX 4-bit repo omits them."""
     if not repo_id:
         return None
     low = repo_id.lower()
-    if "mlx-community/" not in low:
+    if "mlx-community/" not in low and "lmstudio-community/" not in low:
         return None
+    if "qwen4-35b-a3b" in low:
+        return "Qwen/Qwen4-35B-A3B"
     if "qwen3.6-35b-a3b" in low:
         return "Qwen/Qwen3.6-35B-A3B"
     if "qwen3.8-flash-next" in low:

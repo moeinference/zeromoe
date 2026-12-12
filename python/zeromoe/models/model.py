@@ -657,7 +657,10 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     next_l = idx + 1
                 h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
                 if cap_set is not None and idx in cap_set:
-                    cap_map[idx] = h
+                    if self.final_gr is not None:
+                        cap_map[idx] = mx.mean(h, axis=1) if self.backend == "mlx" else h.mean(dim=1)
+                    else:
+                        cap_map[idx] = h
         finally:
             if eager_tree_meta is not None:
                 for blk in self.blocks:

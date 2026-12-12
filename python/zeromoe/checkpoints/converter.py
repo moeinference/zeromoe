@@ -393,16 +393,27 @@ def convert_hf_checkpoint_to_zmoe(
         def _try_ingest_mlx_q4_triplet(w_key: str, q_raw: np.ndarray, sc_raw: np.ndarray, bi_raw: np.ndarray) -> bool:
             nonlocal classified_count
             m_ple = re_ple_shard.match(w_key)
-            if m_ple and q_raw.ndim == 2 and q_raw.shape[-1] * 8 == sc_raw.shape[-1] * 32:
-                _write_ple_q4_g32_part(
-                    int(m_ple.group(1)),
-                    int(m_ple.group(2)),
-                    q_raw,
-                    sc_raw.astype(np.float16),
-                    bi_raw.astype(np.float16),
-                )
-                classified_count += 1
-                return True
+            if m_ple and q_raw.ndim == 2:
+                if q_raw.shape[-1] * 8 == sc_raw.shape[-1] * 32:
+                    _write_ple_q4_g32_part(
+                        int(m_ple.group(1)),
+                        int(m_ple.group(2)),
+                        q_raw,
+                        sc_raw.astype(np.float16),
+                        bi_raw.astype(np.float16),
+                    )
+                    classified_count += 1
+                    return True
+                if q_raw.shape[-1] * 8 == sc_raw.shape[-1] * 64:
+                    _write_ple_q4_g32_part(
+                        int(m_ple.group(1)),
+                        int(m_ple.group(2)),
+                        q_raw,
+                        np.repeat(sc_raw.astype(np.float16), 2, axis=-1),
+                        np.repeat(bi_raw.astype(np.float16), 2, axis=-1),
+                    )
+                    classified_count += 1
+                    return True
 
             for rx, tag in ((re_sw_g, "g_mlx"), (re_sw_u, "u_mlx"), (re_sw_d, "d_mlx")):
                 msw = rx.match(w_key)
@@ -555,6 +566,7 @@ def convert_hf_checkpoint_to_zmoe(
 
     meta_names = (
         "config.json",
+        "generation_config.json",
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
