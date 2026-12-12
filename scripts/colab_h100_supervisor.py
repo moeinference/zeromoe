@@ -71,13 +71,14 @@ def run_supervisor() -> int:
     hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-ckpt")
     hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B")
     max_hours = float(os.environ.get("ZEROMOE_MAX_HOURS", "9.0"))
-    max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "40000"))
+    max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "18000"))
+    warmup_steps = int(os.environ.get("ZEROMOE_WARMUP_STEPS", "400"))
     ckpt_every_sec = int(os.environ.get("ZEROMOE_CKPT_EVERY_SEC", "900"))
     eval_every_sec = int(os.environ.get("ZEROMOE_EVAL_EVERY_SEC", "1800"))
     seq_len = int(os.environ.get("ZEROMOE_SEQ_LEN", "512"))
-    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "4"))
+    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "6"))
     grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "2"))
-    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "32"))
+    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "48"))
     max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
 
     print(
@@ -111,6 +112,8 @@ def run_supervisor() -> int:
             f"{rem_hours:.4f}",
             "--max-steps",
             str(max_steps),
+            "--warmup-steps",
+            str(warmup_steps),
             "--seq-len",
             str(seq_len),
             "--micro-batch",
@@ -148,13 +151,13 @@ def run_supervisor() -> int:
         last_hb = time.monotonic()
 
         while True:
-            events = sel.select(timeout=30.0)
+            events = sel.select(timeout=10.0)
             for key, _ in events:
                 line = key.fileobj.readline()
                 if line:
                     print(line, end="", flush=True)
             now = time.monotonic()
-            if now - last_hb >= 60.0:
+            if now - last_hb >= 20.0:
                 el_m = (now - t0) / 60.0
                 print(
                     f"[H100-Heartbeat | {el_m:6.1f}m] GPU: {_gpu_summary()} | DiskFree: {_disk_free_gb()} GiB",
