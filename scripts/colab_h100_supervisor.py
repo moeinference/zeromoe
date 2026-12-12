@@ -64,6 +64,13 @@ def ensure_teacher_slab(slab_dir: Path, prebuilt_repo: str) -> None:
 
 
 def run_supervisor() -> int:
+    sup_log = open("/content/supervisor.log", "a", encoding="utf-8")
+
+    def _emit(msg: str, *, end: str = "\n") -> None:
+        print(msg, end=end, flush=True)
+        sup_log.write(msg + end)
+        sup_log.flush()
+
     repo_root = Path(os.environ.get("ZEROMOE_REPO_DIR", "/content/zeromoe"))
     slab_dir = Path(os.environ.get("ZEROMOE_SLAB_DIR", "/content/zmoe_cache/models/qwen3.6-35b-a3b.zmoe"))
     ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_ckpt"))
@@ -81,10 +88,9 @@ def run_supervisor() -> int:
     anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "48"))
     max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
 
-    print(
+    _emit(
         f"[H100-Supervisor] Starting ZeroMoE-Draft H100 pipeline | GPU: {_gpu_summary()} | "
-        f"Disk Free: {_disk_free_gb()} GiB",
-        flush=True,
+        f"Disk Free: {_disk_free_gb()} GiB"
     )
     ensure_teacher_slab(slab_dir, prebuilt_repo)
 
@@ -136,7 +142,7 @@ def run_supervisor() -> int:
         py_path = str(repo_root / "python")
         env["PYTHONPATH"] = f"{py_path}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else py_path
 
-        print(f"[H100-Supervisor] Attempt {attempt + 1}/{max_restarts + 1}: launching trainer...", flush=True)
+        _emit(f"[H100-Supervisor] Attempt {attempt + 1}/{max_restarts + 1}: launching trainer...")
         proc = subprocess.Popen(
             cmd,
             env=env,
@@ -155,32 +161,28 @@ def run_supervisor() -> int:
             for key, _ in events:
                 line = key.fileobj.readline()
                 if line:
-                    print(line, end="", flush=True)
+                    _emit(line, end="")
             now = time.monotonic()
             if now - last_hb >= 20.0:
                 el_m = (now - t0) / 60.0
-                print(
-                    f"[H100-Heartbeat | {el_m:6.1f}m] GPU: {_gpu_summary()} | DiskFree: {_disk_free_gb()} GiB",
-                    flush=True,
-                )
+                _emit(f"[H100-Heartbeat | {el_m:6.1f}m] GPU: {_gpu_summary()} | DiskFree: {_disk_free_gb()} GiB")
                 last_hb = now
             if proc.poll() is not None:
                 rem = proc.stdout.read()
                 if rem:
-                    print(rem, end="", flush=True)
+                    _emit(rem, end="")
                 break
 
         sel.close()
         rc = int(proc.returncode or 0)
         if rc == 0:
-            print("[H100-Supervisor] Training completed cleanly with exit code 0!", flush=True)
+            _emit("[H100-Supervisor] Training completed cleanly with exit code 0!")
             return 0
 
         attempt += 1
-        print(
+        _emit(
             f"[H100-Supervisor] Warning: trainer exited with rc={rc}; "
-            f"restarting in 10s (attempt {attempt}/{max_restarts})...",
-            flush=True,
+            f"restarting in 10s (attempt {attempt}/{max_restarts})..."
         )
         time.sleep(10.0)
 
