@@ -11,7 +11,11 @@ import uuid
 from typing import Any
 
 from zeromoe.kernels import HAS_TORCH
-from zeromoe.serve.tokenizer_jinja import MultimodalNotSupportedError, SlabTokenizer
+from zeromoe.serve.tokenizer_jinja import (
+    MultimodalNotSupportedError,
+    SlabTokenizer,
+    parse_qwen_response,
+)
 from zeromoe.speculate import CascadedSpecEngine
 
 
@@ -387,12 +391,14 @@ class RawAsyncHttpServer:
                 return True
 
             is_chat = path == "/v1/chat/completions"
+            req_tools = req.get("tools") if is_chat else None
             try:
                 if is_chat:
                     prompt_str = self.tokenizer.render_chat_prompt(
                         req.get("messages", []),
-                        tools=req.get("tools"),
+                        tools=req_tools,
                         add_generation_prompt=bool(req.get("add_generation_prompt", True)),
+                        enable_thinking=req.get("enable_thinking"),
                     )
                     prompt_ids = self.tokenizer.encode(prompt_str)
                 else:
@@ -409,7 +415,8 @@ class RawAsyncHttpServer:
                 )
                 return True
 
-            max_toks = int(req.get("max_tokens", 256))
+            raw_max = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")
+            max_toks = int(raw_max if raw_max is not None else 2048)
             temp = float(req.get("temperature", 0.0))
             allowed_ids = req.get("allowed_token_ids")
             seed_text = req.get("reference_file_text")
@@ -427,21 +434,56 @@ class RawAsyncHttpServer:
                 writer.write(hdr)
                 await writer.drain()
 
-                def _emit_live_chunk(c_ids: list[int]) -> None:
-                    piece = self.tokenizer.decode(c_ids)
-                    choice = (
-                        {"index": 0, "delta": {"content": piece}, "finish_reason": None}
-                        if is_chat
-                        else {"index": 0, "text": piece, "finish_reason": None}
-                    )
+                def _write_sse_choice(choice_obj: dict[str, Any]) -> None:
                     ev = {
                         "id": req_id,
-                        "object": "chat.completion.chunk",
+                        "object": "chat.completion.chunk" if is_chat else "text_completion",
                         "created": created,
                         "model": mid,
-                        "choices": [choice],
+                        "choices": [choice_obj],
                     }
-                    writer.write(f"data: {json.dumps(ev)}\n\n".encode())
+                    writer.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode())
+
+                if is_chat:
+                    _write_sse_choice(
+                        {"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}
+                    )
+
+                emitted_ids: list[int] = []
+                sent_chars = 0
+                in_tool_capture = False
+
+                def _emit_live_chunk(c_ids: list[int]) -> None:
+                    nonlocal sent_chars, in_tool_capture
+                    emitted_ids.extend(c_ids)
+                    if in_tool_capture:
+                        return
+                    full_s = self.tokenizer.decode(emitted_ids)
+                    if is_chat:
+                        tc_pos = full_s.find("<tool_call>")
+                        if tc_pos != -1:
+                            if tc_pos > sent_chars:
+                                pre = full_s[sent_chars:tc_pos]
+                                if pre:
+                                    _write_sse_choice({"index": 0, "delta": {"content": pre}, "finish_reason": None})
+                                sent_chars = tc_pos
+                            in_tool_capture = True
+                            return
+                        # Hold back potential partial `<tool_call>` tag prefix at stream tail (`<`, `<tool`, ...)
+                        guard_pos = len(full_s)
+                        for pfx_len in range(min(11, len(full_s) - sent_chars), 0, -1):
+                            if "<tool_call>".startswith(full_s[-pfx_len:]):
+                                guard_pos = len(full_s) - pfx_len
+                                break
+                        if guard_pos > sent_chars:
+                            piece = full_s[sent_chars:guard_pos]
+                            sent_chars = guard_pos
+                            _write_sse_choice({"index": 0, "delta": {"content": piece}, "finish_reason": None})
+                    else:
+                        if len(full_s) > sent_chars:
+                            piece = full_s[sent_chars:]
+                            sent_chars = len(full_s)
+                            _write_sse_choice({"index": 0, "text": piece, "finish_reason": None})
 
                 async with self._lock:
                     res = self.engine.generate(
@@ -454,11 +496,43 @@ class RawAsyncHttpServer:
                         on_tokens=_emit_live_chunk,
                     )
                 self._record_result(res)
+
+                full_final = self.tokenizer.decode(res.output_tokens)
+                finish_reason = "length" if len(res.output_tokens) >= max_toks else "stop"
+                if is_chat:
+                    _, _, tool_calls = parse_qwen_response(full_final, tools=req_tools)
+                    if tool_calls:
+                        finish_reason = "tool_calls"
+                        for tc_idx, tc in enumerate(tool_calls):
+                            _write_sse_choice(
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": tc_idx,
+                                                "id": tc["id"],
+                                                "type": "function",
+                                                "function": tc["function"],
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            )
+                    elif not in_tool_capture and len(full_final) > sent_chars:
+                        rem = full_final[sent_chars:]
+                        if rem:
+                            _write_sse_choice({"index": 0, "delta": {"content": rem}, "finish_reason": None})
+                    _write_sse_choice({"index": 0, "delta": {}, "finish_reason": finish_reason})
+                else:
+                    _write_sse_choice({"index": 0, "text": "", "finish_reason": finish_reason})
+
                 stream_opts = req.get("stream_options") or {}
                 if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
                     u_ev = {
                         "id": req_id,
-                        "object": "chat.completion.chunk",
+                        "object": "chat.completion.chunk" if is_chat else "text_completion",
                         "created": created,
                         "model": mid,
                         "choices": [],
@@ -485,11 +559,18 @@ class RawAsyncHttpServer:
             self._record_result(res)
 
             out_text = self.tokenizer.decode(res.output_tokens)
-            choice = (
-                {"index": 0, "message": {"role": "assistant", "content": out_text}, "finish_reason": "stop"}
-                if is_chat
-                else {"index": 0, "text": out_text, "finish_reason": "stop"}
-            )
+            finish_reason = "length" if len(res.output_tokens) >= max_toks else "stop"
+            if is_chat:
+                clean_content, reasoning_content, tool_calls = parse_qwen_response(out_text, tools=req_tools)
+                msg_obj: dict[str, Any] = {"role": "assistant", "content": clean_content}
+                if reasoning_content:
+                    msg_obj["reasoning_content"] = reasoning_content
+                if tool_calls:
+                    msg_obj["tool_calls"] = tool_calls
+                    finish_reason = "tool_calls"
+                choice = {"index": 0, "message": msg_obj, "finish_reason": finish_reason}
+            else:
+                choice = {"index": 0, "text": out_text, "finish_reason": finish_reason}
             await self._send_json(
                 writer,
                 200,

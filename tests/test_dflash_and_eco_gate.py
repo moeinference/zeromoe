@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from safetensors.numpy import save_file
 
 from zeromoe.checkpoints.dflash_loader import pack_dflash_checkpoint_to_zmoe
+from zeromoe.kernels import HAS_TORCH
 from zeromoe.models.specs import resolve_model_spec
 from zeromoe.speculate.dflash_runner import DFlashRunner
 from zeromoe.speculate.eco_gate import EcoTruncationGate
@@ -141,6 +143,7 @@ def test_new_moe_adapter_specs_resolve() -> None:
     assert resolve_model_spec("qwen4_moe").family_id == "qwen4_moe"
 
 
+@pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")
 def test_specmoe_expert_budget_and_overlap_scorer() -> None:
     import torch
 

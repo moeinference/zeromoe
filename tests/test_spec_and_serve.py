@@ -212,3 +212,82 @@ def test_mcp_stdio_jsonrpc_roundtrip_and_cli_plan_bench(tmp_path: Path) -> None:
     report = json.loads(bench_json.read_text(encoding="utf-8"))
     assert "eval_perplexity" in report
     assert report["eval_perplexity"] > 1.0
+
+
+def test_qwen36_xml_tool_call_parsing_and_multiturn_jinja_normalization(tmp_path: Path) -> None:
+    from zeromoe.serve.tokenizer_jinja import SlabTokenizer, parse_qwen_response
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": {"type": "string"},
+                        "oldString": {"type": "string"},
+                        "replaceAll": {"type": "boolean"},
+                        "offset": {"type": "integer"},
+                    },
+                },
+            },
+        }
+    ]
+    raw_out = (
+        "<think>\nchecking indentation\n</think>\n\n"
+        "Updating the handler now.\n"
+        "<tool_call>\n"
+        "<function=edit>\n"
+        "<parameter=filePath>\n/content/app.py\n</parameter>\n"
+        "<parameter=oldString>\n    return x + 1\n</parameter>\n"
+        "<parameter=replaceAll>\ntrue\n</parameter>\n"
+        "<parameter=offset>\n12\n</parameter>\n"
+        "</function>\n"
+        "</tool_call><|im_end|>"
+    )
+    content, reasoning, tcs = parse_qwen_response(raw_out, tools=tools)
+    assert content == "Updating the handler now."
+    assert reasoning == "checking indentation"
+    assert len(tcs) == 1
+    assert tcs[0]["function"]["name"] == "edit"
+    parsed_args = json.loads(tcs[0]["function"]["arguments"])
+    assert parsed_args["filePath"] == "/content/app.py"
+    assert parsed_args["oldString"] == "    return x + 1"  # 4-space Python indent preserved!
+    assert parsed_args["replaceAll"] is True
+    assert parsed_args["offset"] == 12
+
+    # Verify multi-turn Jinja2 rendering with stringified OpenAI `arguments` + mid-turn `system` note
+    sdir = tmp_path / "jinja_tok"
+    sdir.mkdir()
+    (sdir / "chat_template.jinja").write_text(
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'system' and not loop.first -%}{{ raise_exception('bad sys') }}{%- endif -%}"
+        "[{{ m.role }}:{{ m.content }}]"
+        "{%- if m.tool_calls -%}"
+        "{%- for tc in m.tool_calls -%}"
+        "{%- for k, v in tc.function.arguments|items -%}({{ k }}={{ v }}){%- endfor -%}"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}",
+        encoding="utf-8",
+    )
+    tok = SlabTokenizer(sdir)
+    rendered = tok.render_chat_prompt(
+        [
+            {"role": "developer", "content": "You are OpenCode."},
+            {"role": "user", "content": "Run tests"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"pytest"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "1 passed"},
+            {"role": "system", "content": "Plan mode reminder"},
+        ],
+        tools=tools,
+    )
+    assert "(cmd=pytest)" in rendered
+    assert "[System Note]" in rendered
