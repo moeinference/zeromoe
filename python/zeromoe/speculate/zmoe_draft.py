@@ -105,11 +105,16 @@ class ZeroMoEDraftConfig:
         fr_vocab_size: int = 49152,
     ) -> ZeroMoEDraftConfig:
         num_l = len(model.blocks)
-        num_s = int(getattr(model, "num_streams", 1) or 1)
         h_emb = int(model.hidden_dim)
-        h_tap = h_emb * num_s if getattr(model, "final_gr", None) is not None else h_emb
+        h_tap = h_emb  # `model.py` mean-pools 4-stream hyper-connection taps to `[S, H]`
         num_e = int(model.manifest.num_experts)
         top_k = int(model.manifest.top_k)
+        model_theta = 1000000.0
+        for blk in model.blocks:
+            th = getattr(blk.mixer, "rope_theta", None)
+            if th is not None and float(th) > 0.0:
+                model_theta = float(th)
+                break
         hd = d_model // n_q_heads
         if hd * n_q_heads != d_model or (hd % 2) != 0:
             raise ValueError(f"d_model={d_model} must be divisible by n_q_heads={n_q_heads} with even head_dim")
@@ -126,6 +131,7 @@ class ZeroMoEDraftConfig:
             n_kv_heads=int(n_kv_heads),
             head_dim=hd,
             max_ctx=int(max_ctx),
+            rope_theta=model_theta,
             top_c=min(int(top_c), int(model.vocab_size)),
             weaver_dim=int(weaver_dim),
             weaver_ff=int(weaver_ff),
