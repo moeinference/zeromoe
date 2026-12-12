@@ -281,8 +281,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         eff_prof = active_runtime_profile(engine.model)
         sys.stderr.write(
             f"[ZeroMoE] Serving {engine.model.manifest.model_id} (Profile {eff_prof}) "
-            f"at http://{args.host}:{args.port}\n"
-            f"[ZeroMoE] Web Console: http://{args.host}:{args.port}  |  OpenAI API: http://{args.host}:{args.port}/v1\n"
+            f"at http://{args.host}:{args.port}/v1\n"
             f"[ZeroMoE] Run `zmoe top --url http://{args.host}:{args.port}` for live terminal telemetry.\n"
         )
         asyncio.run(serve_http(engine, tok, host=args.host, port=args.port))
@@ -656,7 +655,7 @@ def _print_welcome_overview() -> None:
     print("Quick start:")
     print("  zmoe run qwen3.6-35b              Download calibrated .zmoe and open streaming chat")
     print("  zmoe run qwen3.6-35b --profile N  Run Nested 2+2 Exact-4bit (saves ~6-8 GiB VRAM)")
-    print("  zmoe run qwen3.6-35b --serve      Start OpenAI /v1 server + Web Console on :8000")
+    print("  zmoe run qwen3.6-35b --serve      Start universal OpenAI /v1 connector on :8000")
     print("  zmoe top                          Live 3-tier HBM/RAM/NVMe telemetry monitor")
     print("  zmoe list                         List cached .zmoe models and curated aliases")
     print("  zmoe doctor                       Verify hardware, MLX/CUDA/Triton, and cache health")
@@ -752,7 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_flags(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 
-    p_serve = sub.add_parser("serve", help="Start OpenAI-compatible /v1 HTTP server and Swiss web console")
+    p_serve = sub.add_parser("serve", help="Start universal OpenAI-compatible /v1 HTTP connector")
     p_serve.add_argument("slab", help="Path to <model>.zmoe directory")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)

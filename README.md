@@ -161,7 +161,7 @@ zmoe run olmoe
 # Run Qwen3.6-35B in exact 4-bit Nested 2+2 mode (Profile N, ~6-8 GiB less VRAM than full 4-bit)
 zmoe run qwen3.6-35b --profile N
 
-# Serve OpenAI-compatible /v1 HTTP + built-in Web Console (http://127.0.0.1:8000) and live TUI
+# Serve universal OpenAI-compatible /v1 HTTP connector and live TUI
 zmoe run qwen3.6-35b --serve --port 8000
 zmoe top --url http://127.0.0.1:8000
 

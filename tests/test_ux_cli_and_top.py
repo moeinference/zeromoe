@@ -167,12 +167,13 @@ def test_cli_welcome_doctor_version_and_clean_errors(capsys: pytest.CaptureFixtu
     assert "Traceback" not in err_out
 
 
-def test_http_web_console_favicon_cors_and_cudagraph_prefill_guard() -> None:
-    import asyncio
+def test_openai_connector_cors_and_cudagraph_prefill_guard() -> None:
+    import threading
+    import urllib.request
     from types import SimpleNamespace
 
     from zeromoe.models.cuda_graph import CUDAGraphDecodeMixin
-    from zeromoe.serve.raw_http import RawAsyncHttpServer
+    from zeromoe.serve.raw_http import OpenAIConnectorServer
 
     # 1. Non-speculative CUDAGraph guard: short 2..12 token prompts must fall through to eager prefill
     class _DummyGraphModel(CUDAGraphDecodeMixin):
@@ -189,7 +190,7 @@ def test_http_web_console_favicon_cors_and_cudagraph_prefill_guard() -> None:
     dummy_m = _DummyGraphModel()
     assert dummy_m._try_replay_cuda_graph([1, 2, 3, 4]) is None
 
-    # 2. RawAsyncHttpServer serves Web Console (`GET /`), light icon (`GET /favicon.svg`), and CORS (`OPTIONS`)
+    # 2. Universal OpenAI /v1 connector exposes /v1/models, /v1/metrics, and CORS OPTIONS cleanly
     fake_engine = SimpleNamespace(
         model=SimpleNamespace(
             manifest=SimpleNamespace(
@@ -204,6 +205,7 @@ def test_http_web_console_favicon_cors_and_cudagraph_prefill_guard() -> None:
             backend="mlx",
             is_mode_a=True,
             is_nested_4bit=True,
+            _cg_max_seq_len=32768,
             pool=SimpleNamespace(
                 policy="nested-4bit",
                 hot_cap=128,
@@ -221,38 +223,20 @@ def test_http_web_console_favicon_cors_and_cudagraph_prefill_guard() -> None:
         state_cache=SimpleNamespace(telemetry=SimpleNamespace(matched_tokens=64, computed_tokens=36)),
         survival_policy=SimpleNamespace(regime="pcie_uva"),
     )
-    srv = RawAsyncHttpServer(fake_engine, tokenizer=None)  # type: ignore[arg-type]
+    httpd = OpenAIConnectorServer(("127.0.0.1", 0), fake_engine, tokenizer=None)  # type: ignore[arg-type]
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/metrics", timeout=5) as r_m:
+            data_m = json.loads(r_m.read().decode("utf-8"))
+            assert data_m["profile"] == "N"
+            assert data_m["max_seq_len"] == 32768
+            assert r_m.headers.get("Access-Control-Allow-Origin") == "*"
 
-    class _BufWriter:
-        def __init__(self) -> None:
-            self.buf = bytearray()
-
-        def write(self, data: bytes) -> None:
-            self.buf.extend(data)
-
-        async def drain(self) -> None:
-            return None
-
-    async def _exercise() -> None:
-        w_root = _BufWriter()
-        await srv._dispatch("GET", "/", b"", w_root)  # type: ignore[arg-type]
-        txt_root = w_root.buf.decode("utf-8")
-        assert "HTTP/1.1 200 OK" in txt_root
-        assert "Access-Control-Allow-Origin: *" in txt_root
-        assert "MOE INFERENCE LAB · V1.0.0" in txt_root
-        assert "Profile N" in txt_root
-        assert "#F04E23" in txt_root
-
-        w_icon = _BufWriter()
-        await srv._dispatch("GET", "/favicon.svg", b"", w_icon)  # type: ignore[arg-type]
-        txt_icon = w_icon.buf.decode("utf-8")
-        assert "image/svg+xml" in txt_icon
-        assert "<svg" in txt_icon
-
-        w_opt = _BufWriter()
-        await srv._dispatch("OPTIONS", "/v1/chat/completions", b"", w_opt)  # type: ignore[arg-type]
-        txt_opt = w_opt.buf.decode("utf-8")
-        assert "HTTP/1.1 204 No Content" in txt_opt
-        assert "Access-Control-Allow-Methods: GET, POST, OPTIONS" in txt_opt
-
-    asyncio.run(_exercise())
+        req_opt = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", method="OPTIONS")
+        with urllib.request.urlopen(req_opt, timeout=5) as r_o:
+            assert r_o.status == 204
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

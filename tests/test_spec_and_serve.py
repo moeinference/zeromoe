@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 from pathlib import Path
@@ -14,7 +13,7 @@ from zeromoe.cache import HybridStateCache
 from zeromoe.cli import main as cli_main
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models import HybridMoEModel
-from zeromoe.serve import RawAsyncHttpServer, SlabTokenizer, run_mcp_stdio_loop
+from zeromoe.serve import SlabTokenizer, run_mcp_stdio_loop
 from zeromoe.speculate import CascadedSpecEngine, StaircaseConfidenceGate
 
 
@@ -94,50 +93,50 @@ def test_cascaded_spec_engine_100_percent_greedy_parity_and_multi_branch_radix(
 
 
 def test_raw_http_v1_chat_passthrough_sse_and_400_multimodal_rejection(tmp_path: Path) -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from zeromoe.serve.raw_http import OpenAIConnectorServer
+
     slab_dir = tmp_path / "qwen4_http.zmoe"
     _build_synthetic_qwen4_slab(slab_dir)
     model = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0)
     tok = SlabTokenizer(slab_dir, vocab_size=model.vocab_size)
     engine = CascadedSpecEngine(model, state_cache=HybridStateCache(block_size=4))
-    app = RawAsyncHttpServer(engine, tok)
+    httpd = OpenAIConnectorServer(("127.0.0.1", 0), engine, tok)
+    port = httpd.server_address[1]
+    err_box: list[BaseException] = []
 
-    async def _run_http_checks() -> None:
-        server = await asyncio.start_server(app.handle_client, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
+    def _req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return err.code, err.read().decode("utf-8")
 
-        async def _raw_req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
-            r, w = await asyncio.open_connection("127.0.0.1", port)
-            payload = json.dumps(body).encode("utf-8") if body is not None else b""
-            req = (
-                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
-            ).encode("latin-1") + payload
-            w.write(req)
-            await w.drain()
-            raw_resp = await r.read()
-            w.close()
-            await w.wait_closed()
-            hdr_b, body_b = raw_resp.split(b"\r\n\r\n", 1)
-            status_code = int(hdr_b.splitlines()[0].split()[1])
-            return status_code, body_b.decode("utf-8")
-
-        async with server:
-            st_health, b_health = await _raw_req("GET", "/health")
+    def _client_worker() -> None:
+        try:
+            st_health, b_health = _req("GET", "/health")
             assert st_health == 200
             assert json.loads(b_health)["status"] == "ok"
 
-            # Valid text/code chat request
-            st_chat, b_chat = await _raw_req(
+            st_chat, b_chat = _req(
                 "POST",
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "def add(a, b):"}], "max_tokens": 8},
             )
             assert st_chat == 200
-            parsed = json.loads(b_chat)
-            assert parsed["usage"]["completion_tokens"] == 8
+            assert json.loads(b_chat)["usage"]["completion_tokens"] == 8
 
-            # SSE streaming request
-            st_sse, b_sse = await _raw_req(
+            st_sse, b_sse = _req(
                 "POST",
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "def add(a, b):"}], "max_tokens": 6, "stream": True},
@@ -145,8 +144,7 @@ def test_raw_http_v1_chat_passthrough_sse_and_400_multimodal_rejection(tmp_path:
             assert st_sse == 200
             assert "data: [DONE]" in b_sse
 
-            # Multimodal image_url content block MUST be rejected with HTTP 400!
-            st_mm, b_mm = await _raw_req(
+            st_mm, b_mm = _req(
                 "POST",
                 "/v1/chat/completions",
                 {
@@ -163,8 +161,20 @@ def test_raw_http_v1_chat_passthrough_sse_and_400_multimodal_rejection(tmp_path:
             )
             assert st_mm == 400
             assert json.loads(b_mm)["error"]["code"] == "multimodal_disabled"
+        except BaseException as exc:
+            err_box.append(exc)
+        finally:
+            httpd.shutdown()
 
-    asyncio.run(_run_http_checks())
+    t = threading.Thread(target=_client_worker, daemon=True)
+    t.start()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        t.join(timeout=5)
+    if err_box:
+        raise err_box[0]
 
 
 def test_mcp_stdio_jsonrpc_roundtrip_and_cli_plan_bench(tmp_path: Path) -> None:

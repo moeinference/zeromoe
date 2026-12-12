@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from zeromoe.bench import (
 )
 from zeromoe.cli import main as cli_main
 from zeromoe.models import HybridMoEModel
-from zeromoe.serve import RawAsyncHttpServer, SlabTokenizer
+from zeromoe.serve import SlabTokenizer
 from zeromoe.speculate import MoESpecEngine
 
 
@@ -49,21 +48,24 @@ def test_standard_suites_offline_loaders_and_inprocess_runner(tmp_path: Path) ->
 
 
 def test_openai_v1_sse_endpoint_benchmark_harness(tmp_path: Path) -> None:
+    import threading
+
+    from zeromoe.serve.raw_http import OpenAIConnectorServer
+
     slab_dir = tmp_path / "qwen4_sse_bench.zmoe"
     _build_synthetic_qwen4_slab(slab_dir)
     model = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0)
     tok = SlabTokenizer(slab_dir, vocab_size=model.vocab_size)
     engine = MoESpecEngine(model)
-    app = RawAsyncHttpServer(engine, tok)
+    httpd = OpenAIConnectorServer(("127.0.0.1", 0), engine, tok)
+    port = int(httpd.server_address[1])
+    endpoint = f"http://127.0.0.1:{port}/v1"
+    err_box: list[BaseException] = []
 
-    async def _run() -> None:
-        srv = await asyncio.start_server(app.handle_client, "127.0.0.1", 0)
-        port = int(srv.sockets[0].getsockname()[1])
-        endpoint = f"http://127.0.0.1:{port}/v1"
-        async with srv:
+    def _client_worker() -> None:
+        try:
             he_samples = load_suite_samples("humaneval", limit=2, offline=True)
-            ep_sum = await asyncio.to_thread(
-                run_suite_endpoint,
+            ep_sum = run_suite_endpoint(
                 endpoint,
                 he_samples,
                 suite_name="humaneval",
@@ -76,8 +78,7 @@ def test_openai_v1_sse_endpoint_benchmark_harness(tmp_path: Path) -> None:
 
             json_out = tmp_path / "ep_bench.json"
             md_out = tmp_path / "ep_bench.md"
-            rc = await asyncio.to_thread(
-                cli_main,
+            rc = cli_main(
                 [
                     "bench",
                     "--endpoint",
@@ -92,12 +93,24 @@ def test_openai_v1_sse_endpoint_benchmark_harness(tmp_path: Path) -> None:
                     str(json_out),
                     "--md-out",
                     str(md_out),
-                ],
+                ]
             )
             assert rc == 0
             parsed = json.loads(json_out.read_text(encoding="utf-8"))
             assert parsed["suites"][0]["suite"] == "speed-bench"
             assert parsed["suites"][0]["total_completion_tokens"] == 5
             assert "| `speed-bench` |" in md_out.read_text(encoding="utf-8")
+        except BaseException as exc:
+            err_box.append(exc)
+        finally:
+            httpd.shutdown()
 
-    asyncio.run(_run())
+    t = threading.Thread(target=_client_worker, daemon=True)
+    t.start()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        t.join(timeout=5)
+    if err_box:
+        raise err_box[0]
