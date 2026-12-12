@@ -355,7 +355,6 @@ class FourStreamGatedResidual:
             else:
                 mx.eval(self.hc_norm_w, self.down_wt, self.up_wt, self._eps_mlx)
         else:
-            self._down_inj_wt = None
             self._eps_mlx = None
             dt = preferred_torch_dtype(device)
             self.hc_norm_w = torch.as_tensor(w_f32, device=device, dtype=dt)
@@ -367,6 +366,9 @@ class FourStreamGatedResidual:
                 torch.as_tensor((inj_arr.astype(np.float32) / float(self.num_streams)).T, device=device, dtype=dt)
                 if inj_arr is not None
                 else None
+            )
+            self._down_inj_wt = (
+                torch.cat([self.down_wt, self.inj_wt], dim=1).contiguous() if self.inj_wt is not None else None
             )
 
     def read(self, hyper: Any) -> tuple[Any, Any | None]:
@@ -383,6 +385,13 @@ class FourStreamGatedResidual:
         r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         norm = (hf * r).to(hyper.dtype) * self.hc_norm_w.unsqueeze(0)
         norm_flat = norm.reshape(s_len, c * h)
+        if self._down_inj_wt is not None:
+            di = norm_flat @ self._down_inj_wt
+            low = F.silu(di[:, :-c].to(torch.float32)).to(hyper.dtype)
+            inj = (2.0 * torch.sigmoid(di[:, -c:].to(torch.float32))).to(hyper.dtype)
+            mix = (low @ self.up_wt).reshape(s_len, c, h)
+            mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)
+            return mixed, inj
         low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(hyper.dtype)
         mix = (low @ self.up_wt).reshape(s_len, c, h)
         mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)

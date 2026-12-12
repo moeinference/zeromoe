@@ -148,9 +148,30 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 self.idx_k_wt = torch.as_tensor(idx_k_w.T, device=device, dtype=dt)
         self._idx_k_cache: Any = None
 
+    @property
+    def sparse_budget(self) -> int:
+        return self.max_selected_blocks * self.block_size + self.local_tail_tokens
+
+    def enable_static_kv(self, max_seq_len: int) -> None:
+        """Pre-allocate fixed-address KV + QSA indexer caches for zero-sync Whole-Model `CUDAGraph` replay."""
+        super().enable_static_kv(max_seq_len)
+        if self.backend != "torch":
+            return
+        cap = int(max_seq_len)
+        nik = torch.zeros((cap, self.index_dim), device=self.device, dtype=self._torch_dtype)
+        if self._idx_k_cache is not None and self._kv_len > 0:
+            n_copy = min(self._kv_len, cap)
+            nik[:n_copy].copy_(self._idx_k_cache[:n_copy])
+        self._idx_k_cache = nik
+
     def reset_state(self) -> None:
+        old_len = getattr(self, "_kv_len", 0)
         super().reset_state()
-        self._idx_k_cache = None
+        if self._static_kv_cap > 0 and self.backend == "torch":
+            if self._idx_k_cache is not None and old_len > 0:
+                self._idx_k_cache[: min(int(old_len), self._static_kv_cap)].zero_()
+        else:
+            self._idx_k_cache = None
 
     def export_state(self, cursor_only: bool = False) -> Any:
         base = super().export_state(cursor_only=cursor_only)
@@ -160,6 +181,8 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
             return (*base, "cursor")
         if self.backend == "mlx":
             return (*base, self._idx_k_cache[: self._kv_len] * 1)
+        if self._static_kv_cap > 0 and str(self.device).startswith("cuda"):
+            return (*base, self._idx_k_cache[: self._kv_len].detach().to("cpu").clone())
         return (*base, self._idx_k_cache[: self._kv_len].clone())
 
     def import_state(self, state: Any) -> None:
@@ -175,9 +198,11 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 nik = mx.zeros((cap, self.index_dim), dtype=idx_c.dtype)
                 nik[: int(kv_len)] = idx_c
                 self._idx_k_cache = nik
+            elif self._static_kv_cap > 0 and self._idx_k_cache is not None and int(kv_len) <= self._static_kv_cap:
+                self._idx_k_cache[: int(kv_len)].copy_(idx_c.to(self.device))
             else:
-                self._idx_k_cache = idx_c.clone()
-        else:
+                self._idx_k_cache = idx_c.to(self.device).clone()
+        elif self._static_kv_cap == 0:
             self._idx_k_cache = None
 
     def commit_speculative_tree(
@@ -204,7 +229,7 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
 
     def forward(self, x: Any) -> Any:
         t_len = int(x.shape[0])
-        sparse_budget = self.max_selected_blocks * self.block_size + self.local_tail_tokens
+        sparse_budget = self.sparse_budget
         start = self._kv_len
         need_ik = start + t_len
 
@@ -230,11 +255,27 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
             self._idx_k_cache[start:need_ik] = ik_new
         else:
             if self.is_q38_indexer:
-                ip = x @ self.idx_qk_wt
-                iq_proj = ip[:, : self.idx_q_heads * self.index_dim]
-                ik_new = ip[:, self.idx_q_heads * self.index_dim :]
+                if use_full_dense_window:
+                    ik_new = x @ self.idx_k_only_wt
+                else:
+                    ip = x @ self.idx_qk_wt
+                    iq_proj = ip[:, : self.idx_q_heads * self.index_dim]
+                    ik_new = ip[:, self.idx_q_heads * self.index_dim :]
             else:
                 ik_new = x @ self.idx_k_wt
+
+            if (
+                use_full_dense_window
+                and self._static_kv_cap > 0
+                and self._kv_pos_gpu is not None
+                and self._idx_k_cache is not None
+                and need_ik <= self._static_kv_cap
+            ):
+                # Zero-sync GPU-cursor scatter (100% CUDAGraph-capturable without Python `start` dependency!)
+                pos_idx = self._kv_pos_gpu + torch.arange(t_len, device=self.device, dtype=torch.int64)
+                self._idx_k_cache.index_copy_(0, pos_idx, ik_new)
+                return super().forward(x)
+
             if self._idx_k_cache is None or int(self._idx_k_cache.shape[0]) < need_ik:
                 cur_c = 0 if self._idx_k_cache is None else int(self._idx_k_cache.shape[0])
                 cap_ik = max(need_ik + 64, 256 if cur_c == 0 else cur_c * 2)

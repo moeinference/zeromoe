@@ -50,22 +50,26 @@ class CUDAGraphDecodeMixin:
             or not torch.cuda.is_available()
             or not getattr(self, "is_mode_a", False)
             or self.ple_layer is not None
-            or self.q38_ple_layer is not None
-            or self.final_gr is not None
         ):
             return False
         for blk in self.blocks:
-            if isinstance(blk.mixer, StandardGQAMixer) and not isinstance(blk.mixer, QwenSparseAttentionMixer):
+            if isinstance(blk.mixer, StandardGQAMixer | QwenSparseAttentionMixer):
                 blk.mixer.enable_static_kv(max_seq_len)
             elif isinstance(blk.mixer, GatedDeltaNetMixer):
                 blk.mixer.enable_static_spec_ring(max_spec_m)
+        if self.q38_ple_layer is not None:
+            self.q38_ple_layer.enable_static_spec_ring(max_spec_m)
         if self.mtp_weights is not None and self.mtp_weights.mtp_block is not None:
             m_mix = self.mtp_weights.mtp_block.mixer
-            if isinstance(m_mix, StandardGQAMixer) and not isinstance(m_mix, QwenSparseAttentionMixer):
+            if isinstance(m_mix, StandardGQAMixer | QwenSparseAttentionMixer):
                 m_mix.enable_static_kv(max_seq_len)
         self._cg_enabled = True
         self._cg_max_seq_len = int(max_seq_len)
         self._cg_max_spec_m = int(max_spec_m)
+        self._cg_qsa_budget = min(
+            (int(blk.mixer.sparse_budget) for blk in self.blocks if isinstance(blk.mixer, QwenSparseAttentionMixer)),
+            default=0,
+        )
         self._reset_cuda_graphs()
         return True
 
@@ -76,6 +80,8 @@ class CUDAGraphDecodeMixin:
             self._cg_dflash_caps.clear()
         if hasattr(self, "_cg_tree_bufs"):
             self._cg_tree_bufs.clear()
+        if hasattr(self, "_cg_ple_bufs"):
+            self._cg_ple_bufs.clear()
         if hasattr(self, "_cg_gdn_commit_graphs"):
             self._cg_gdn_commit_graphs.clear()
         if hasattr(self, "_dflash_captured_layers"):
@@ -132,8 +138,84 @@ class CUDAGraphDecodeMixin:
         cap_ids = tuple(getattr(self, "_dflash_capture_ids", ()))
         cap_idx_pos = {lid: p for p, lid in enumerate(cap_ids)}
         cap_bufs = [torch.empty((m_tok, self.hidden_dim), device=self.device, dtype=dt) for _ in cap_ids]
+        in_ple_emb = (
+            torch.zeros((m_tok, self.q38_ple_layer.ple_dim), device=self.device, dtype=dt)
+            if self.q38_ple_layer is not None
+            else None
+        )
+
+        tree_bufs: dict[str, Any] | None = None
+        if is_spec and (draft_kind == 0) and m_tok >= 2:
+            # Single contiguous packed GPU buffer `[7 * m_tok]` + pinned CPU staging for 1-shot async H2D copy!
+            packed_dev = torch.zeros((7 * m_tok,), device=self.device, dtype=torch.int32)
+            t_parent = packed_dev[0:m_tok]
+            t_depth = packed_dev[m_tok : 2 * m_tok]
+            t_anc = packed_dev[2 * m_tok : 3 * m_tok]
+            t_conv = packed_dev[3 * m_tok : 7 * m_tok].view(m_tok, 4)
+            t_parent.copy_(torch.tensor([-1] + list(range(m_tok - 1)), dtype=torch.int32))
+            t_depth.copy_(torch.arange(m_tok, dtype=torch.int32))
+            t_anc.copy_(torch.tensor([(1 << (i + 1)) - 1 for i in range(m_tok)], dtype=torch.int32))
+            t_conv.copy_(torch.tensor([[i - 3 + k for k in range(4)] for i in range(m_tok)], dtype=torch.int32))
+            pinned_cpu = torch.zeros((7 * m_tok,), dtype=torch.int32).pin_memory()
+            tree_bufs = {
+                "packed_dev": packed_dev,
+                "pinned_cpu": pinned_cpu,
+                "parent_dev": t_parent,
+                "depth_dev": t_depth,
+                "anc_mask_dev": t_anc,
+                "conv_src_dev": t_conv,
+                "last_key": None,
+            }
+            for blk in self.blocks:
+                if hasattr(blk.mixer, "set_tree_metadata"):
+                    blk.mixer.set_tree_metadata(tree_bufs)
 
         def _body() -> tuple[Any, Any]:
+            if self.final_gr is not None:
+                h4 = in_h.unsqueeze(1).expand(m_tok, self.num_streams, self.hidden_dim).clone()  # type: ignore[attr-defined]
+                n_blk = len(self.blocks)
+                pf_armed = [False, False]
+                p_dev = tree_bufs["parent_dev"] if tree_bufs is not None else None
+                for idx, blk in enumerate(self.blocks):
+                    if in_ple_emb is not None and self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:  # type: ignore[attr-defined]
+                        h4 = h4 + self.q38_ple_layer.forward_from_emb_gpu(
+                            in_ple_emb, h4, is_spec=is_spec, parent_dev=p_dev
+                        )
+                    h_mid = blk.forward_mixer_stage(h4)
+                    assert blk.mlp_gr is not None
+                    moe_in, mlp_inj = blk.mlp_gr.read(h_mid)
+                    y_shared = None
+                    if pingpong_pf is not None and (idx + 1) < n_blk:
+                        nxt_blk = self.blocks[idx + 1]
+                        nxt_bank = nxt_blk.moe.cuda_bank
+                        if nxt_bank is not None and nxt_bank.has_cold:
+                            if blk.moe.shared_expert is not None:
+                                y_shared = blk.moe.shared_expert(moe_in)
+                                h_pred = blk.mlp_gr.apply(h_mid, y_shared, mlp_inj)
+                            else:
+                                h_pred = h_mid
+                            rin_nxt = nxt_blk.prepare_moe_router_input(h_pred)
+                            k_pred = (
+                                min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
+                                if m_tok == 1
+                                else nxt_blk.moe.router.top_k
+                            )
+                            pred_nxt = nxt_blk.moe.router.predict_top_m(rin_nxt, top_m=k_pred)
+                            nxt_p = (idx + 1) & 1
+                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p)
+                            pf_armed[nxt_p] = True
+                    cur_p = idx & 1
+                    st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
+                    pf_armed[cur_p] = False
+                    moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
+                    h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
+                    if idx in cap_idx_pos:
+                        cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
+                mixed_final, _ = self.final_gr.read(h4)
+                logits = self.project_logits(mixed_final, already_normed=True)  # type: ignore[attr-defined]
+                out_h = h4.reshape(m_tok, self.num_streams * self.hidden_dim)  # type: ignore[attr-defined]
+                return logits, out_h
+
             h = in_h
             can_fuse_res = (
                 HAS_FUSED_TRITON
@@ -201,32 +283,6 @@ class CUDAGraphDecodeMixin:
             out_h = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
             return logits, out_h
 
-        tree_bufs: dict[str, Any] | None = None
-        if is_spec and (draft_kind == 0) and m_tok >= 2:
-            # Single contiguous packed GPU buffer `[7 * m_tok]` + pinned CPU staging for 1-shot async H2D copy!
-            packed_dev = torch.zeros((7 * m_tok,), device=self.device, dtype=torch.int32)
-            t_parent = packed_dev[0:m_tok]
-            t_depth = packed_dev[m_tok : 2 * m_tok]
-            t_anc = packed_dev[2 * m_tok : 3 * m_tok]
-            t_conv = packed_dev[3 * m_tok : 7 * m_tok].view(m_tok, 4)
-            t_parent.copy_(torch.tensor([-1] + list(range(m_tok - 1)), dtype=torch.int32))
-            t_depth.copy_(torch.arange(m_tok, dtype=torch.int32))
-            t_anc.copy_(torch.tensor([(1 << (i + 1)) - 1 for i in range(m_tok)], dtype=torch.int32))
-            t_conv.copy_(torch.tensor([[i - 3 + k for k in range(4)] for i in range(m_tok)], dtype=torch.int32))
-            pinned_cpu = torch.zeros((7 * m_tok,), dtype=torch.int32).pin_memory()
-            tree_bufs = {
-                "packed_dev": packed_dev,
-                "pinned_cpu": pinned_cpu,
-                "parent_dev": t_parent,
-                "depth_dev": t_depth,
-                "anc_mask_dev": t_anc,
-                "conv_src_dev": t_conv,
-                "last_key": None,
-            }
-            for blk in self.blocks:
-                if hasattr(blk.mixer, "set_tree_metadata"):
-                    blk.mixer.set_tree_metadata(tree_bufs)
-
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
@@ -234,6 +290,8 @@ class CUDAGraphDecodeMixin:
                 if is_spec:
                     for blk in self.blocks:
                         blk.mixer.begin_speculative()
+                    if self.q38_ple_layer is not None:
+                        self.q38_ple_layer.begin_speculative()
                 _ = _body()
         torch.cuda.current_stream(self.device).wait_stream(s)
         self.import_prefix_state(saved_state)  # type: ignore[attr-defined]
@@ -241,6 +299,8 @@ class CUDAGraphDecodeMixin:
         if is_spec:
             for blk in self.blocks:
                 blk.mixer.begin_speculative()
+            if self.q38_ple_layer is not None:
+                self.q38_ple_layer.begin_speculative()
 
         gc.collect()
         torch.cuda.synchronize()
@@ -264,6 +324,8 @@ class CUDAGraphDecodeMixin:
         if is_spec:
             for blk in self.blocks:
                 blk.mixer.begin_speculative()
+            if self.q38_ple_layer is not None:
+                self.q38_ple_layer.begin_speculative()
 
         entry = (g, in_h, out_logits, out_hidden)
         self._cg_graphs[(m_tok, is_spec, draft_kind)] = entry
@@ -274,12 +336,18 @@ class CUDAGraphDecodeMixin:
             self._cg_tree_bufs: dict[tuple[int, bool, int], dict[str, Any]] = {}
         if tree_bufs is not None:
             self._cg_tree_bufs[(m_tok, is_spec, draft_kind)] = tree_bufs
+        if not hasattr(self, "_cg_ple_bufs"):
+            self._cg_ple_bufs: dict[tuple[int, bool, int], Any] = {}
+        if in_ple_emb is not None:
+            self._cg_ple_bufs[(m_tok, is_spec, draft_kind)] = in_ple_emb
         return entry
 
     def _try_replay_cuda_graph(self, ids_list: list[int], tree_plan: Any | None = None) -> tuple[Any, Any] | None:
         m_tok = len(ids_list)
         cur_seq = self.seq_len()  # type: ignore[attr-defined]
-        if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= self._cg_max_seq_len):
+        qsa_b = int(getattr(self, "_cg_qsa_budget", 0) or 0)
+        eff_max_seq = min(self._cg_max_seq_len, qsa_b) if qsa_b > 0 else self._cg_max_seq_len
+        if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= eff_max_seq):
             return None
         is_spec = self._spec_hist_len is not None
         if (not is_spec) and m_tok > 1:
@@ -296,7 +364,7 @@ class CUDAGraphDecodeMixin:
                 (b for b in (2, 3, 4, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
                 m_tok,
             )
-            if (cur_seq + m_bucket) > self._cg_max_seq_len:
+            if (cur_seq + m_bucket) > eff_max_seq:
                 m_bucket = m_tok
         else:
             m_bucket = m_tok
@@ -331,6 +399,10 @@ class CUDAGraphDecodeMixin:
                 tree_bufs["packed_dev"].copy_(cpu_buf, non_blocking=True)
                 tree_bufs["last_key"] = topo_sig
         run_ids = ids_list if m_bucket == m_tok else (ids_list + [ids_list[-1]] * (m_bucket - m_tok))
+        in_ple_emb = getattr(self, "_cg_ple_bufs", {}).get(key)
+        if in_ple_emb is not None and self.q38_ple_layer is not None:
+            ple_np = self.q38_ple_layer.gather_embeddings_cpu(run_ids, tree_plan=tree_plan)
+            in_ple_emb.copy_(torch.from_numpy(ple_np).to(dtype=in_ple_emb.dtype), non_blocking=True)
         h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
         in_h.copy_(h_in)
         g.replay()

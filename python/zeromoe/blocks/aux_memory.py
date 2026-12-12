@@ -158,14 +158,30 @@ class Qwen38PLELayer:
         self._ring: Any = None
         self._spec_active = False
         self._spec_snaps: list[tuple[list[int], Any]] = []
+        self._cg_ring_cap: int = 0
+        self._cg_ring_buf: Any = None
+        self._cg_hist_snaps: list[list[int]] = []
         self.reset_state()
+
+    def enable_static_spec_ring(self, max_spec_m: int) -> None:
+        """Pre-allocate static GPU conv-ring snapshot buffer `[max_spec_m + 1, 9, W]` for `CUDAGraph` replay."""
+        if self.backend != "torch" or not HAS_TORCH:
+            return
+        cap = max(1, int(max_spec_m))
+        self._cg_ring_cap = cap
+        self._cg_ring_buf = torch.zeros(
+            (cap + 1, self.ring_len, self.width), device=self.device, dtype=self._torch_dtype
+        )
 
     def reset_state(self) -> None:
         self._history = []
         self._spec_active = False
         self._spec_snaps.clear()
+        self._cg_hist_snaps.clear()
         if self.backend == "mlx":
             self._ring = mx.zeros((self.ring_len, self.width), dtype=mx.float16)
+        elif self._ring is not None and self._cg_ring_cap > 0:
+            self._ring.zero_()
         else:
             self._ring = torch.zeros((self.ring_len, self.width), device=self.device, dtype=self._torch_dtype)
 
@@ -176,10 +192,23 @@ class Qwen38PLELayer:
 
     def begin_speculative(self) -> None:
         self._spec_active = True
-        self._spec_snaps = [self._clone_snap()]
+        if self._cg_ring_cap > 0 and self._cg_ring_buf is not None:
+            self._spec_snaps.clear()
+            self._cg_hist_snaps = [list(self._history)]
+        else:
+            self._spec_snaps = [self._clone_snap()]
 
     def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
         if not self._spec_active:
+            return
+        if self._cg_ring_cap > 0 and self._cg_ring_buf is not None and not self._spec_snaps:
+            slot = int(n_accepted)
+            if 0 <= slot < len(self._cg_hist_snaps):
+                self._history = list(self._cg_hist_snaps[slot])
+            if 0 <= slot <= self._cg_ring_cap:
+                self._ring.copy_(self._cg_ring_buf[slot])
+            self._cg_hist_snaps.clear()
+            self._spec_active = False
             return
         if n_accepted < len(self._spec_snaps):
             hist, rg = self._spec_snaps[n_accepted]
@@ -196,6 +225,14 @@ class Qwen38PLELayer:
         if not self._spec_active:
             return
         slot = (int(accepted_path[-1]) + 1) if accepted_path else 0
+        if self._cg_ring_cap > 0 and self._cg_ring_buf is not None and not self._spec_snaps:
+            if 0 <= slot < len(self._cg_hist_snaps):
+                self._history = list(self._cg_hist_snaps[slot])
+            if 0 <= slot <= self._cg_ring_cap:
+                self._ring.copy_(self._cg_ring_buf[slot])
+            self._cg_hist_snaps.clear()
+            self._spec_active = False
+            return
         if 0 <= slot < len(self._spec_snaps):
             hist, rg = self._spec_snaps[slot]
             self._history = list(hist)
@@ -388,4 +425,114 @@ class Qwen38PLELayer:
             for s_i in range(s_len):
                 self._spec_snaps.append((hist_snaps[s_i], padded[s_i + 1 : s_i + 1 + self.ring_len].clone()))
         self._ring.copy_(padded[s_len : s_len + self.ring_len])
+        return gated + conv_silu
+
+    def gather_embeddings_cpu(self, token_ids: list[int], *, tree_plan: Any | None = None) -> np.ndarray:
+        """Host-side zero-GIL Rust mmap gather + N-gram history update prior to `CUDAGraph` replay."""
+        s_len = len(token_ids)
+        ids_i64 = [int(t) for t in token_ids]
+        init_h = list(self._history)
+        is_tree = tree_plan is not None and s_len >= 2 and self._spec_active
+
+        if is_tree:
+            p_list: list[int] = list(tree_plan.parent_idx)
+            node_hists: list[list[int]] = []
+            emb_rows: list[np.ndarray] = []
+            for i in range(s_len):
+                p = p_list[i] if i < len(p_list) else 0
+                p_hist = init_h if p < 0 else node_hists[p]
+                raw_i, nh_i = self.table.gather_qwen38_q4_g32_f16(
+                    [ids_i64[i]],
+                    p_hist,
+                    self.eos_id,
+                    self.heads_per_ngram,
+                    self.head_dim,
+                    self.multipliers_list,
+                    self.head_vocab_list,
+                    self.head_offset_list,
+                )
+                emb_rows.append(np.frombuffer(raw_i, dtype=np.float16).reshape(1, self.ple_dim))
+                node_hists.append([int(x) for x in nh_i])
+            embs_np = np.concatenate(emb_rows, axis=0)
+            self._cg_hist_snaps = [init_h, *node_hists]
+            return np.ascontiguousarray(embs_np)
+
+        raw_f16, new_hist = self.table.gather_qwen38_q4_g32_f16(
+            ids_i64,
+            init_h,
+            self.eos_id,
+            self.heads_per_ngram,
+            self.head_dim,
+            self.multipliers_list,
+            self.head_vocab_list,
+            self.head_offset_list,
+        )
+        embs_np = np.frombuffer(raw_f16, dtype=np.float16).reshape(s_len, self.ple_dim).copy()
+        if self._spec_active:
+            self._cg_hist_snaps = [init_h, *self._step_history_list(init_h, ids_i64)]
+        else:
+            self._history = [int(x) for x in new_hist]
+        return embs_np
+
+    def forward_from_emb_gpu(
+        self,
+        emb_t: Any,
+        hyper: Any,
+        *,
+        is_spec: bool,
+        parent_dev: Any | None = None,
+    ) -> Any:
+        """Pure-GPU `CUDAGraph`-capturable PLE gating + stride-3 depthwise conv (`M=1` or speculative linear/tree)."""
+        s_len = int(emb_t.shape[0])
+        c, h = self.num_streams, self.hidden_dim
+        keys = self.key_lin(emb_t).reshape(s_len, c, h)
+        val = self.val_lin(emb_t)
+
+        kf = keys.to(torch.float32)
+        kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_key_w.unsqueeze(0).to(
+            torch.float32
+        )
+        qf = hyper.to(torch.float32)
+        qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_query_w.unsqueeze(0).to(
+            torch.float32
+        )
+
+        dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
+        shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
+        g = torch.sigmoid(shaped)
+        gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
+
+        gf = gated.to(torch.float32)
+        norm_c = (
+            (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
+            * self.norm_conv_w.unsqueeze(0)
+        ).reshape(s_len, self.width)
+
+        if not is_spec:
+            padded = torch.cat([self._ring, norm_c], dim=0)
+            conv_acc = padded[0:s_len] * self.conv_wt[0]
+            for k_tap in range(1, self.conv_kernel):
+                off = k_tap * self.ngram_size
+                conv_acc = conv_acc + padded[off : off + s_len] * self.conv_wt[k_tap]
+            conv_silu = F.silu(conv_acc).reshape(s_len, c, h)
+            self._ring.copy_(padded[s_len : s_len + self.ring_len])
+            return gated + conv_silu
+
+        assert self._cg_ring_buf is not None
+        self._cg_ring_buf[0].copy_(self._ring)
+        conv_rows: list[Any] = []
+        for s_i in range(s_len):
+            if parent_dev is not None:
+                p_slot = (parent_dev[s_i : s_i + 1] + 1).to(torch.int64)
+                prev_r = self._cg_ring_buf.index_select(0, p_slot).squeeze(0)
+            else:
+                prev_r = self._cg_ring_buf[s_i]
+            pad_i = torch.cat([prev_r, norm_c[s_i : s_i + 1]], dim=0)
+            acc_i = pad_i[0] * self.conv_wt[0]
+            for k_tap in range(1, self.conv_kernel):
+                acc_i = acc_i + pad_i[k_tap * self.ngram_size] * self.conv_wt[k_tap]
+            conv_rows.append(acc_i)
+            self._cg_ring_buf[s_i + 1].copy_(pad_i[1 : 1 + self.ring_len])
+        conv_acc = torch.stack(conv_rows, dim=0)
+        conv_silu = F.silu(conv_acc).reshape(s_len, c, h)
         return gated + conv_silu
