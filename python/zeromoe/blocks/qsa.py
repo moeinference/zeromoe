@@ -180,7 +180,13 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
         else:
             self._idx_k_cache = None
 
-    def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
+    def commit_speculative_tree(
+        self,
+        accepted_path: list[int],
+        total_verified: int,
+        *,
+        shared_idx_th: Any | None = None,
+    ) -> None:
         base = self._spec_start_len
         n_acc = len(accepted_path)
         if base is not None and self._idx_k_cache is not None and n_acc > 0 and accepted_path != list(range(n_acc)):
@@ -188,9 +194,13 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 idx_mx = mx.array([base + int(p) for p in accepted_path], dtype=mx.int32)
                 self._idx_k_cache[base : base + n_acc] = self._idx_k_cache[idx_mx]
             else:
-                idx_th = torch.tensor([base + int(p) for p in accepted_path], device=self.device, dtype=torch.int64)
+                idx_th = (
+                    shared_idx_th
+                    if shared_idx_th is not None
+                    else torch.tensor([base + int(p) for p in accepted_path], device=self.device, dtype=torch.int64)
+                )
                 self._idx_k_cache[base : base + n_acc].copy_(self._idx_k_cache.index_select(0, idx_th).clone())
-        super().commit_speculative_tree(accepted_path, total_verified)
+        super().commit_speculative_tree(accepted_path, total_verified, shared_idx_th=shared_idx_th)
 
     def forward(self, x: Any) -> Any:
         t_len = int(x.shape[0])
