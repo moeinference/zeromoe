@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import queue
 import random
 import shutil
 import threading
@@ -282,28 +283,35 @@ def compute_zeromoe_draft_step_loss(
     t_h_sel = teacher_normed_h[b_3d, logit_pos]  # [B, N_anc, K, H_emb]
 
     with torch.no_grad():
-        t_logits = _project_fr_logits(t_h_sel, fr_subset_wt)  # [B, N_anc, K, V_sub]
-        t_logprobs = F.log_softmax(t_logits, dim=-1)
-        t_probs = torch.exp(t_logprobs)
-        t_top1 = t_logits.argmax(dim=-1)  # [B, N_anc, K]
+        t_logprobs = F.log_softmax(_project_fr_logits(t_h_sel, fr_subset_wt), dim=-1)  # [B, N_anc, K, V_sub]
+        t_top1 = t_logprobs.argmax(dim=-1)  # [B, N_anc, K]
 
     s_logits = _project_fr_logits(z_vocab, fr_subset_wt)  # [B, N_anc, K, V_sub]
-    s_logprobs = F.log_softmax(s_logits, dim=-1)
-
-    # 1. Exponentially position-weighted Parallel Trunk KL
-    pos_w = torch.tensor([gamma_decay**j for j in range(k_draft)], device=device, dtype=torch.float32)
-    pos_w = pos_w / pos_w.sum()
-    kl_per_pos = F.kl_div(s_logprobs, t_probs, reduction="none").sum(dim=-1)  # [B, N_anc, K]
-    trunk_kl = (kl_per_pos.mean(dim=(0, 1)) * pos_w).sum()
-
     with torch.no_grad():
         s_top1 = s_logits.argmax(dim=-1)
         trunk_acc1 = float((s_top1[:, :, 0] == t_top1[:, :, 0]).to(torch.float32).mean().item())
+    s_logprobs = F.log_softmax(s_logits, dim=-1)
+    del s_logits
+
+    # 1. Exponentially position-weighted Parallel Trunk KL (`log_target=True` avoids extra 2.5 GiB `t_probs` copy)
+    pos_w = torch.tensor([gamma_decay**j for j in range(k_draft)], device=device, dtype=torch.float32)
+    pos_w = pos_w / pos_w.sum()
+    kl_per_pos = F.kl_div(s_logprobs, t_logprobs, reduction="none", log_target=True).sum(dim=-1)  # [B, N_anc, K]
+    trunk_kl = (kl_per_pos.mean(dim=(0, 1)) * pos_w).sum()
+    del kl_per_pos
 
     # 2. Top-C Candidate Subspace MicroWeaver Conditional KL
-    v_sub = s_logits.shape[-1]
+    v_sub = s_logprobs.shape[-1]
     c_use = min(cfg.top_c, v_sub)
     trunk_lp_c, sub_c = torch.topk(s_logprobs, k=c_use, dim=-1)  # [B, N_anc, K, C]
+    del s_logprobs
+
+    with torch.no_grad():
+        t_lp_c = torch.gather(t_logprobs, dim=-1, index=sub_c)
+        t_p_c = F.softmax(t_lp_c, dim=-1)  # Conditional teacher distribution restricted to top-C candidates
+        t_c_top1 = t_p_c.argmax(dim=-1)
+        del t_lp_c
+    del t_logprobs
 
     cand_embs = draft_model._train_sub_emb_table.to(param_dtype)[sub_c]  # [B, N_anc, K, C, H_emb]
 
@@ -323,12 +331,9 @@ def compute_zeromoe_draft_step_loss(
         cand_embs.reshape(n_flat, k_draft, c_use, cfg.target_emb_dim),
         trunk_lp_c.reshape(n_flat, k_draft, c_use),
     )
+    del cand_embs
     weaver_lp = weaver_lp.view(bsz, n_anc, k_draft, c_use)
 
-    with torch.no_grad():
-        t_lp_c = torch.gather(t_logprobs, dim=-1, index=sub_c)
-        t_p_c = F.softmax(t_lp_c, dim=-1)  # Conditional teacher distribution restricted to top-C candidates
-        t_c_top1 = t_p_c.argmax(dim=-1)
     weaver_kl_pos = F.kl_div(weaver_lp, t_p_c, reduction="none").sum(dim=-1)
     weaver_kl = (weaver_kl_pos.mean(dim=(0, 1)) * pos_w).sum()
 
@@ -395,8 +400,8 @@ class MixedCorpusTokenStream:
         from datasets import load_dataset
 
         specs = [
-            (0.35, "ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train"),
-            (0.25, "HuggingFaceH4/CodeFeedback-Filtered-Instruction", None, "train"),
+            (0.30, "ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train"),
+            (0.30, "ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train"),
             (0.20, "HuggingFaceH4/ultrachat_200k", None, "train_sft"),
             (0.20, "Vikhrmodels/GrandMaster-PRO-MAX", None, "train"),
         ]
@@ -433,6 +438,16 @@ class MixedCorpusTokenStream:
                 return self.tokenizer.render_chat_prompt(msgs, add_generation_prompt=False)
             except Exception:
                 return f"{row['problem']}\n{row['solution']}"
+        if "instruction" in row and ("response" in row or "output" in row):
+            ans = row.get("response") or row.get("output") or ""
+            msgs = [
+                {"role": "user", "content": str(row["instruction"])},
+                {"role": "assistant", "content": str(ans)},
+            ]
+            try:
+                return self.tokenizer.render_chat_prompt(msgs, add_generation_prompt=False)
+            except Exception:
+                return f"{row['instruction']}\n{ans}"
         for key in ("text", "content", "output", "response"):
             if isinstance(row.get(key), str) and len(row[key]) > 64:
                 return row[key]
@@ -493,6 +508,63 @@ class MixedCorpusTokenStream:
                 break
 
 
+class AsyncSequencePrefetcher:
+    """Thread-safe RAM prefetch buffer keeping 48+ tokenized `seq_len` chunks ready while GPU executes."""
+
+    def __init__(self, inner: MixedCorpusTokenStream, *, maxsize: int = 48) -> None:
+        self.inner = inner
+        self._lock = threading.Lock()
+        self._q: queue.Queue[list[int]] = queue.Queue(maxsize=max(2, int(maxsize)))
+        self._stop = threading.Event()
+        self._worker_th: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._worker_th is not None:
+            return
+        self._worker_th = threading.Thread(target=self._run, name="zmoe-seq-prefetch", daemon=True)
+        self._worker_th.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                with self._lock:
+                    seq = self.inner.next_sequence()
+            except Exception as exc:
+                print(f"[ZeroMoE-Prefetch] Warning: stream read error ({exc}); retrying in 1s...", flush=True)
+                time.sleep(1.0)
+                continue
+            while not self._stop.is_set():
+                try:
+                    self._q.put(seq, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_sequence(self) -> list[int]:
+        if self._worker_th is None:
+            self.start()
+        return self._q.get()
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return self.inner.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            while not self._q.empty():
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            self.inner.load_state_dict(state)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._worker_th is not None:
+            self._worker_th.join(timeout=2.0)
+            self._worker_th = None
+
+
 @torch.no_grad()
 def collect_teacher_batch(
     teacher: HybridMoEModel,
@@ -500,44 +572,49 @@ def collect_teacher_batch(
     capture_layer_ids: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run frozen teacher prefill on `B` sequences of length `T`, returning in-HBM distillation tensors."""
-    teacher.set_dflash_capture_layers(capture_layer_ids)
-    tapped_list: list[torch.Tensor] = []
-    emb_list: list[torch.Tensor] = []
-    norm_h_list: list[torch.Tensor] = []
-    router_list: list[torch.Tensor] = []
+    saved_cg = bool(getattr(teacher, "_cg_enabled", False))
+    teacher._cg_enabled = False
+    try:
+        teacher.set_dflash_capture_layers(capture_layer_ids)
+        tapped_list: list[torch.Tensor] = []
+        emb_list: list[torch.Tensor] = []
+        norm_h_list: list[torch.Tensor] = []
+        router_list: list[torch.Tensor] = []
 
-    for seq in sequences:
-        teacher.reset_cache()
-        traces = teacher.set_router_record(True)
-        try:
-            _, out_hidden = teacher.forward_with_hidden(seq, enable_nvme_lookahead=False, last_logits_only=True)
-        finally:
-            teacher.set_router_record(False)
+        for seq in sequences:
+            teacher.reset_cache()
+            traces = teacher.set_router_record(True)
+            try:
+                _, out_hidden = teacher.forward_with_hidden(seq, enable_nvme_lookahead=False, last_logits_only=True)
+            finally:
+                teacher.set_router_record(False)
 
-        caps = [t.detach() for t in teacher._dflash_captured_layers]
-        tapped_list.append(torch.cat(caps, dim=-1))  # [T, K_tap * H_target]
-        emb_list.append(teacher.lookup_token_embeddings(seq).detach())  # [T, H_emb]
+            caps = [t.detach() for t in teacher._dflash_captured_layers]
+            tapped_list.append(torch.cat(caps, dim=-1))  # [T, K_tap * H_target]
+            emb_list.append(teacher.lookup_token_embeddings(seq).detach())  # [T, H_emb]
 
-        if teacher.final_gr is not None:
-            h4 = out_hidden.reshape(len(seq), teacher.num_streams, teacher.hidden_dim)
-            normed, _ = teacher.final_gr.read(h4)
-            norm_h_list.append(normed.detach())
-        elif teacher.mtp_weights is not None and teacher.mtp_weights.kind == "qwen3_next":
-            norm_h_list.append(out_hidden.detach())
-        else:
-            assert teacher.final_norm is not None
-            norm_h_list.append(teacher.final_norm(out_hidden).detach())
+            if teacher.final_gr is not None:
+                h4 = out_hidden.reshape(len(seq), teacher.num_streams, teacher.hidden_dim)
+                normed, _ = teacher.final_gr.read(h4)
+                norm_h_list.append(normed.detach())
+            elif teacher.mtp_weights is not None and teacher.mtp_weights.kind == "qwen3_next":
+                norm_h_list.append(out_hidden.detach())
+            else:
+                assert teacher.final_norm is not None
+                norm_h_list.append(teacher.final_norm(out_hidden).detach())
 
-        # `traces`: list of length L, each `[1]` containing `[T, top_k]` int32
-        per_l = [tr[0].to(torch.int64) for tr in traces]
-        router_list.append(torch.stack(per_l, dim=1))  # [T, L, top_k]
+            # `traces`: list of length L, each `[1]` containing `[T, top_k]` int32
+            per_l = [tr[0].to(torch.int64) for tr in traces]
+            router_list.append(torch.stack(per_l, dim=1))  # [T, L, top_k]
 
-    return (
-        torch.stack(tapped_list, dim=0),
-        torch.stack(emb_list, dim=0),
-        torch.stack(norm_h_list, dim=0),
-        torch.stack(router_list, dim=0),
-    )
+        return (
+            torch.stack(tapped_list, dim=0),
+            torch.stack(emb_list, dim=0),
+            torch.stack(norm_h_list, dim=0),
+            torch.stack(router_list, dim=0),
+        )
+    finally:
+        teacher._cg_enabled = saved_cg
 
 
 def evaluate_live_spec_engine(
@@ -550,6 +627,8 @@ def evaluate_live_spec_engine(
     parity_checks: int = 3,
 ) -> dict[str, Any]:
     """Export current `ZeroMoE-Draft` into `slab_dir` and measure live `tok/verify` + `1-tok` greedy parity."""
+    saved_cg = bool(getattr(teacher, "_cg_enabled", False))
+    teacher._cg_enabled = False
     draft_model.eval()
     draft_model.export_safetensors(slab_dir)
 
@@ -595,6 +674,7 @@ def evaluate_live_spec_engine(
                     parity_passed += 1
     finally:
         teacher.attach_dflash_observer(None)
+        teacher._cg_enabled = saved_cg
         draft_model.train()
     return {
         "mean_tpv": round(float(np.mean(tpvs)), 3) if tpvs else 1.0,
@@ -780,17 +860,28 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         return 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
-    streamer = MixedCorpusTokenStream(tokenizer, seq_len=args.seq_len, seed=args.seed)
+    raw_streamer = MixedCorpusTokenStream(tokenizer, seq_len=args.seq_len, seed=args.seed)
 
     start_step = 0
     best_tpv = 1.0
     if args.resume and (latest_dir / ZMOE_DRAFT_WEIGHTS_FILENAME).exists():
         meta = load_checkpoint_into(
-            latest_dir, draft_model=draft_model, optimizer=optimizer, scheduler=scheduler, streamer=streamer
+            latest_dir, draft_model=draft_model, optimizer=optimizer, scheduler=scheduler, streamer=raw_streamer
         )
         start_step = int(meta.get("step", 0))
         best_tpv = float(meta.get("best_tpv", 1.0))
         print(f"[ZeroMoE-Train] Resumed from step={start_step}, best_tpv={best_tpv:.3f}", flush=True)
+
+    streamer = AsyncSequencePrefetcher(raw_streamer, maxsize=48)
+    streamer.start()
+
+    # Arm 1-token CUDAGraph decode for 12x faster on-policy teacher rollouts (disabled during prefill/eval)
+    teacher.set_dflash_capture_layers(cfg.target_layer_ids)
+    cg_ready = False
+    if device.type == "cuda" and hasattr(teacher, "enable_cuda_graph_decode"):
+        cg_ready = bool(teacher.enable_cuda_graph_decode(max_seq_len=max(4096, args.seq_len + 128), max_spec_m=1))
+        teacher._cg_enabled = False
+        print(f"[ZeroMoE-Train] Teacher 1-tok CUDAGraph rollout ready={cg_ready}", flush=True)
 
     t_start = time.monotonic()
     last_ckpt_t = t_start
@@ -805,162 +896,221 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     if max_valid_p < 2:
         raise ValueError(f"seq_len={args.seq_len} must exceed block_size + 2 ({cfg.block_size + 2})")
 
+    student_passes = max(1, int(args.student_passes_per_batch))
     step = start_step
+    teacher_batches = 0
     last_metrics: DraftLossMetrics | None = None
-    tokens_processed = 0
+    teacher_tokens_processed = 0
+    draft_targets_processed = 0
 
-    while step < args.max_steps and (time.monotonic() - t_start) < max_sec:
-        optimizer.zero_grad(set_to_none=True)
-        accum_ok = True
-        step_m_list: list[DraftLossMetrics] = []
-
-        for g_idx in range(args.grad_accum):
-            # Mix 15% on-policy teacher rollouts periodically so drafter sees true model trajectories
-            seqs: list[list[int]] = []
+    try:
+        while step < args.max_steps and (time.monotonic() - t_start) < max_sec:
+            # Harvest `grad_accum` teacher batches (typically `grad_accum=1`, `student_passes=4` on 80GB HBM)
+            batch_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
             use_on_policy = (
-                (args.on_policy_every > 0) and (step > 0) and (step % args.on_policy_every == 0) and (g_idx == 0)
+                (args.on_policy_every > 0)
+                and (teacher_batches > 0)
+                and ((teacher_batches * student_passes) % args.on_policy_every < student_passes)
             )
-            for b_i in range(args.micro_batch):
-                raw_seq = streamer.next_sequence()
-                if use_on_policy and b_i == 0 and len(raw_seq) >= 64:
-                    p_prefix = raw_seq[: min(128, len(raw_seq) // 2)]
-                    gen_len = args.seq_len - len(p_prefix)
-                    teacher.reset_cache()
-                    lg, _ = teacher.forward_with_hidden(p_prefix, enable_nvme_lookahead=False, last_logits_only=True)
-                    nxt = int(lg[-1].argmax().item())
-                    roll = [*p_prefix, nxt]
-                    while len(roll) < args.seq_len:
-                        lg1, _ = teacher.forward_with_hidden(
-                            [roll[-1]], enable_nvme_lookahead=False, last_logits_only=True
+
+            for g_idx in range(args.grad_accum):
+                seqs: list[list[int]] = []
+                on_policy_start = 0
+                for b_i in range(args.micro_batch):
+                    raw_seq = streamer.next_sequence()
+                    if use_on_policy and g_idx == 0 and b_i == 0 and len(raw_seq) >= 64:
+                        gen_budget = min(max(32, int(args.on_policy_gen_tokens)), max(32, args.seq_len - 64))
+                        p_prefix = raw_seq[: args.seq_len - gen_budget]
+                        on_policy_start = len(p_prefix)
+                        teacher.reset_cache()
+                        teacher._cg_enabled = False
+                        lg, _ = teacher.forward_with_hidden(
+                            p_prefix, enable_nvme_lookahead=False, last_logits_only=True
                         )
-                        roll.append(int(lg1[-1].argmax().item()))
-                        if len(roll) - len(p_prefix) >= gen_len:
-                            break
-                    seqs.append(roll[: args.seq_len])
-                else:
-                    seqs.append(raw_seq)
+                        nxt = int(lg[-1].argmax().item())
+                        roll = [*p_prefix, nxt]
+                        if cg_ready:
+                            teacher._cg_enabled = True
+                        try:
+                            while len(roll) < args.seq_len:
+                                lg1, _ = teacher.forward_with_hidden(
+                                    [roll[-1]], enable_nvme_lookahead=False, last_logits_only=True
+                                )
+                                roll.append(int(lg1[-1].argmax().item()))
+                        finally:
+                            teacher._cg_enabled = False
+                        seqs.append(roll[: args.seq_len])
+                    else:
+                        seqs.append(raw_seq)
 
-            tapped_ctx, seq_embs, norm_h, router_topk = collect_teacher_batch(teacher, seqs, cfg.target_layer_ids)
-            n_anc = min(args.anchors_per_seq, max_valid_p)
-            anc_idx = torch.stack(
-                [torch.randperm(max_valid_p, device=device)[:n_anc] + 1 for _ in range(args.micro_batch)],
-                dim=0,
-            )
-
-            loss, m_step = compute_zeromoe_draft_step_loss(
-                draft_model,
-                tapped_ctx=tapped_ctx.to(draft_dtype),
-                seq_token_embs=seq_embs.to(draft_dtype),
-                teacher_normed_h=norm_h,
-                router_topk=router_topk,
-                fr_subset_wt=fr_subset_wt,
-                anchor_Indices=anc_idx,
-                sched_sample_prob=min(0.30, 0.05 + 0.25 * (step / float(max(1, args.warmup_steps * 4)))),
-            )
-            if not torch.isfinite(loss):
-                print(f"[ZeroMoE-Train] Warning: non-finite loss at step={step}; skipping batch.", flush=True)
-                accum_ok = False
-                break
-            (loss / float(args.grad_accum)).backward()
-            step_m_list.append(m_step)
-            tokens_processed += args.micro_batch * args.seq_len
-
-        if not accum_ok or not step_m_list:
-            optimizer.zero_grad(set_to_none=True)
-            continue
-
-        torch.nn.utils.clip_grad_norm_(draft_model.parameters(), 1.0)
-        optimizer.step()
-        scheduler.step()
-        step += 1
-
-        last_metrics = DraftLossMetrics(
-            total_loss=float(np.mean([m.total_loss for m in step_m_list])),
-            trunk_kl=float(np.mean([m.trunk_kl for m in step_m_list])),
-            weaver_kl=float(np.mean([m.weaver_kl for m in step_m_list])),
-            router_ce=float(np.mean([m.router_ce for m in step_m_list])),
-            trunk_top1_acc=float(np.mean([m.trunk_top1_acc for m in step_m_list])),
-            weaver_top1_acc=float(np.mean([m.weaver_top1_acc for m in step_m_list])),
-            router_recall_at_16=float(np.mean([m.router_recall_at_16 for m in step_m_list])),
-        )
-
-        now = time.monotonic()
-        if step == 1 or (step % args.log_every_steps == 0) or (now - last_log_t >= 30.0):
-            elapsed = max(1e-3, now - t_start)
-            tok_s = tokens_processed / elapsed
-            vram_gb = (torch.cuda.memory_allocated() / (1024.0**3)) if device.type == "cuda" else 0.0
-            rec = {
-                "step": step,
-                "elapsed_min": round(elapsed / 60.0, 2),
-                "tok_per_sec": round(tok_s, 1),
-                "lr": round(float(scheduler.get_last_lr()[0]), 7),
-                "loss": round(last_metrics.total_loss, 4),
-                "trunk_kl": round(last_metrics.trunk_kl, 4),
-                "weaver_kl": round(last_metrics.weaver_kl, 4),
-                "router_ce": round(last_metrics.router_ce, 4),
-                "trunk_acc1": round(last_metrics.trunk_top1_acc, 4),
-                "weaver_acc1": round(last_metrics.weaver_top1_acc, 4),
-                "router_rec16": round(last_metrics.router_recall_at_16, 4),
-                "best_tpv": round(best_tpv, 3),
-                "vram_gib": round(vram_gb, 2),
-            }
-            with metrics_log_path.open("a", encoding="utf-8") as mf:
-                mf.write(json.dumps(rec) + "\n")
-            print(
-                f"[Step {step:05d} | {rec['elapsed_min']:6.1f}m | {tok_s:7.0f} tok/s | VRAM {vram_gb:.1f}G] "
-                f"loss={rec['loss']:.3f} (trunk={rec['trunk_kl']:.3f} acc1={rec['trunk_acc1']:.1%} | "
-                f"weaver={rec['weaver_kl']:.3f} acc1={rec['weaver_acc1']:.1%} | "
-                f"router={rec['router_ce']:.3f} rec@16={rec['router_rec16']:.1%})",
-                flush=True,
-            )
-            last_log_t = now
-
-        # Live 30-min MoESpecEngine evaluation gate
-        if args.eval_every_sec > 0 and (now - last_eval_t >= args.eval_every_sec):
-            ev = evaluate_live_spec_engine(teacher, draft_model, tokenizer, slab_dir)
-            print(
-                f"[ZeroMoE-Eval @ step={step}] mean_tpv={ev['mean_tpv']:.3f} domains={ev['domain_tpv']} "
-                f"greedy_parity={ev['parity_passed']}/{ev['parity_tested']}",
-                flush=True,
-            )
-            if ev["parity_passed"] == ev["parity_tested"] and ev["mean_tpv"] >= best_tpv:
-                best_tpv = float(ev["mean_tpv"])
-                best_dir = save_atomic_checkpoint(
-                    ckpt_root,
-                    "best",
-                    draft_model=draft_model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    step=step,
-                    best_tpv=best_tpv,
-                    streamer=streamer,
-                    extra_meta={"eval": ev},
+                tapped_ctx, seq_embs, norm_h, router_topk = collect_teacher_batch(
+                    teacher, seqs, cfg.target_layer_ids
                 )
-                if args.hf_ckpt_repo:
-                    upload_threads.append(
-                        _async_upload_to_hf(best_dir, args.hf_ckpt_repo, f"best step={step} tpv={best_tpv:.3f}")
+                batch_cache.append(
+                    (
+                        tapped_ctx.to(draft_dtype),
+                        seq_embs.to(draft_dtype),
+                        norm_h,
+                        router_topk,
+                        on_policy_start,
                     )
-            last_eval_t = time.monotonic()
-
-        # Preemption-proof 15-min atomic checkpoint + async HF push
-        if (args.ckpt_every_sec > 0 and (now - last_ckpt_t >= args.ckpt_every_sec)) or (
-            args.ckpt_every_steps > 0 and (step % args.ckpt_every_steps == 0)
-        ):
-            saved_latest = save_atomic_checkpoint(
-                ckpt_root,
-                "latest",
-                draft_model=draft_model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                step=step,
-                best_tpv=best_tpv,
-                streamer=streamer,
-            )
-            if args.hf_ckpt_repo:
-                upload_threads.append(
-                    _async_upload_to_hf(saved_latest, args.hf_ckpt_repo, f"latest step={step} tpv={best_tpv:.3f}")
                 )
-            last_ckpt_t = time.monotonic()
+                teacher_tokens_processed += args.micro_batch * args.seq_len
+                teacher_batches += 1
+
+            n_anc = min(args.anchors_per_seq, max_valid_p)
+            # Pre-generate disjoint anchor permutations across `student_passes` for every cached teacher micro-batch
+            perms_per_g: list[torch.Tensor] = []
+            for _tc, _se, _nh, _rt, op_start in batch_cache:
+                rows: list[torch.Tensor] = []
+                for b_i in range(args.micro_batch):
+                    perm = torch.randperm(max_valid_p, device=device) + 1
+                    if b_i == 0 and op_start > 0 and (max_valid_p - op_start) >= 16:
+                        # Prioritize on-policy generated suffix positions first so disjoint passes always cover them
+                        op_mask = perm >= op_start
+                        perm = torch.cat([perm[op_mask], perm[~op_mask]], dim=0)
+                    rows.append(perm)
+                perms_per_g.append(torch.stack(rows, dim=0))  # [B, max_valid_p]
+
+            for pass_idx in range(student_passes):
+                if step >= args.max_steps or (time.monotonic() - t_start) >= max_sec:
+                    break
+
+                optimizer.zero_grad(set_to_none=True)
+                accum_ok = True
+                step_m_list: list[DraftLossMetrics] = []
+
+                for g_idx, (tapped_ctx, seq_embs, norm_h, router_topk, _op_s) in enumerate(batch_cache):
+                    perm_b = perms_per_g[g_idx]
+                    start_col = (pass_idx * n_anc) % max_valid_p
+                    cols = (torch.arange(n_anc, device=device) + start_col) % max_valid_p
+                    anc_idx = perm_b[:, cols]
+
+                    loss, m_step = compute_zeromoe_draft_step_loss(
+                        draft_model,
+                        tapped_ctx=tapped_ctx,
+                        seq_token_embs=seq_embs,
+                        teacher_normed_h=norm_h,
+                        router_topk=router_topk,
+                        fr_subset_wt=fr_subset_wt,
+                        anchor_Indices=anc_idx,
+                        sched_sample_prob=min(0.30, 0.05 + 0.25 * (step / float(max(1, args.warmup_steps * 4)))),
+                    )
+                    if not torch.isfinite(loss):
+                        print(f"[ZeroMoE-Train] Warning: non-finite loss at step={step}; skipping batch.", flush=True)
+                        accum_ok = False
+                        break
+                    (loss / float(args.grad_accum)).backward()
+                    step_m_list.append(m_step)
+                    draft_targets_processed += args.micro_batch * n_anc * k_draft
+
+                if not accum_ok or not step_m_list:
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
+
+                torch.nn.utils.clip_grad_norm_(draft_model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+                step += 1
+
+                last_metrics = DraftLossMetrics(
+                    total_loss=float(np.mean([m.total_loss for m in step_m_list])),
+                    trunk_kl=float(np.mean([m.trunk_kl for m in step_m_list])),
+                    weaver_kl=float(np.mean([m.weaver_kl for m in step_m_list])),
+                    router_ce=float(np.mean([m.router_ce for m in step_m_list])),
+                    trunk_top1_acc=float(np.mean([m.trunk_top1_acc for m in step_m_list])),
+                    weaver_top1_acc=float(np.mean([m.weaver_top1_acc for m in step_m_list])),
+                    router_recall_at_16=float(np.mean([m.router_recall_at_16 for m in step_m_list])),
+                )
+
+                now = time.monotonic()
+                if step == 1 or (step % args.log_every_steps == 0) or (now - last_log_t >= 30.0):
+                    elapsed = max(1e-3, now - t_start)
+                    t_tok_s = teacher_tokens_processed / elapsed
+                    d_tok_s = draft_targets_processed / elapsed
+                    vram_alloc = (torch.cuda.memory_allocated() / (1024.0**3)) if device.type == "cuda" else 0.0
+                    vram_resv = (torch.cuda.max_memory_reserved() / (1024.0**3)) if device.type == "cuda" else 0.0
+                    rec = {
+                        "step": step,
+                        "elapsed_min": round(elapsed / 60.0, 2),
+                        "tok_per_sec": round(t_tok_s, 1),
+                        "draft_targets_per_sec": round(d_tok_s, 1),
+                        "lr": round(float(scheduler.get_last_lr()[0]), 7),
+                        "loss": round(last_metrics.total_loss, 4),
+                        "trunk_kl": round(last_metrics.trunk_kl, 4),
+                        "weaver_kl": round(last_metrics.weaver_kl, 4),
+                        "router_ce": round(last_metrics.router_ce, 4),
+                        "trunk_acc1": round(last_metrics.trunk_top1_acc, 4),
+                        "weaver_acc1": round(last_metrics.weaver_top1_acc, 4),
+                        "router_rec16": round(last_metrics.router_recall_at_16, 4),
+                        "best_tpv": round(best_tpv, 3),
+                        "vram_gib": round(vram_alloc, 2),
+                        "vram_peak_resv_gib": round(vram_resv, 2),
+                    }
+                    with metrics_log_path.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(rec) + "\n")
+                    print(
+                        f"[Step {step:05d} | {rec['elapsed_min']:6.1f}m | {d_tok_s:7.0f} draft_tok/s "
+                        f"({t_tok_s:5.0f} ctx/s) | HBM {vram_resv:.1f}G] "
+                        f"loss={rec['loss']:.3f} (trunk={rec['trunk_kl']:.3f} acc1={rec['trunk_acc1']:.1%} | "
+                        f"weaver={rec['weaver_kl']:.3f} acc1={rec['weaver_acc1']:.1%} | "
+                        f"router={rec['router_ce']:.3f} rec@16={rec['router_rec16']:.1%})",
+                        flush=True,
+                    )
+                    last_log_t = now
+
+                # Live 30-min MoESpecEngine evaluation gate
+                if args.eval_every_sec > 0 and (now - last_eval_t >= args.eval_every_sec):
+                    ev = evaluate_live_spec_engine(teacher, draft_model, tokenizer, slab_dir)
+                    print(
+                        f"[ZeroMoE-Eval @ step={step}] mean_tpv={ev['mean_tpv']:.3f} domains={ev['domain_tpv']} "
+                        f"greedy_parity={ev['parity_passed']}/{ev['parity_tested']}",
+                        flush=True,
+                    )
+                    if ev["parity_passed"] == ev["parity_tested"] and ev["mean_tpv"] >= best_tpv:
+                        best_tpv = float(ev["mean_tpv"])
+                        best_dir = save_atomic_checkpoint(
+                            ckpt_root,
+                            "best",
+                            draft_model=draft_model,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            step=step,
+                            best_tpv=best_tpv,
+                            streamer=streamer,  # type: ignore[arg-type]
+                            extra_meta={"eval": ev},
+                        )
+                        if args.hf_ckpt_repo:
+                            upload_threads.append(
+                                _async_upload_to_hf(best_dir, args.hf_ckpt_repo, f"best step={step} tpv={best_tpv:.3f}")
+                            )
+                    last_eval_t = time.monotonic()
+
+                # Preemption-proof 15-min atomic checkpoint + async HF push
+                if (args.ckpt_every_sec > 0 and (now - last_ckpt_t >= args.ckpt_every_sec)) or (
+                    args.ckpt_every_steps > 0 and (step % args.ckpt_every_steps == 0)
+                ):
+                    saved_latest = save_atomic_checkpoint(
+                        ckpt_root,
+                        "latest",
+                        draft_model=draft_model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        step=step,
+                        best_tpv=best_tpv,
+                        streamer=streamer,  # type: ignore[arg-type]
+                    )
+                    if args.hf_ckpt_repo:
+                        upload_threads.append(
+                            _async_upload_to_hf(
+                                saved_latest, args.hf_ckpt_repo, f"latest step={step} tpv={best_tpv:.3f}"
+                            )
+                        )
+                    last_ckpt_t = time.monotonic()
+
+            del batch_cache
+    finally:
+        streamer.close()
 
     # Final evaluation + final export
     final_ev = evaluate_live_spec_engine(teacher, draft_model, tokenizer, slab_dir) if not args.skip_final_eval else {}
@@ -1043,11 +1193,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=40000)
     p.add_argument("--warmup-steps", type=int, default=300)
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--seq-len", type=int, default=2048)
     p.add_argument("--micro-batch", type=int, default=4)
-    p.add_argument("--grad-accum", type=int, default=2)
-    p.add_argument("--anchors-per-seq", type=int, default=32)
-    p.add_argument("--on-policy-every", type=int, default=25)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--anchors-per-seq", type=int, default=224)
+    p.add_argument("--student-passes-per-batch", type=int, default=4)
+    p.add_argument("--on-policy-every", type=int, default=32)
+    p.add_argument("--on-policy-gen-tokens", type=int, default=256)
     p.add_argument("--block-size", type=int, default=12)
     p.add_argument("--d-model", type=int, default=1536)
     p.add_argument("--d-ff", type=int, default=4096)

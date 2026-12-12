@@ -193,6 +193,7 @@ def test_zmoe_draft_torch_trainer_three_losses_decrease_and_atomic_resume(tmp_pa
     from zeromoe.speculate.mtp_dflash import FRVocabHead
     from zeromoe.speculate.zmoe_draft import ZeroMoEDraftTorchModel
     from zeromoe.train.train_zeromoe_draft import (
+        AsyncSequencePrefetcher,
         MixedCorpusTokenStream,
         collect_teacher_batch,
         compute_zeromoe_draft_step_loss,
@@ -288,3 +289,11 @@ def test_zmoe_draft_torch_trainer_three_losses_decrease_and_atomic_resume(tmp_pa
     for (k1, p1), (k2, p2) in zip(draft.state_dict().items(), draft2.state_dict().items(), strict=True):
         assert k1 == k2
         assert torch.allclose(p1.float(), p2.float(), atol=1e-2)
+
+    pf = AsyncSequencePrefetcher(streamer2, maxsize=4)
+    try:
+        s_chunk = pf.next_sequence()
+        assert len(s_chunk) == 16
+        assert "samples_emitted" in pf.state_dict()
+    finally:
+        pf.close()

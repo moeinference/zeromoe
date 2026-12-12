@@ -78,14 +78,17 @@ def run_supervisor() -> int:
     hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-ckpt")
     hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B")
     max_hours = float(os.environ.get("ZEROMOE_MAX_HOURS", "9.0"))
-    max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "18000"))
+    max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "28000"))
     warmup_steps = int(os.environ.get("ZEROMOE_WARMUP_STEPS", "400"))
     ckpt_every_sec = int(os.environ.get("ZEROMOE_CKPT_EVERY_SEC", "900"))
     eval_every_sec = int(os.environ.get("ZEROMOE_EVAL_EVERY_SEC", "1800"))
-    seq_len = int(os.environ.get("ZEROMOE_SEQ_LEN", "512"))
-    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "6"))
-    grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "2"))
-    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "48"))
+    seq_len = int(os.environ.get("ZEROMOE_SEQ_LEN", "2048"))
+    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "4"))
+    grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "1"))
+    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "224"))
+    student_passes = int(os.environ.get("ZEROMOE_STUDENT_PASSES", "4"))
+    on_policy_every = int(os.environ.get("ZEROMOE_ON_POLICY_EVERY", "32"))
+    on_policy_gen_tokens = int(os.environ.get("ZEROMOE_ON_POLICY_GEN_TOKENS", "256"))
     max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
 
     _emit(
@@ -128,6 +131,12 @@ def run_supervisor() -> int:
             str(grad_accum),
             "--anchors-per-seq",
             str(anchors_per_seq),
+            "--student-passes-per-batch",
+            str(student_passes),
+            "--on-policy-every",
+            str(on_policy_every),
+            "--on-policy-gen-tokens",
+            str(on_policy_gen_tokens),
             "--ckpt-every-sec",
             str(ckpt_every_sec),
             "--eval-every-sec",
