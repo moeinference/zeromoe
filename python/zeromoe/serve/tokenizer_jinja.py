@@ -18,6 +18,7 @@ class MultimodalNotSupportedError(ValueError):
 FORBIDDEN_CONTENT_TYPES = {"image", "image_url", "input_image", "audio", "input_audio", "video", "video_url"}
 
 _SPECIAL_STOP_STRINGS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>")
+_TURN_BOUNDARY_STOP = "<|im_start|>"
 _THINK_RE = re.compile(r"<think>(.*?)</think>\s*", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL)
 _FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
@@ -85,6 +86,8 @@ def parse_qwen_response(
 ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     """Extract `(content, reasoning_content, openai_tool_calls)` from Qwen3/Qwen3.6 model output."""
     text = raw_text
+    if _TURN_BOUNDARY_STOP in text:
+        text = text.split(_TURN_BOUNDARY_STOP, 1)[0]
     for tok_s in _SPECIAL_STOP_STRINGS:
         text = text.replace(tok_s, "")
 
@@ -157,7 +160,7 @@ def parse_qwen_response(
 
 
 def strip_special_tokens(text: str) -> str:
-    out = text
+    out = text.split(_TURN_BOUNDARY_STOP, 1)[0] if _TURN_BOUNDARY_STOP in text else text
     for tok_s in _SPECIAL_STOP_STRINGS:
         out = out.replace(tok_s, "")
     return out
@@ -269,15 +272,22 @@ class SlabTokenizer:
             if self._chat_template is None and isinstance(tcfg.get("chat_template"), str):
                 self._chat_template = tcfg["chat_template"]
 
-        cfg_path = sdir / "config.json"
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            t_cfg = cfg.get("text_config", cfg)
-            eos = t_cfg.get("eos_token_id")
-            if isinstance(eos, int):
-                self.eos_token_ids.add(eos)
-            elif isinstance(eos, list):
-                self.eos_token_ids.update(int(x) for x in eos)
+        for cfg_name in ("config.json", "generation_config.json"):
+            cfg_path = sdir / cfg_name
+            if cfg_path.exists():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                t_cfg = cfg.get("text_config", cfg)
+                eos = t_cfg.get("eos_token_id")
+                if isinstance(eos, int):
+                    self.eos_token_ids.add(eos)
+                elif isinstance(eos, list):
+                    self.eos_token_ids.update(int(x) for x in eos if isinstance(x, int))
+
+        if self._tok is not None:
+            for stop_s in (*_SPECIAL_STOP_STRINGS, _TURN_BOUNDARY_STOP):
+                tid = self._tok.token_to_id(stop_s)
+                if isinstance(tid, int) and tid >= 0:
+                    self.eos_token_ids.add(tid)
 
     def encode(self, text: str) -> list[int]:
         if self._tok is not None:

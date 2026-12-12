@@ -610,8 +610,8 @@ class DFlashRunner:
             n_keep = min(self._ctx_pos, self._cg_max_ctx)
             kv = [
                 (
-                    layer._static_k[0, :, :n_keep, :].clone(),
-                    layer._static_v[0, :, :n_keep, :].clone(),
+                    layer._static_k[0, :, :n_keep, :].detach().to("cpu").clone(),
+                    layer._static_v[0, :, :n_keep, :].detach().to("cpu").clone(),
                 )
                 for layer in self.layers
             ]

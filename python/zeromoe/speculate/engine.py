@@ -164,7 +164,10 @@ class MoESpecEngine:
         self.state_cache = (
             state_cache
             if state_cache is not None
-            else HybridStateCache(max_snapshots=self.survival_policy.cache_max_snapshots, cursor_kv=True)
+            else HybridStateCache(
+                max_snapshots=self.survival_policy.cache_max_snapshots,
+                cursor_kv=(model.backend == "mlx"),
+            )
         )
         default_max_d = self.survival_policy.max_sa_draft if max_draft_tokens is None else int(max_draft_tokens)
         self.max_draft_tokens = min(15, max(0, default_max_d))

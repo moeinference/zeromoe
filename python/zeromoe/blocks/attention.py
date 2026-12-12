@@ -206,9 +206,10 @@ class StandardGQAMixer(SequenceMixer):
 
     def reset_state(self) -> None:
         if self._static_kv_cap > 0 and self.backend == "torch":
-            if self._k_cache is not None:
-                self._k_cache.zero_()
-                self._v_cache.zero_()
+            if self._k_cache is not None and getattr(self, "_kv_len", 0) > 0:
+                n_z = min(int(self._kv_len), self._static_kv_cap)
+                self._k_cache[:n_z].zero_()
+                self._v_cache[:n_z].zero_()
             if self._kv_pos_gpu is not None:
                 self._kv_pos_gpu.zero_()
         else:
@@ -304,6 +305,12 @@ class StandardGQAMixer(SequenceMixer):
                 self._v_cache[:, :, : self._kv_len, :] * 1,
                 self._kv_len,
             )
+        if self._static_kv_cap > 0 and str(self.device).startswith("cuda"):
+            return (
+                self._k_cache[: self._kv_len].detach().to("cpu").clone(),
+                self._v_cache[: self._kv_len].detach().to("cpu").clone(),
+                self._kv_len,
+            )
         return (self._k_cache[: self._kv_len].clone(), self._v_cache[: self._kv_len].clone(), self._kv_len)
 
     def import_state(self, state: Any) -> None:
@@ -339,8 +346,8 @@ class StandardGQAMixer(SequenceMixer):
                 if self._kv_pos_gpu is not None:
                     self._kv_pos_gpu.fill_(int(kv_len))
             else:
-                self._k_cache = k_c.clone()
-                self._v_cache = v_c.clone()
+                self._k_cache = k_c.to(self.device).clone()
+                self._v_cache = v_c.to(self.device).clone()
                 self._static_kv_cap = 0
                 self._kv_pos_gpu = None
                 self._k_idx_static = None

@@ -242,6 +242,12 @@ class GatedDeltaNetMixer(SequenceMixer):
 
     def export_state(self, cursor_only: bool = False) -> Any:
         _ = cursor_only
+        if self.backend == "torch" and str(self.device).startswith("cuda"):
+            return (
+                self._state.detach().to("cpu").clone(),
+                self._conv_buf.detach().to("cpu").clone(),
+                self._pos,
+            )
         return self._clone_pair()
 
     def import_state(self, state: Any) -> None:
