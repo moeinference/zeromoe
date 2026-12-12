@@ -476,7 +476,7 @@ if HAS_TORCH:
             out = self.router_up(r)
             return out.view(*h_draft.shape[:-1], self.cfg.num_target_layers, self.cfg.num_experts)
 
-        def export_safetensors(self, slab_dir: str | Path, *, dtype: torch.dtype = torch.bfloat16) -> Path:
+        def export_safetensors(self, slab_dir: str | Path, *, dtype: torch.dtype = torch.float16) -> Path:
             from safetensors.torch import save_file
 
             sdir = Path(slab_dir)
@@ -682,10 +682,22 @@ class ZeroMoEDraftRunner:
         self.device = getattr(model, "device", None)
 
         raw: dict[str, np.ndarray] = {}
-        with safe_open(str(wt_p), framework="numpy") as sf:
-            for k in sf.keys():
-                t = sf.get_tensor(k)
-                raw[k] = np.asarray(t, dtype=np.float32)
+        try:
+            with safe_open(str(wt_p), framework="numpy") as sf:
+                for k in sf.keys():
+                    raw[k] = np.asarray(sf.get_tensor(k), dtype=np.float32)
+        except TypeError:
+            # Handle legacy `bfloat16` checkpoints where NumPy lacks native `bfloat16` dtype
+            if HAS_TORCH:
+                with safe_open(str(wt_p), framework="pt", device="cpu") as sf:
+                    for k in sf.keys():
+                        raw[k] = sf.get_tensor(k).to(torch.float32).numpy()
+            elif HAS_MLX:
+                loaded_mx = mx.load(str(wt_p))
+                for k, arr in loaded_mx.items():
+                    raw[k] = np.asarray(arr.astype(mx.float32), dtype=np.float32)
+            else:
+                raise
 
         self.ctx_proj = _linear_from_raw(raw, "ctx_proj", backend=self.backend, device=self.device)
         self.ctx_norm = _norm_from_raw(raw, "ctx_norm", self.cfg.rms_norm_eps, backend=self.backend, device=self.device)
