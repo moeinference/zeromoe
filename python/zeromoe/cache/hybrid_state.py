@@ -132,6 +132,8 @@ class HybridStateCache:
             if nxt:
                 end = min(nxt)
             logits_chunk, hidden_chunk = model.forward_with_hidden(toks[cur:end], last_logits_only=True)
+            if getattr(model, "_dflash_observer", None) is not None:
+                model._dflash_observer.ingest_target_features(model._dflash_captured_layers)
             self.telemetry.computed_tokens += end - cur
             last_logits = logits_chunk[-1:]
             last_hidden = hidden_chunk[-1:]

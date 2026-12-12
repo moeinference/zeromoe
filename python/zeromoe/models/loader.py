@@ -57,6 +57,7 @@ def load_hybrid_moe_from_zmoe(
     backend: str | None = None,
     device: Any = None,
     use_cuda_uva_for_warm: bool = False,
+    mix_hbm_hot_ratio: float | None = None,
 ) -> HybridMoEModel:
     """Load dense trunk, plan 3-tier allocation (`L`/`M`/`S` profile), and construct `HybridMoEModel`."""
     sdir = Path(slab_dir)
@@ -114,15 +115,19 @@ def load_hybrid_moe_from_zmoe(
         strict_int4=(eff_policy == "strict-int4") and not manifest.hi_only,
         hi_only=manifest.hi_only,
         reclaimable_bytes=pre_load_reclaim,
+        mix_hbm_hot_ratio=mix_hbm_hot_ratio,
     )
 
-    # Auto-enable CUDA pinned UVA when RAM-offload allocates both HBM Hot-4bit and Host Warm-2bit tiers
-    eff_uva = use_cuda_uva_for_warm or (
-        backend == "torch"
-        and str(device).startswith("cuda")
-        and vram_budget_gb is not None
-        and budget_plan.execution_mode == "mode_a_device"
-        and budget_plan.warm_2bit_slots_per_layer > 0
+    # Auto-enable CUDA pinned UVA only when RAM-offload is requested (NOT in MixMoE HBM mode!)
+    eff_uva = (mix_hbm_hot_ratio is None) and (
+        use_cuda_uva_for_warm
+        or (
+            backend == "torch"
+            and str(device).startswith("cuda")
+            and vram_budget_gb is not None
+            and budget_plan.execution_mode == "mode_a_device"
+            and budget_plan.warm_2bit_slots_per_layer > 0
+        )
     )
 
     is_ssd_streaming = cold_ssd or (
@@ -164,7 +169,7 @@ def load_hybrid_moe_from_zmoe(
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None
     if direct_arena_mx is not None:
         pool._mlx_direct_arena_array = direct_arena_mx  # type: ignore[attr-defined]
-    free_numpy_warm = (pool.hot_cap == 0) or eff_uva
+    free_numpy_warm = (pool.hot_cap == 0) or eff_uva or (mix_hbm_hot_ratio is not None)
 
     embed_w = dense["embed_tokens.weight"]
     lm_head_w = dense.get("lm_head.weight", embed_w)

@@ -204,6 +204,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_last_bucket_m: int = 0
         self._mtp_pending_hidden: Any = None
         self._mtp_observer: Any = None
+        self._dflash_observer: Any = None
         self._dflash_capture_ids: tuple[int, ...] = ()
         self._dflash_captured_layers: list[Any] = []
         self._cg_enabled: bool = False
@@ -224,6 +225,21 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
     def attach_mtp_observer(self, runner: Any) -> None:
         """Attach `NativeMTPRunner` so verified `(hidden_p, token_{p+1})` pairs keep MTP KV state synchronized."""
         self._mtp_observer = runner
+
+    def attach_dflash_observer(self, runner: Any) -> None:
+        """Attach `DFlashRunner` so `HybridStateCache` radix snapshots preserve DFlash context KV."""
+        self._dflash_observer = runner
+
+    def set_expert_budget(self, budget: int, *, resident_bonus: float = 0.25) -> None:
+        """Enable/disable zero-sync `SpecMoE` top-`budget` expert cap (`0` = 100% lossless) with `ExpertFlow` bonus."""
+        b = max(0, int(budget))
+        for blk in self.blocks:
+            blk.moe.expert_budget = b
+            blk.moe.resident_bonus = float(resident_bonus)
+        if self._cg_enabled and self._cg_graphs:
+            self._cg_graphs.clear()
+            if HAS_TORCH:
+                self._cg_pool = torch.cuda.graphs.graph_pool_handle()
 
     def set_dflash_capture_layers(self, layer_ids: tuple[int, ...] | list[int]) -> None:
         """Configure zero-copy target hidden-state capture for `DFlashRunner`."""
@@ -286,6 +302,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self.q38_ple_layer.reset_state()
         if self._mtp_observer is not None:
             self._mtp_observer.reset_state()
+        if self._dflash_observer is not None:
+            self._dflash_observer.reset_state()
 
     def begin_speculative(self, save_base_state: bool = True) -> None:
         """Arm zero-replay ring-buffer / cursor rollback across all `L` hybrid sequence mixers & PLE."""
@@ -347,6 +365,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         """Snapshot hybrid state (`cursor_kv=True` stores O(1) KV cursors for both GQA & QSA without buffer cloning)."""
         ple_st = self.q38_ple_layer.export_state() if self.q38_ple_layer is not None else None
         mtp_st = self._mtp_observer.export_state() if self._mtp_observer is not None else None
+        df_st = self._dflash_observer.export_state() if self._dflash_observer is not None else None
         pend = (
             (self._mtp_pending_hidden if self.backend == "mlx" else self._mtp_pending_hidden.clone())
             if self._mtp_pending_hidden is not None
@@ -358,14 +377,17 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 layer_states.append(b.mixer.export_state(cursor_only=True))
             else:
                 layer_states.append(b.mixer.export_state())
-        return (list(self._token_history), layer_states, ple_st, mtp_st, pend)
+        return (list(self._token_history), layer_states, ple_st, mtp_st, pend, df_st)
 
     def import_prefix_state(self, state: Any) -> None:
         if len(state) == 2:
             hist, layer_states = state
-            ple_st = mtp_st = pend = None
-        else:
+            ple_st = mtp_st = pend = df_st = None
+        elif len(state) == 5:
             hist, layer_states, ple_st, mtp_st, pend = state
+            df_st = None
+        else:
+            hist, layer_states, ple_st, mtp_st, pend, df_st = state
         self._token_history = list(hist)
         self._spec_hist_len = None
         self._spec_verify_tokens = None
@@ -376,6 +398,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self.q38_ple_layer.import_state(ple_st)
         if self._mtp_observer is not None and mtp_st is not None:
             self._mtp_observer.import_state(mtp_st)
+        if self._dflash_observer is not None and df_st is not None:
+            self._dflash_observer.import_state(df_st)
         self._mtp_pending_hidden = (pend if self.backend == "mlx" else pend.clone()) if pend is not None else None
 
     def lookup_token_embeddings(self, ids_list: list[int]) -> Any:
@@ -573,6 +597,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         backend: str | None = None,
         device: Any = None,
         use_cuda_uva_for_warm: bool = False,
+        mix_hbm_hot_ratio: float | None = None,
     ) -> HybridMoEModel:
         """Instantiate a complete `HybridMoEModel` directly from a `<model>.zmoe/` slab directory."""
         from zeromoe.models.loader import load_hybrid_moe_from_zmoe
@@ -589,4 +614,5 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             backend=backend,
             device=device,
             use_cuda_uva_for_warm=use_cuda_uva_for_warm,
+            mix_hbm_hot_ratio=mix_hbm_hot_ratio,
         )

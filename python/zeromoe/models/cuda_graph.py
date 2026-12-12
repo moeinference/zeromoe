@@ -76,10 +76,12 @@ class CUDAGraphDecodeMixin:
         dt = preferred_torch_dtype(self.device)
         in_h = torch.zeros((m_tok, self.hidden_dim), device=self.device, dtype=dt)
 
+        # ExpertFlow l -> l+1 zero-training lookahead prefetch:
+        # - For M=1 without SelectiveColdCache (or always for M>=2 speculative verification, where
+        #   MoE(l) takes ~1.0-1.5ms and fully overlaps PCIe DMA for SelectiveColdCache misses!).
         use_pingpong_pf = (
-            m_tok == 1
+            1 <= m_tok <= 12
             and (not is_rss)
-            and (not getattr(self, "_cold_cache_enabled", False))
             and bool(self.blocks)
             and any(bool(getattr(b.moe, "use_cuda_uva_for_warm", False)) for b in self.blocks)
         )
@@ -97,9 +99,10 @@ class CUDAGraphDecodeMixin:
                         for b in self.blocks
                         if b.moe.cuda_bank is not None and b.moe.cuda_bank.cold_w13 is not None
                     )
+                    stage_cap = min(max_cold, max(32, b0.router.top_k))
                     pingpong_pf = CudaPingPongColdPrefetcher(
                         self.device,
-                        top_m=b0.router.top_k,
+                        top_m=stage_cap,
                         max_cold=max_cold,
                         hidden_dim=b0.hidden_dim,
                         inter_dim=b0.inter_dim,
@@ -129,19 +132,31 @@ class CUDAGraphDecodeMixin:
                     h_mid, moe_in = triton_residual_add_rmsnorm(
                         h, m_out, blk.post_attn_norm.weight, blk.post_attn_norm.eps
                     )
+                    y_shared = None
                     if pingpong_pf is not None and (idx + 1) < n_blk:
                         nxt_blk = self.blocks[idx + 1]
                         nxt_bank = nxt_blk.moe.cuda_bank
                         if nxt_bank is not None and nxt_bank.has_cold:
-                            rin_nxt = nxt_blk.prepare_moe_router_input(h_mid)
-                            pred_nxt = nxt_blk.moe.router.predict_top_m(rin_nxt, top_m=pingpong_pf.top_m)[0]
+                            # ExpertFlow Shared-Expert Boost: h_pred = h_mid + y_shared -> RMSNorm^(l+1) -> W_gate^(l+1)
+                            if blk.moe.shared_expert is not None:
+                                y_shared = blk.moe.shared_expert(moe_in)
+                                h_pred = h_mid + y_shared
+                            else:
+                                h_pred = h_mid
+                            rin_nxt = nxt_blk.prepare_moe_router_input(h_pred)
+                            k_pred = (
+                                min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
+                                if m_tok == 1
+                                else nxt_blk.moe.router.top_k
+                            )
+                            pred_nxt = nxt_blk.moe.router.predict_top_m(rin_nxt, top_m=k_pred)
                             nxt_p = (idx + 1) & 1
-                            pingpong_pf.prefetch(pred_nxt, nxt_bank, nxt_p)
+                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p)
                             pf_armed[nxt_p] = True
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
-                    moe_out = blk.moe.forward(moe_in, stage_override=st_ov)
+                    moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
                     if idx + 1 < n_blk:
                         nxt_norm = self.blocks[idx + 1].input_norm
                         assert nxt_norm is not None

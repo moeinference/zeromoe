@@ -7,6 +7,16 @@ from dataclasses import dataclass, field
 # Default relative verification cost ratios T_verify(M) / T_verify(1) by hardware regime
 # (measured on 256E-512E sparse MoE models; accounts for sublinear expert-union scattering).
 _DEFAULT_COST_CURVES: dict[str, dict[int, float]] = {
+    "mix_hbm": {
+        1: 1.00,
+        2: 1.25,
+        3: 1.40,
+        4: 1.55,
+        6: 1.85,
+        8: 2.15,
+        12: 2.65,
+        16: 3.15,
+    },
     "hbm_device": {
         1: 1.00,
         2: 1.45,

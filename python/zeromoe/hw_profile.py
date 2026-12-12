@@ -179,6 +179,7 @@ def plan_tier_allocation(
     strict_int4: bool = False,
     hi_only: bool = False,
     reclaimable_bytes: int | None = None,
+    mix_hbm_hot_ratio: float | None = None,
 ) -> TierAllocationPlan:
     """Compute safe `(Hot 4-bit, Warm 2-bit UVA/RAM, Cold NVMe SSD)` slots per layer.
 
@@ -250,11 +251,25 @@ def plan_tier_allocation(
                 rem = per_layer_vram - n_hot * hot_4bit_expert_bytes
                 n_warm = min(num_experts - n_hot, rem // max(1, warm_unit_bytes))
     else:
-        # Discrete CUDA GPU: fill VRAM with 4-bit Hot (or 2-bit if hi_only), Pinned UVA RAM with 2-bit Warm
+        # Discrete CUDA GPU: support explicit MixMoE HBM 25/75 mode (Hot-4b + Cold-2b all in VRAM HBM),
+        # or fill VRAM with 4-bit Hot and pinned UVA RAM with 2-bit Warm.
         if hi_only:
             n_hot = 0
             tot_layer_b = per_layer_vram + (host_uva_cap // max(1, num_layers))
             n_warm = min(num_experts, tot_layer_b // max(1, warm_2bit_expert_bytes))
+        elif (
+            mix_hbm_hot_ratio is not None
+            and not strict_int4
+            and per_layer_vram >= num_experts * warm_2bit_expert_bytes
+        ):
+            r = max(0.0, min(1.0, float(mix_hbm_hot_ratio)))
+            max_hot = max(
+                0,
+                (per_layer_vram - num_experts * warm_2bit_expert_bytes)
+                // max(1, hot_4bit_expert_bytes - warm_2bit_expert_bytes),
+            )
+            n_hot = min(num_experts, max_hot, int(round(num_experts * r)))
+            n_warm = num_experts - n_hot
         else:
             n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
             rem_vram = per_layer_vram - n_hot * hot_4bit_expert_bytes

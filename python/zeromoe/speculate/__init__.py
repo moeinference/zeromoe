@@ -10,6 +10,7 @@ from zeromoe.speculate.engine import (
     SpecGenerationResult,
     derive_roofline_survival_policy,
 )
+from zeromoe.speculate.expert_budget import apply_expert_budget_torch, score_draft_overlap_torch
 from zeromoe.speculate.mtp_dflash import FRVocabHead, NativeMTPRunner, StaircaseConfidenceGate
 from zeromoe.speculate.rss_engine import ResidentSubnetSpecEngine, RSSGenerationResult
 
@@ -27,5 +28,7 @@ __all__ = [
     "RooflineSurvivalPolicy",
     "SpecGenerationResult",
     "StaircaseConfidenceGate",
+    "apply_expert_budget_torch",
     "derive_roofline_survival_policy",
+    "score_draft_overlap_torch",
 ]

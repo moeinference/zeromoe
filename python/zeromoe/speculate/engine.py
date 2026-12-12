@@ -170,14 +170,23 @@ class MoESpecEngine:
             else bool(adaptive_survival_gate)
         )
         self.external_drafter = external_drafter
-        self.eco_gate = eco_gate if eco_gate is not None else EcoTruncationGate(regime=self.survival_policy.regime)
+        is_mix_hbm = (
+            self.survival_policy.regime == "hbm_device"
+            and model.pool.hot_cap > 0
+            and model.pool.warm_cap > 0
+        )
+        has_budget = any(int(getattr(b.moe, "expert_budget", 0) or 0) > 0 for b in model.blocks)
+        self._use_mix_curve = bool(is_mix_hbm or (has_budget and self.survival_policy.regime == "hbm_device"))
+        eco_regime = "mix_hbm" if self._use_mix_curve else self.survival_policy.regime
+        self.eco_gate = eco_gate if eco_gate is not None else EcoTruncationGate(regime=eco_regime)
         self.dflash_runner: DFlashRunner | None = None
-        if enable_dflash and self.max_draft_tokens > 0 and self.survival_policy.regime == "hbm_device":
+        if enable_dflash and self.max_draft_tokens > 0 and self.survival_policy.regime in ("hbm_device", "pcie_uva"):
             slab_dir = getattr(model.pool, "slab_dir", None)
             if slab_dir is not None:
                 self.dflash_runner = DFlashRunner.try_load(model, slab_dir)
                 if self.dflash_runner is not None:
                     model.set_dflash_capture_layers(self.dflash_runner.cfg.target_layer_ids)
+                    model.attach_dflash_observer(self.dflash_runner)
         self.mtp_runner: NativeMTPRunner | None = None
         if enable_native_mtp and self.dflash_runner is None and model.mtp_weights is not None:
             eff_gate = confidence_gate if confidence_gate is not None else self.survival_policy.confidence_gate
@@ -321,15 +330,14 @@ class MoESpecEngine:
             self.mtp_runner.prepare_prompt(prompt_tokens)
 
         t0 = time.perf_counter()
-        eff_radix = use_radix_cache and (self.dflash_runner is None)
-        if eff_radix:
+        if use_radix_cache:
             last_logits, last_hidden, matched_len = self.state_cache.prefill(self.model, prompt_tokens)
         else:
             self.model.reset_cache()
             logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
             last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
-        if self.dflash_runner is not None:
-            self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
+            if self.dflash_runner is not None:
+                self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         # On MLX Mode B unified memory, slice-updating 48 warm banks per prompt triggers Copy-on-Write buffer growth;
         # rely on offline Zipf calibration / explicit warm_session_experts() calls instead of per-prompt churn.
@@ -367,6 +375,7 @@ class MoESpecEngine:
         rss_accepted = 0
         # Online Roofline Survival EWMA: dynamically throttles neural draft depth if acceptance collapses
         neural_accept_ema = 0.70
+        pending_df_caps: tuple[list[Any], int] | None = None
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
@@ -405,10 +414,20 @@ class MoESpecEngine:
                         draft_src = "mtp"
                         mtp_drafted += len(draft_tokens)
                 elif not draft_tokens and self.dflash_runner is not None:
-                    df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=k_budget)
-                    cg_buckets = (2, 4, 6, 8, 12) if getattr(self.model, "_cg_enabled", False) else None
+                    df_cap_k = min(k_budget, 11) if self._use_mix_curve else min(k_budget, 7)
+                    if pending_df_caps is not None:
+                        p_caps, p_nv = pending_df_caps
+                        pending_df_caps = None
+                        df_toks, df_probs = self.dflash_runner.step_and_draft(p_caps, p_nv, cur_tok, max_k=df_cap_k)
+                    else:
+                        df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=df_cap_k)
+                    cg_buckets = (
+                        ((4, 6, 8, 12) if self._use_mix_curve else (4, 6, 8))
+                        if getattr(self.model, "_cg_enabled", False)
+                        else None
+                    )
                     k_opt = self.eco_gate.select_draft_len(
-                        df_probs, max_k=k_budget, allowed_m_buckets=cg_buckets
+                        df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets
                     )
                     if k_opt > 0:
                         draft_tokens = df_toks[:k_opt]
@@ -440,13 +459,18 @@ class MoESpecEngine:
                         draft_src = "rss"
                         rss_drafted += len(draft_tokens)
 
+            if self.dflash_runner is not None and pending_df_caps is not None:
+                p_caps, p_nv = pending_df_caps
+                pending_df_caps = None
+                self.dflash_runner.ingest_target_features(p_caps, n_valid=p_nv)
+
             verify_steps += 1
             if not draft_tokens:
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
                 logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok])
                 if self.dflash_runner is not None:
-                    self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers, n_valid=1)
+                    pending_df_caps = (self.model._dflash_captured_layers, 1)
                 if self.model.has_selective_cold_cache:
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
                 next_tok = self._select_token(
@@ -497,7 +521,7 @@ class MoESpecEngine:
 
             self.model.commit_speculative(n_accepted=1 + n_acc, total_verified=1 + k_len)
             if self.dflash_runner is not None:
-                self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers, n_valid=1 + n_acc)
+                pending_df_caps = (self.model._dflash_captured_layers, 1 + n_acc)
 
             if draft_src == "sa":
                 sa_accepted += n_acc

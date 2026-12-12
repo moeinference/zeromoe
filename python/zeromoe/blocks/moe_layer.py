@@ -102,6 +102,8 @@ class TieredMoELayer:
         self.inter_dim = pool.layout.inter_dim
 
         self.is_mode_a = (pool.hot_cap + pool.warm_cap) >= pool.num_experts
+        self.expert_budget: int = 0
+        self.resident_bonus: float = 0.25
         self.metal_bank: Metal2Plus2LayerBank | None = None
         self.cuda_bank: Cuda2Plus2LayerBank | None = None
         self._resident_mask_dev: Any = None
@@ -322,6 +324,7 @@ class TieredMoELayer:
         next_pred_ids_dev: Any | None = None,
         next_layer_idx: int | None = None,
         stage_override: tuple[Any, ...] | None = None,
+        precomputed_shared_out: Any | None = None,
     ) -> Any:
         use_cache_route = (not self.is_mode_a) and (self.pool.policy == "turbo")
         topk_ids, topk_weights = self.router(
@@ -330,6 +333,24 @@ class TieredMoELayer:
         )
 
         is_rss_draft = self.router.draft_mask is not None
+        if (
+            self.expert_budget > 0
+            and (not is_rss_draft)
+            and self.backend == "torch"
+            and int(x.shape[0]) >= 2
+            and int(x.shape[0]) <= 16
+        ):
+            from zeromoe.speculate.expert_budget import apply_expert_budget_torch
+
+            res_mask = (self.cuda_bank.tier_map >= 0) if self.cuda_bank is not None else None
+            topk_ids, topk_weights = apply_expert_budget_torch(
+                topk_ids,
+                topk_weights,
+                self.num_experts,
+                self.expert_budget,
+                resident_mask=res_mask,
+                resident_bonus=self.resident_bonus,
+            )
         if (
             self.is_mode_a
             and (not is_rss_draft)
@@ -375,7 +396,9 @@ class TieredMoELayer:
                 next_layer_idx=next_layer_idx,
             )
 
-        if self.shared_expert is not None:
+        if precomputed_shared_out is not None:
+            routed_out = routed_out + precomputed_shared_out
+        elif self.shared_expert is not None:
             if HAS_FUSED_TRITON and self.backend == "torch" and x.is_cuda:
                 routed_out = self.shared_expert.forward_and_add_cuda(x, routed_out)
             else:

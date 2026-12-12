@@ -1,0 +1,77 @@
+{
+  "target": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "mode": "zeromoe-spec (pcie_uva)",
+  "max_new_tokens": 128,
+  "suites": [
+    {
+      "suite": "humaneval",
+      "dataset_revision": "7dce6050",
+      "target": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "mode": "zeromoe-spec (pcie_uva)",
+      "num_samples": 4,
+      "num_turns": 4,
+      "total_completion_tokens": 512,
+      "mean_ttft_ms": 546.14,
+      "p50_ttft_ms": 585.44,
+      "mean_decode_tok_s": 67.25,
+      "weighted_decode_tok_s": 67.14,
+      "mean_tokens_per_verify": 3.883,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 9.893,
+      "records": [
+        {
+          "sample_id": "HumanEval/0",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 144,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 128,
+          "ttft_ms": 413.13,
+          "decode_ms": 2024.887,
+          "total_ms": 2440.19,
+          "decode_tok_s": 62.72,
+          "tokens_per_verify": 4.536
+        },
+        {
+          "sample_id": "HumanEval/1",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 136,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 128,
+          "ttft_ms": 597.243,
+          "decode_ms": 1875.8,
+          "total_ms": 2475.14,
+          "decode_tok_s": 67.7,
+          "tokens_per_verify": 3.528
+        },
+        {
+          "sample_id": "HumanEval/2",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 105,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 128,
+          "ttft_ms": 573.637,
+          "decode_ms": 1845.08,
+          "total_ms": 2420.74,
+          "decode_tok_s": 68.83,
+          "tokens_per_verify": 3.735
+        },
+        {
+          "sample_id": "HumanEval/3",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 139,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 128,
+          "ttft_ms": 600.559,
+          "decode_ms": 1820.298,
+          "total_ms": 2422.83,
+          "decode_tok_s": 69.77,
+          "tokens_per_verify": 3.735
+        }
+      ]
+    }
+  ]
+}

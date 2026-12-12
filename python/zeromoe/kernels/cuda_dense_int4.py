@@ -343,11 +343,11 @@ def triton_int4_g64_matmul(
         )
         return out.reshape(*orig_shape, n_out)
 
-    if (2 <= m_tok <= 4) or (5 <= m_tok <= 8 and n_out <= 8192):
+    if 2 <= m_tok <= 3:
         gstep = select_hot_gstep(k_dim // 64)
-        m_pad = 2 if m_tok <= 2 else (4 if m_tok <= 4 else 8)
-        block_n = 8 if (m_pad == 8 or n_out <= 4096) else 16
-        num_warps = 2 if (m_pad <= 4 and block_n == 8) else 4
+        m_pad = 2 if m_tok <= 2 else 4
+        block_n = 8 if n_out <= 4096 else 16
+        num_warps = 2 if block_n == 8 else 4
         _dense_int4_g64_gemv_multirow_kernel[(triton.cdiv(n_out, block_n),)](
             x_2d,
             qweight,
@@ -365,9 +365,9 @@ def triton_int4_g64_matmul(
         )
         return out.reshape(*orig_shape, n_out)
 
-    if 5 <= m_tok <= 16:
-        block_n = 32 if n_out >= 1024 else 16
-        num_warps = 4 if block_n == 32 else 2
+    if 4 <= m_tok <= 16:
+        block_n = 128 if n_out >= 1024 else (64 if n_out >= 256 else 32)
+        num_warps = 4 if block_n >= 64 else 2
         _dense_int4_g64_gemv_mb_kernel[(triton.cdiv(n_out, block_n),)](
             x_2d,
             qweight,

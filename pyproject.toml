@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "zeromoe"
-version = "0.7.0"
+version = "0.8.0"
 description = "Zero-bloat hierarchical MoE inference engine (Rust + CUDA Triton + Apple Metal) with Progressive 2+2 Bit-Planes and Zero-Permutation Speculation"
 readme = "README.md"
 license = { text = "Apache-2.0" }

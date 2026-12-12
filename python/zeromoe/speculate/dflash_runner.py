@@ -11,7 +11,7 @@ import numpy as np
 from safetensors import safe_open
 
 from zeromoe.blocks.linear_norm import MLXDenseLinear, RMSNorm, TorchDenseLinear
-from zeromoe.kernels import HAS_MLX, HAS_TORCH
+from zeromoe.kernels import HAS_MLX, HAS_TORCH, HAS_TRITON
 from zeromoe.speculate.mtp_dflash import FRVocabHead
 
 if HAS_MLX:
@@ -19,6 +19,40 @@ if HAS_MLX:
 if HAS_TORCH:
     import torch
     import torch.nn.functional as F
+if HAS_TRITON:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _dflash_kv_scatter_kernel(
+        k_in_ptr,
+        v_in_ptr,
+        k_buf_ptr,
+        v_buf_ptr,
+        mask_ptr,
+        meta_ptr,
+        N_KV: tl.constexpr,
+        HD: tl.constexpr,
+        MAX_CTX: tl.constexpr,
+        WRITE_MASK: tl.constexpr,
+    ) -> None:
+        """Zero-sync ring-buffer KV + bool-mask scatter for fused CUDAGraph DFlash ingest+draft."""
+        t = tl.program_id(0)
+        h = tl.program_id(1)
+        pos0 = tl.load(meta_ptr + 0)
+        n_valid = tl.load(meta_ptr + 1)
+        if t >= n_valid:
+            return
+        dst_slot = (pos0 + t) % MAX_CTX
+        offs_d = tl.arange(0, HD)
+        src_off = (t * N_KV + h) * HD + offs_d
+        dst_off = (h * (MAX_CTX + 16) + dst_slot) * HD + offs_d
+        kv = tl.load(k_in_ptr + src_off)
+        vv = tl.load(v_in_ptr + src_off)
+        tl.store(k_buf_ptr + dst_off, kv)
+        tl.store(v_buf_ptr + dst_off, vv)
+        if WRITE_MASK and h == 0:
+            tl.store(mask_ptr + dst_slot, True)
 
 
 @dataclass(frozen=True)
@@ -182,6 +216,67 @@ class _DFlashLayer:
             self._k_ctx = torch.cat([self._k_ctx, k_c], dim=0)
             self._v_ctx = torch.cat([self._v_ctx, v_c], dim=0)
         self._ctx_len = int(self._k_ctx.shape[0])
+
+    def forward_block_fused_kv(
+        self,
+        h: Any,
+        ctx_h: Any,
+        cos_ing: Any,
+        sin_ing: Any,
+        cos_blk: Any,
+        sin_blk: Any,
+        attn_mask: Any,
+        step_meta: Any,
+        *,
+        write_mask: bool,
+    ) -> Any:
+        """SpecMoE fused `x_kv = concat([ctx_h, x])`: runs `k_proj`/`v_proj` ONCE for both context & proposal block."""
+        s_len = int(ctx_h.shape[0])
+        b_len = int(h.shape[0])
+        x = self.in_norm(h)
+        q = self.q_norm(self.q_proj(x).reshape(b_len, self.n_q, self.hd))
+        q = _apply_rope(q, cos_blk, sin_blk, backend="torch")
+
+        x_kv = torch.cat([ctx_h, x], dim=0)
+        k_all = self.k_norm(self.k_proj(x_kv).reshape(s_len + b_len, self.n_kv, self.hd))
+        v_all = self.v_proj(x_kv).reshape(s_len + b_len, self.n_kv, self.hd)
+        k_c = _apply_rope(k_all[:s_len], cos_ing, sin_ing, backend="torch").contiguous()
+        v_c = v_all[:s_len].contiguous()
+        k_n = _apply_rope(k_all[s_len:], cos_blk, sin_blk, backend="torch")
+        v_n = v_all[s_len:]
+
+        _dflash_kv_scatter_kernel[(s_len, self.n_kv)](
+            k_c,
+            v_c,
+            self._static_k,
+            self._static_v,
+            attn_mask,
+            step_meta,
+            N_KV=self.n_kv,
+            HD=self.hd,
+            MAX_CTX=self._static_max_ctx,
+            WRITE_MASK=write_mask,
+        )
+
+        base = self._static_max_ctx
+        self._static_k[0, :, base : base + b_len, :] = k_n.transpose(0, 1)
+        self._static_v[0, :, base : base + b_len, :] = v_n.transpose(0, 1)
+
+        q_t = q.transpose(0, 1).unsqueeze(0)
+        attn_out = F.scaled_dot_product_attention(
+            q_t,
+            self._static_k,
+            self._static_v,
+            attn_mask=attn_mask,
+            is_causal=False,
+            scale=self.hd**-0.5,
+            enable_gqa=True,
+        )
+        attn_out = attn_out.squeeze(0).transpose(0, 1).contiguous().reshape(b_len, self.n_q * self.hd)
+        h = h + self.o_proj(attn_out)
+        h2 = self.post_norm(h)
+        h = h + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+        return h
 
     def forward_block_static(self, h: Any, cos_blk: Any, sin_blk: Any, attn_mask: Any) -> Any:
         """Zero-alloc CUDAGraph-safe bidirectional block-diffusion layer over static KV buffer."""
@@ -362,10 +457,19 @@ class DFlashRunner:
         self._cg_out_idx: Any = None
         self._cg_out_probs: Any = None
         self._cg_mask_emb: Any = None
+        # Fused ingest + draft CUDAGraph buffers (MAX_STEP=12)
+        self._cg_max_step: int = 12
+        self._cg_step_graph: Any = None
+        self._cg_ing_buf: Any = None
+        self._cg_ing_cos: Any = None
+        self._cg_ing_sin: Any = None
+        self._cg_step_meta: Any = None
+        self._cg_step_out_idx: Any = None
+        self._cg_step_out_probs: Any = None
         if self.backend == "torch" and HAS_TORCH and torch.cuda.is_available():
             self._init_cuda_static_graph(max_ctx=1024)
 
-    def _init_cuda_static_graph(self, max_ctx: int = 4096) -> None:
+    def _init_cuda_static_graph(self, max_ctx: int = 1024) -> None:
         """Preallocate GPU RoPE table, static KV cache, and capture buffers for 1-launch CUDAGraph drafting."""
         dtype = getattr(self.model, "_torch_dtype", torch.bfloat16)
         b_sz = self.cfg.block_size
@@ -385,6 +489,17 @@ class DFlashRunner:
         self._cg_attn_mask = torch.zeros((1, 1, 1, self._cg_max_ctx + b_sz), device=self.device, dtype=torch.bool)
         self._cg_attn_mask[0, 0, 0, self._cg_max_ctx :] = True
         self._cg_mask_emb = self.model.lookup_token_embeddings([self.cfg.mask_token_id])[0].to(dtype)
+        n_cap = max(1, len(self.cfg.target_layer_ids))
+        self._cg_ing_buf = torch.zeros(
+            (self._cg_max_step, n_cap * self.cfg.hidden_size), device=self.device, dtype=dtype
+        )
+        self._cg_ing_cos = torch.zeros(
+            (self._cg_max_step, 1, self.cfg.head_dim // 2), device=self.device, dtype=torch.float32
+        )
+        self._cg_ing_sin = torch.zeros(
+            (self._cg_max_step, 1, self.cfg.head_dim // 2), device=self.device, dtype=torch.float32
+        )
+        self._cg_step_meta = torch.zeros((2,), device=self.device, dtype=torch.int32)
         self._cg_enabled = True
 
     def _update_static_mask(self) -> None:
@@ -423,6 +538,140 @@ class DFlashRunner:
         self._cg_out_idx = out_idx
         self._cg_out_probs = out_probs
 
+    def _capture_fused_step_graph(self) -> None:
+        """Capture SpecMoE fused-KV `ingest(1..8)` + 6-layer `draft_block(16)` + `FRVocabHead` into 1 CUDAGraph."""
+        b_sz = self.cfg.block_size
+
+        def _body() -> tuple[Any, Any]:
+            ctx_h = self.hidden_norm(self.fc(self._cg_ing_buf))
+            h = self._cg_blk_emb
+            for idx, layer in enumerate(self.layers):
+                h = layer.forward_block_fused_kv(
+                    h,
+                    ctx_h,
+                    self._cg_ing_cos,
+                    self._cg_ing_sin,
+                    self._cg_cos_b,
+                    self._cg_sin_b,
+                    self._cg_attn_mask,
+                    self._cg_step_meta,
+                    write_mask=(idx == 0),
+                )
+            h_out = self.norm(h[1:])
+            logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
+            lf = logits.to(torch.float32)
+            p_all = torch.softmax(lf, dim=-1)
+            probs, idx = torch.max(p_all, dim=-1)
+            return idx, probs
+
+        # Save real KV state before warmup/capture
+        saved_meta = self._cg_step_meta.clone()
+        self._cg_step_meta.zero_()  # n_valid=0 during warmup/capture so KV cache is untouched!
+        self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
+        for _ in range(2):
+            _ = _body()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out_idx, out_probs = _body()
+        self._cg_step_meta.copy_(saved_meta)
+        self._cg_step_graph = g
+        self._cg_step_out_idx = out_idx
+        self._cg_step_out_probs = out_probs
+
+    def export_state(self) -> Any:
+        """Export DFlash context KV cache for `HybridStateCache` Radix prefix sharing."""
+        if self._cg_enabled:
+            n_keep = min(self._ctx_pos, self._cg_max_ctx)
+            kv = [
+                (
+                    layer._static_k[0, :, :n_keep, :].clone(),
+                    layer._static_v[0, :, :n_keep, :].clone(),
+                )
+                for layer in self.layers
+            ]
+            return (int(self._ctx_pos), True, kv)
+        kv_dyn = [
+            (
+                None if layer._k_ctx is None else (layer._k_ctx if self.backend == "mlx" else layer._k_ctx.clone()),
+                None if layer._v_ctx is None else (layer._v_ctx if self.backend == "mlx" else layer._v_ctx.clone()),
+            )
+            for layer in self.layers
+        ]
+        return (int(self._ctx_pos), False, kv_dyn)
+
+    def import_state(self, state: Any) -> None:
+        """Restore DFlash context KV cache from a `HybridStateCache` Radix snapshot."""
+        if state is None:
+            self.reset_state()
+            return
+        ctx_pos, is_static, kv = state
+        self._ctx_pos = int(ctx_pos)
+        if is_static and self._cg_enabled:
+            for layer, (k_s, v_s) in zip(self.layers, kv, strict=True):
+                n_s = int(k_s.shape[1])
+                if n_s > 0:
+                    layer._static_k[0, :, :n_s, :].copy_(k_s)
+                    layer._static_v[0, :, :n_s, :].copy_(v_s)
+                layer._ctx_len = n_s
+            self._update_static_mask()
+        else:
+            for layer, (k_s, v_s) in zip(self.layers, kv, strict=True):
+                layer._k_ctx = k_s if (k_s is None or self.backend == "mlx") else k_s.clone()
+                layer._v_ctx = v_s if (v_s is None or self.backend == "mlx") else v_s.clone()
+                layer._ctx_len = 0 if k_s is None else int(k_s.shape[0])
+
+    def step_and_draft(
+        self,
+        captured_layers: list[Any],
+        n_valid: int,
+        anchor_token: int,
+        *,
+        max_k: int | None = None,
+    ) -> tuple[list[int], list[float]]:
+        """Fused 1-CUDAGraph `ingest_target_features(n_valid)` + `draft_block(anchor_token)`."""
+        k_want = min(self.cfg.block_size - 1, int(max_k)) if max_k is not None else (self.cfg.block_size - 1)
+        if (
+            self._cg_enabled
+            and HAS_TRITON
+            and captured_layers
+            and 1 <= n_valid <= self._cg_max_step
+            and k_want > 0
+            and (self._ctx_pos + n_valid + self.cfg.block_size) <= self._cg_rope_cos.shape[0]
+            and self.cfg.block_size == 16
+        ):
+            pos0 = self._ctx_pos
+            h_dim = self.cfg.hidden_size
+            for j, t in enumerate(captured_layers):
+                self._cg_ing_buf[:n_valid, j * h_dim : (j + 1) * h_dim].copy_(t[:n_valid])
+            self._cg_ing_cos.copy_(self._cg_rope_cos[pos0 : pos0 + self._cg_max_step])
+            self._cg_ing_sin.copy_(self._cg_rope_sin[pos0 : pos0 + self._cg_max_step])
+            self._cg_step_meta[0] = pos0
+            self._cg_step_meta[1] = n_valid
+
+            pos_blk = pos0 + n_valid
+            b_sz = self.cfg.block_size
+            anchor_emb = self.model.lookup_token_embeddings([int(anchor_token)])[0]
+            self._cg_blk_emb[0].copy_(anchor_emb)
+            self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
+            self._cg_cos_b.copy_(self._cg_rope_cos[pos_blk : pos_blk + b_sz])
+            self._cg_sin_b.copy_(self._cg_rope_sin[pos_blk : pos_blk + b_sz])
+
+            if self._cg_step_graph is None:
+                self._capture_fused_step_graph()
+            self._cg_step_graph.replay()
+
+            self._ctx_pos = pos_blk
+            for layer in self.layers:
+                layer._ctx_len = min(self._ctx_pos, self._cg_max_ctx)
+            sub_ids = self._cg_step_out_idx[:k_want].detach().cpu().tolist()
+            p_list = self._cg_step_out_probs[:k_want].detach().cpu().tolist()
+            toks = [int(self.fr_head._active_ids_np[i]) for i in sub_ids]
+            return toks, [float(p) for p in p_list]
+
+        self.ingest_target_features(captured_layers, n_valid=n_valid)
+        return self.draft_block(anchor_token, max_k=max_k)
+
     @classmethod
     def try_load(cls, model: Any, slab_dir: str | Path, *, fr_vocab_size: int = 49152) -> DFlashRunner | None:
         sdir = Path(slab_dir)
@@ -448,6 +697,7 @@ class DFlashRunner:
         # Invalidate captured graph only if FRVocabHead subset tensor pointer changed
         if self.fr_head._subset_wt is not old_wt:
             self._cg_graph = None
+            self._cg_step_graph = None
         self.reset_state()
 
     def ingest_target_features(self, captured_layers: list[Any], *, n_valid: int | None = None) -> None:

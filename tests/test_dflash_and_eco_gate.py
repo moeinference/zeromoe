@@ -139,3 +139,66 @@ def test_new_moe_adapter_specs_resolve() -> None:
     assert resolve_model_spec("glm4_moe").family_id == "glm4_moe"
     assert resolve_model_spec("deepseek_v32").family_id == "deepseek_v3"
     assert resolve_model_spec("qwen4_moe").family_id == "qwen4_moe"
+
+
+def test_specmoe_expert_budget_and_overlap_scorer() -> None:
+    import torch
+
+    from zeromoe.speculate import apply_expert_budget_torch, score_draft_overlap_torch
+
+    ids = torch.tensor(
+        [
+            [0, 1, 2, 3],
+            [0, 1, 4, 5],
+            [0, 6, 7, 8],
+            [1, 9, 10, 11],
+        ],
+        dtype=torch.int32,
+    )
+    weights = torch.tensor(
+        [
+            [0.5, 0.3, 0.1, 0.1],
+            [0.4, 0.3, 0.2, 0.1],
+            [0.5, 0.2, 0.2, 0.1],
+            [0.6, 0.2, 0.1, 0.1],
+        ],
+        dtype=torch.float32,
+    )
+    res_mask = torch.zeros(16, dtype=torch.bool)
+    res_mask[[0, 1, 2]] = True
+    m_ids, m_w = apply_expert_budget_torch(ids, weights, num_experts=16, budget=4, resident_mask=res_mask)
+    active_unique = {int(x) for x in m_ids.reshape(-1).tolist() if int(x) >= 0}
+    assert len(active_unique) <= 4
+    assert torch.allclose(m_w.sum(dim=-1), torch.ones(4), atol=1e-5)
+
+    base = torch.zeros(16, dtype=torch.bool)
+    base[[0, 1]] = True
+    new_cnt = score_draft_overlap_torch(torch.tensor([[0, 1, 2, 3], [0, 1, 0, 1]], dtype=torch.int32), base)
+    assert new_cnt.tolist() == [2, 0]
+
+
+def test_mix_hbm_hot_ratio_plan_allocation() -> None:
+    from zeromoe.hw_profile import HardwareProfile, plan_tier_allocation
+
+    hw = HardwareProfile(
+        backend="cuda",
+        device_name="NVIDIA L4",
+        vram_bytes=int(22.4 * 1024**3),
+        host_ram_bytes=int(53.0 * 1024**3),
+        nvme_read_gb_s=2.0,
+        is_unified_memory=False,
+    )
+    plan = plan_tier_allocation(
+        hw,
+        num_layers=40,
+        num_experts=256,
+        top_k=8,
+        hot_4bit_expert_bytes=1_769_472,
+        warm_2bit_expert_bytes=983_040,
+        dense_trunk_bytes=2_100_000_000,
+        mix_hbm_hot_ratio=0.25,
+    )
+    assert plan.hot_4bit_slots_per_layer == 64
+    assert plan.warm_2bit_slots_per_layer == 192
+    assert plan.tier2_ssd_experts_per_layer == 0
+    assert plan.execution_mode == "mode_a_whole_graph"

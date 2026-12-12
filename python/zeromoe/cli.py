@@ -82,6 +82,18 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--vram-budget-gb", type=float, default=None, help="CUDA VRAM budget in GiB (rest via pinned UVA)")
     p.add_argument("--max-seq-len", type=int, default=8192, help="Static KV capacity for CUDA Graph decode")
     p.add_argument("--no-spec", action="store_true", help="Disable speculation (measure pure M=1 1-tok decode)")
+    p.add_argument(
+        "--expert-budget",
+        type=int,
+        default=0,
+        help="Optional SpecMoE zero-sync per-layer active expert budget during M>=2 verify (0=lossless, e.g. 16 or 20)",
+    )
+    p.add_argument(
+        "--mix-hbm-ratio",
+        type=float,
+        default=None,
+        help="MixMoE single-launch HBM mixed precision: hot 4-bit ratio (e.g. 0.25 = 25%% 4b + 75%% 2b in HBM)",
+    )
     p.add_argument("--cold-ssd", action="store_true", help="Force 0 resident experts (100% cold NVMe SSD benchmark)")
     p.add_argument("--backend", choices=["mlx", "torch"], default=None, help="Override compute backend")
     # Hidden backwards-compatible advanced policy flags
@@ -203,6 +215,7 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     manifest = ZMoeManifest.load(Path(args.slab))
     vram = getattr(args, "vram_budget_gb", None)
     policy = _resolve_policy(args, manifest_profile=manifest.profile)
+    mix_ratio = getattr(args, "mix_hbm_ratio", None)
     model = HybridMoEModel.from_zmoe(
         args.slab,
         profile=getattr(args, "profile", None),
@@ -211,11 +224,15 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
         policy=policy,
         cold_ssd=args.cold_ssd,
         backend=args.backend,
-        use_cuda_uva_for_warm=vram is not None,
+        use_cuda_uva_for_warm=(vram is not None) and (mix_ratio is None),
+        mix_hbm_hot_ratio=mix_ratio,
     )
     no_spec = bool(getattr(args, "no_spec", False))
     max_seq = int(getattr(args, "max_seq_len", 8192))
     if model.backend == "torch":
+        eb = int(getattr(args, "expert_budget", 0) or 0)
+        if eb > 0:
+            model.set_expert_budget(eb)
         if (not no_spec) or (vram is not None):
             model.enable_selective_cold_cache()
         model.enable_cuda_graph_decode(max_seq_len=max_seq, max_spec_m=1 if no_spec else 12)
