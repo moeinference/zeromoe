@@ -143,10 +143,19 @@ def load_hybrid_moe_from_zmoe(
     is_ssd_streaming = cold_ssd or (
         (budget_plan.hot_4bit_slots_per_layer + budget_plan.warm_2bit_slots_per_layer) < manifest.num_experts
     )
-    if backend == "mlx" and HAS_MLX and is_ssd_streaming:
-        # Cap Metal free-buffer cache at 128 MiB during SSD streaming so per-layer stage allocations never balloon
-        # unified memory into macOS swap.
-        mx.set_cache_limit(128 * 1024 * 1024)
+    if backend == "mlx" and HAS_MLX:
+        if is_ssd_streaming:
+            # Cap Metal free-buffer cache at 128 MiB during SSD streaming so per-layer stage allocations never balloon
+            # unified memory into macOS swap.
+            mx.set_cache_limit(128 * 1024 * 1024)
+        else:
+            # Pin Mode-A weights into macOS Metal wired working set (`0` silent GPU page faults on 13-18 GiB models)
+            try:
+                max_ws = int(mx.device_info().get("max_recommended_working_set_size", 0))
+                if max_ws > 0:
+                    mx.set_wired_limit(max_ws)
+            except Exception:
+                pass
     use_direct_arena = bool(backend == "mlx" and HAS_MLX and is_ssd_streaming and eff_policy != "strict-int4")
     eff_warm_slots = 0 if cold_ssd else budget_plan.warm_2bit_slots_per_layer
     direct_arena_slots: int | None = None
