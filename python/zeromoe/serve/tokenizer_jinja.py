@@ -312,9 +312,15 @@ class SlabTokenizer:
         norm_msgs = validate_and_normalize_messages(messages)
         if self._chat_template is not None:
             eff_think = (False if tools else False) if enable_thinking is None else bool(enable_thinking)
-            env = Environment(loader=BaseLoader(), trim_blocks=True, lstrip_blocks=True)
+            clean_tmpl = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", self._chat_template)
+            env = Environment(
+                loader=BaseLoader(),
+                trim_blocks=True,
+                lstrip_blocks=True,
+                extensions=["jinja2.ext.loopcontrols"],
+            )
             env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(ValueError(m))
-            tmpl = env.from_string(self._chat_template)
+            tmpl = env.from_string(clean_tmpl)
             return tmpl.render(
                 messages=norm_msgs,
                 tools=tools,
