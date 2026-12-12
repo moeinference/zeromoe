@@ -25,6 +25,7 @@ from zeromoe.models.registry import HybridMoEModel
 from zeromoe.speculate.dflash_runner import DFlashRunner
 from zeromoe.speculate.eco_gate import EcoTruncationGate
 from zeromoe.speculate.expert_tree import (
+    AllLayerSketchOracle,
     ExpertTreeBuilder,
     Layer0ExpertOracle,
     SpecTreePlan,
@@ -34,6 +35,7 @@ from zeromoe.speculate.expert_tree import (
 )
 from zeromoe.speculate.mtp_dflash import NativeMTPRunner, StaircaseConfidenceGate
 from zeromoe.speculate.routing_memo import RoutingMemoTable
+from zeromoe.speculate.zmoe_draft import ZeroMoEDraftRunner
 
 if HAS_MLX:
     import mlx.core as mx
@@ -200,11 +202,18 @@ class MoESpecEngine:
         self._use_mix_curve = bool(is_mix_hbm or (has_budget and self.survival_policy.regime == "hbm_device"))
         eco_regime = "mix_hbm" if self._use_mix_curve else self.survival_policy.regime
         self.eco_gate = eco_gate if eco_gate is not None else EcoTruncationGate(regime=eco_regime)
-        self.dflash_runner: DFlashRunner | None = None
-        if enable_dflash and self.max_draft_tokens > 0 and self.survival_policy.regime in ("hbm_device", "pcie_uva"):
+        self.zmoe_draft_runner: ZeroMoEDraftRunner | None = None
+        self.dflash_runner: DFlashRunner | ZeroMoEDraftRunner | None = None
+        if enable_dflash and self.max_draft_tokens > 0:
             slab_dir = getattr(model.pool, "slab_dir", None)
             if slab_dir is not None:
-                self.dflash_runner = DFlashRunner.try_load(model, slab_dir)
+                # Priority 1: Standalone MoE-native `ZeroMoE-Draft` (works across HBM, PCIe UVA, AND NVMe SSD!)
+                self.zmoe_draft_runner = ZeroMoEDraftRunner.try_load(model, slab_dir)
+                if self.zmoe_draft_runner is not None:
+                    self.dflash_runner = self.zmoe_draft_runner
+                elif self.survival_policy.regime in ("hbm_device", "pcie_uva"):
+                    # Priority 2: Legacy external `DFlash` block-diffusion fallback
+                    self.dflash_runner = DFlashRunner.try_load(model, slab_dir)
                 if self.dflash_runner is not None:
                     model.set_dflash_capture_layers(self.dflash_runner.cfg.target_layer_ids)
                     model.attach_dflash_observer(self.dflash_runner)
@@ -213,11 +222,19 @@ class MoESpecEngine:
             eff_gate = confidence_gate if confidence_gate is not None else self.survival_policy.confidence_gate
             self.mtp_runner = NativeMTPRunner(model, gate=eff_gate)
         self.tree_mode: str = str(tree_mode).strip().lower()
+        self.sketch_oracle: AllLayerSketchOracle | None = None
         self.tree_builder: ExpertTreeBuilder | None = None
+        if self.zmoe_draft_runner is not None:
+            t_costs = default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm)
+            self.sketch_oracle = AllLayerSketchOracle(model, self.zmoe_draft_runner, tier_costs=t_costs)
         if self.tree_mode in ("expert", "prob") and (self.dflash_runner is not None or self.mtp_runner is not None):
-            oracle = Layer0ExpertOracle(
-                model,
-                tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
+            oracle: Any = (
+                self.sketch_oracle
+                if self.sketch_oracle is not None
+                else Layer0ExpertOracle(
+                    model,
+                    tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
+                )
             )
             self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
         self.rss_draft_mode: str = rss_draft_mode
@@ -587,21 +604,24 @@ class MoESpecEngine:
             verify_steps += 1
             if active_tree is not None:
                 n_draft_cand = max(1, active_tree.num_nodes - 1)
+                early_cold: dict[int, list[int]] = {}
                 if self.routing_memo is not None and self.routing_memo.size > 0 and draft_src == "sa":
                     prev_ctx_tok = int(full_seq[-2]) if len(full_seq) >= 2 else -1
-                    memo_cold, _mq, mh = self.routing_memo.lookup_tree_cold_experts(
+                    early_cold, _mq, mh = self.routing_memo.lookup_tree_cold_experts(
                         prev_ctx_tok, active_tree, self.model.pool.tier_map
                     )
                     memo_hits += mh
-                    if memo_cold:
-                        if self.model.has_selective_cold_cache:
-                            self.model.prefetch_cold_experts_by_layer(memo_cold)
-                        elif not self.model.is_mode_a and self.enable_ssd_prefetch:
-                            if 0 in memo_cold and self.model.pool.direct_prefetcher is not None:
-                                self.model.pool.submit_direct_prefetch(0, memo_cold[0])
-                            for l_m in range(min(4, len(self.model.blocks))):
-                                if l_m in memo_cold:
-                                    self.model.pool.prefetch_layer_hints(l_m, memo_cold[l_m])
+                elif self.sketch_oracle is not None and draft_src == "mtp":
+                    early_cold = self.sketch_oracle.predicted_cold_by_layer(active_tree.tokens[1:])
+                if early_cold:
+                    if self.model.has_selective_cold_cache:
+                        self.model.prefetch_cold_experts_by_layer(early_cold)
+                    elif not self.model.is_mode_a and self.enable_ssd_prefetch:
+                        if 0 in early_cold and self.model.pool.direct_prefetcher is not None:
+                            self.model.pool.submit_direct_prefetch(0, early_cold[0])
+                        for l_m in range(min(8, len(self.model.blocks))):
+                            if l_m in early_cold:
+                                self.model.pool.prefetch_layer_hints(l_m, early_cold[l_m])
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
                 self.model.begin_speculative(save_base_state=False)

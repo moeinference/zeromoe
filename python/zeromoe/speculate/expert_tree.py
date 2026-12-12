@@ -316,6 +316,146 @@ class Layer0ExpertOracle:
         return bool(self._expert_is_cold[eid])
 
 
+class AllLayerSketchOracle:
+    """All-layer MoE bus-cost oracle powered by `ZeroMoEDraftRunner.last_node_sketches` (`[L, top_m]`).
+
+    Packs `(layer_idx, expert_id)` into `packed_id = layer_idx * num_experts + expert_id` and normalizes
+    per-layer costs by `1 / num_layers` so `ExpertTreeBuilder` scores candidate paths across ALL `L`
+    layers (`Hot HBM`, `Warm 2b`, `SelectiveColdCache`, `PCIe UVA`, `NVMe SSD`) in `<35 us`.
+    """
+
+    def __init__(self, model: Any, draft_runner: Any = None, *, tier_costs: TierCostWeights | None = None) -> None:
+        self.model = model
+        self.draft_runner = draft_runner
+        self.costs = tier_costs or TierCostWeights()
+        self.num_layers = len(getattr(model, "blocks", ()) or ())
+        self.num_experts = int(model.blocks[0].moe.num_experts) if self.num_layers > 0 else 0
+        self.top_k = int(model.blocks[0].moe.router.top_k) if self.num_layers > 0 else 8
+        self._layer0_fallback = Layer0ExpertOracle(model, tier_costs=self.costs) if self.num_layers > 0 else None
+        self._flat_cost_lut: np.ndarray = np.zeros((0,), dtype=np.float32)
+        self._flat_is_cold: np.ndarray = np.zeros((0,), dtype=np.bool_)
+        self.refresh_tier_lut()
+
+    def refresh_tier_lut(self) -> None:
+        """Build `[L * E]` per-expert cost and cold-miss lookup tables across all MoE layers."""
+        if self.num_layers <= 0 or self.num_experts <= 0:
+            return
+        total = self.num_layers * self.num_experts
+        lut = np.empty((total,), dtype=np.float32)
+        cold = np.zeros((total,), dtype=np.bool_)
+        c = self.costs
+        inv_l = 1.0 / float(self.num_layers)
+
+        for l_idx, blk in enumerate(self.model.blocks):
+            moe = blk.moe
+            tmap = np.asarray(moe.pool.tier_map[l_idx], dtype=np.int32)
+            is_uva = bool(getattr(moe, "use_cuda_uva_for_warm", False))
+            is_mode_a = bool(getattr(moe, "is_mode_a", True))
+            base = l_idx * self.num_experts
+            for e in range(min(self.num_experts, int(tmap.shape[0]))):
+                code = int(tmap[e])
+                if code >= 0:
+                    lut[base + e] = c.hot_hbm * inv_l
+                elif code <= -2:
+                    cold[base + e] = True
+                    raw_c = c.cold_pcie_miss if is_uva else (c.cold_hbm if is_mode_a else c.cold_pcie_miss)
+                    lut[base + e] = raw_c * inv_l
+                else:
+                    cold[base + e] = True
+                    lut[base + e] = c.cold_ssd_miss * inv_l
+
+        self._flat_cost_lut = lut
+        self._flat_is_cold = cold
+
+    def _is_cached_in_selective_hbm(self, l_idx: int, eid: int) -> bool:
+        if not bool(getattr(self.model, "_cold_cache_enabled", False)):
+            return False
+        maps = getattr(self.model, "_cold_cache_map_cpu", ())
+        if l_idx >= len(maps) or maps[l_idx] is None:
+            return False
+        tmap = self.model.pool.tier_map[l_idx]
+        code = int(tmap[eid])
+        if code > -2:
+            return True
+        l_slot = -(code + 2)
+        cm = maps[l_idx]
+        if 0 <= l_slot < int(cm.shape[0]):
+            return int(cm[l_slot].item()) >= 0
+        return False
+
+    def predict_experts(self, token_ids: list[int]) -> list[tuple[int, ...]]:
+        """Map each candidate `token_id` to its `[L * use_k]` packed `(layer * E + eid)` tuple."""
+        if not token_ids or self.num_layers <= 0 or self.num_experts <= 0:
+            return [() for _ in token_ids]
+        sketches: dict[int, np.ndarray] = getattr(self.draft_runner, "last_node_sketches", None) or {}
+        out: list[tuple[int, ...]] = []
+        num_e = self.num_experts
+        use_k = self.top_k
+        layer_offsets = np.arange(self.num_layers, dtype=np.int32)[:, None] * num_e
+
+        missing_for_l0: list[tuple[int, int]] = []
+        for idx, tid in enumerate(token_ids):
+            it = int(tid)
+            sk = sketches.get(it)
+            if sk is not None and sk.shape[0] == self.num_layers:
+                k_eff = min(use_k, int(sk.shape[1]))
+                packed = (layer_offsets + sk[:, :k_eff].astype(np.int32)).reshape(-1)
+                out.append(tuple(int(x) for x in packed.tolist()))
+            else:
+                out.append(())
+                missing_for_l0.append((idx, it))
+
+        if missing_for_l0 and self._layer0_fallback is not None:
+            l0_preds = self._layer0_fallback.predict_experts([it for _, it in missing_for_l0])
+            for (idx, _), e_tup in zip(missing_for_l0, l0_preds, strict=True):
+                out[idx] = tuple(int(e) for e in e_tup)
+        return out
+
+    def expert_cost(self, packed_eid: int) -> float:
+        if packed_eid < 0 or packed_eid >= len(self._flat_cost_lut):
+            return self.costs.hot_hbm / max(1, self.num_layers)
+        if self._flat_is_cold[packed_eid]:
+            l_idx, eid = divmod(int(packed_eid), self.num_experts)
+            if self._is_cached_in_selective_hbm(l_idx, eid):
+                return self.costs.cold_cache_hit / float(self.num_layers)
+        return float(self._flat_cost_lut[packed_eid])
+
+    def is_cold(self, packed_eid: int) -> bool:
+        if packed_eid < 0 or packed_eid >= len(self._flat_is_cold):
+            return False
+        if not bool(self._flat_is_cold[packed_eid]):
+            return False
+        l_idx, eid = divmod(int(packed_eid), self.num_experts)
+        return not self._is_cached_in_selective_hbm(l_idx, eid)
+
+    def predicted_cold_by_layer(self, token_ids: list[int], *, max_per_layer: int = 12) -> dict[int, list[int]]:
+        """Extract deduplicated uncached cold expert IDs `{layer_idx: [eid, ...]}` for early async prefetch."""
+        sketches: dict[int, np.ndarray] = getattr(self.draft_runner, "last_node_sketches", None) or {}
+        if not sketches or not token_ids or self.num_layers <= 0:
+            return {}
+        cold_map: dict[int, list[int]] = {}
+        seen_per_l: list[set[int]] = [set() for _ in range(self.num_layers)]
+        num_e = self.num_experts
+        for tid in token_ids:
+            sk = sketches.get(int(tid))
+            if sk is None or sk.shape[0] != self.num_layers:
+                continue
+            for l_idx in range(self.num_layers):
+                bucket = seen_per_l[l_idx]
+                if len(bucket) >= max_per_layer:
+                    continue
+                base = l_idx * num_e
+                for raw_e in sk[l_idx].tolist():
+                    e = int(raw_e)
+                    if 0 <= e < num_e and e not in bucket and self._flat_is_cold[base + e]:
+                        if not self._is_cached_in_selective_hbm(l_idx, e):
+                            bucket.add(e)
+                            cold_map.setdefault(l_idx, []).append(e)
+                            if len(bucket) >= max_per_layer:
+                                break
+        return cold_map
+
+
 class ExpertTreeBuilder:
     """Builds an optimal `M`-node MoE speculative tree from parallel `DFlash` top-B candidates.
 

@@ -15,6 +15,7 @@ from zeromoe.speculate.engine import (
 )
 from zeromoe.speculate.expert_budget import apply_expert_budget_torch, score_draft_overlap_torch
 from zeromoe.speculate.expert_tree import (
+    AllLayerSketchOracle,
     ExpertTreeBuilder,
     Layer0ExpertOracle,
     SpecTreePlan,
@@ -26,8 +27,16 @@ from zeromoe.speculate.expert_tree import (
 )
 from zeromoe.speculate.mtp_dflash import FRVocabHead, NativeMTPRunner, StaircaseConfidenceGate
 from zeromoe.speculate.routing_memo import RoutingMemoTable, compute_routing_jaccard
+from zeromoe.speculate.zmoe_draft import (
+    ZMOE_DRAFT_CONFIG_FILENAME,
+    ZMOE_DRAFT_WEIGHTS_FILENAME,
+    ZeroMoEDraftConfig,
+    ZeroMoEDraftRunner,
+    default_target_layer_ids,
+)
 
 __all__ = [
+    "AllLayerSketchOracle",
     "CascadedSpecEngine",
     "DFlashRunner",
     "EcoTruncationGate",
@@ -44,9 +53,14 @@ __all__ = [
     "SpecTreePlan",
     "StaircaseConfidenceGate",
     "TierCostWeights",
+    "ZMOE_DRAFT_CONFIG_FILENAME",
+    "ZMOE_DRAFT_WEIGHTS_FILENAME",
+    "ZeroMoEDraftConfig",
+    "ZeroMoEDraftRunner",
     "apply_expert_budget_torch",
     "compile_tree_metadata",
     "compute_routing_jaccard",
+    "default_target_layer_ids",
     "default_tier_costs",
     "derive_roofline_survival_policy",
     "make_linear_tree_plan",

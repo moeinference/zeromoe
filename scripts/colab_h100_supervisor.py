@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Kernel-Resident Colab H100 Supervisor for 8-10h Preemption-Proof `ZeroMoE-Draft` Training.
+
+Designed to execute directly inside `colab exec -s zmoe-h100-train -f scripts/colab_h100_supervisor.py`
+so the Colab IPython kernel stays `BUSY` (preventing 90-minute idle disconnects), while supervising
+`zeromoe.train.train_zeromoe_draft` with automatic `--resume` recovery and 60s hardware heartbeats.
+"""
+
+from __future__ import annotations
+
+import os
+import selectors
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _gpu_summary() -> str:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        return out.splitlines()[0]
+    except Exception as exc:
+        return f"gpu_query_err={exc}"
+
+
+def _disk_free_gb(path: str = "/content") -> float:
+    usage = shutil.disk_usage(path)
+    return round(usage.free / (1024.0**3), 1)
+
+
+def ensure_teacher_slab(slab_dir: Path, prebuilt_repo: str) -> None:
+    if (slab_dir / "manifest.json").exists() and (slab_dir / "experts_hi.bin").exists():
+        # Strip any external DFlash weights so evaluation measures 100% pure standalone ZeroMoE-Draft
+        for legacy in ("dflash.safetensors", "dflash_config.json"):
+            lp = slab_dir / legacy
+            if lp.exists():
+                lp.unlink()
+        print(f"[H100-Supervisor] Teacher slab already present at {slab_dir}", flush=True)
+        return
+
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    from huggingface_hub import snapshot_download
+
+    slab_dir.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[H100-Supervisor] Pulling pre-calibrated teacher slab {prebuilt_repo} -> {slab_dir}...", flush=True)
+    t0 = time.time()
+    snapshot_download(
+        repo_id=prebuilt_repo,
+        repo_type="model",
+        local_dir=str(slab_dir),
+        ignore_patterns=["dflash.safetensors", "dflash_config.json"],
+    )
+    print(f"[H100-Supervisor] Teacher slab downloaded in {time.time() - t0:.1f}s", flush=True)
+
+
+def run_supervisor() -> int:
+    repo_root = Path(os.environ.get("ZEROMOE_REPO_DIR", "/content/zeromoe"))
+    slab_dir = Path(os.environ.get("ZEROMOE_SLAB_DIR", "/content/zmoe_cache/models/qwen3.6-35b-a3b.zmoe"))
+    ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_ckpt"))
+    prebuilt_repo = os.environ.get("ZEROMOE_TEACHER_REPO", "moeinference/Qwen3.6-35B-A3B-zmoe")
+    hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-ckpt")
+    hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B")
+    max_hours = float(os.environ.get("ZEROMOE_MAX_HOURS", "9.0"))
+    max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "40000"))
+    ckpt_every_sec = int(os.environ.get("ZEROMOE_CKPT_EVERY_SEC", "900"))
+    eval_every_sec = int(os.environ.get("ZEROMOE_EVAL_EVERY_SEC", "1800"))
+    seq_len = int(os.environ.get("ZEROMOE_SEQ_LEN", "512"))
+    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "4"))
+    grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "2"))
+    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "32"))
+    max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
+
+    print(
+        f"[H100-Supervisor] Starting ZeroMoE-Draft H100 pipeline | GPU: {_gpu_summary()} | "
+        f"Disk Free: {_disk_free_gb()} GiB",
+        flush=True,
+    )
+    ensure_teacher_slab(slab_dir, prebuilt_repo)
+
+    t0 = time.monotonic()
+    attempt = 0
+    while attempt <= max_restarts:
+        rem_hours = max(0.05, max_hours - (time.monotonic() - t0) / 3600.0)
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "zeromoe.train.train_zeromoe_draft",
+            "--slab-dir",
+            str(slab_dir),
+            "--ckpt-dir",
+            str(ckpt_dir),
+            "--hf-ckpt-repo",
+            hf_ckpt_repo,
+            "--hf-final-repo",
+            hf_final_repo,
+            "--teacher-profile",
+            os.environ.get("ZEROMOE_TEACHER_PROFILE", "L"),
+            "--resume",
+            "--max-hours",
+            f"{rem_hours:.4f}",
+            "--max-steps",
+            str(max_steps),
+            "--seq-len",
+            str(seq_len),
+            "--micro-batch",
+            str(micro_batch),
+            "--grad-accum",
+            str(grad_accum),
+            "--anchors-per-seq",
+            str(anchors_per_seq),
+            "--ckpt-every-sec",
+            str(ckpt_every_sec),
+            "--eval-every-sec",
+            str(eval_every_sec),
+        ]
+        if os.environ.get("ZEROMOE_SKIP_FINAL_EVAL") == "1":
+            cmd.append("--skip-final-eval")
+        if os.environ.get("ZEROMOE_CKPT_EVERY_STEPS"):
+            cmd.extend(["--ckpt-every-steps", os.environ["ZEROMOE_CKPT_EVERY_STEPS"]])
+
+        env = os.environ.copy()
+        py_path = str(repo_root / "python")
+        env["PYTHONPATH"] = f"{py_path}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else py_path
+
+        print(f"[H100-Supervisor] Attempt {attempt + 1}/{max_restarts + 1}: launching trainer...", flush=True)
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        last_hb = time.monotonic()
+
+        while True:
+            events = sel.select(timeout=30.0)
+            for key, _ in events:
+                line = key.fileobj.readline()
+                if line:
+                    print(line, end="", flush=True)
+            now = time.monotonic()
+            if now - last_hb >= 60.0:
+                el_m = (now - t0) / 60.0
+                print(
+                    f"[H100-Heartbeat | {el_m:6.1f}m] GPU: {_gpu_summary()} | DiskFree: {_disk_free_gb()} GiB",
+                    flush=True,
+                )
+                last_hb = now
+            if proc.poll() is not None:
+                rem = proc.stdout.read()
+                if rem:
+                    print(rem, end="", flush=True)
+                break
+
+        sel.close()
+        rc = int(proc.returncode or 0)
+        if rc == 0:
+            print("[H100-Supervisor] Training completed cleanly with exit code 0!", flush=True)
+            return 0
+
+        attempt += 1
+        print(
+            f"[H100-Supervisor] Warning: trainer exited with rc={rc}; "
+            f"restarting in 10s (attempt {attempt}/{max_restarts})...",
+            flush=True,
+        )
+        time.sleep(10.0)
+
+    print("[H100-Supervisor] Exhausted max_restarts; exiting non-zero.", file=sys.stderr, flush=True)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_supervisor())

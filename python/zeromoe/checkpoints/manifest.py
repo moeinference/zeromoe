@@ -245,6 +245,8 @@ class ZMoeManifest:
     profile: str = "M"  # "L" (Lossless 4-bit), "M" (Progressive 2+2), "S" (Compact 2-bit hi_only)
     zipf_order: list[list[int]] | None = None  # [L][E] expert IDs ranked hottest -> coldest
     physically_zipf_sorted: bool = False
+    has_zmoe_draft: bool = False
+    zmoe_draft_version: int = 0
 
     def layer_expert_order(self, layer_idx: int) -> list[int]:
         """Return expert IDs for `layer_idx` ordered from highest to lowest expected activation frequency."""

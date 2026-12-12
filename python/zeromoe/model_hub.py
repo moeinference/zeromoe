@@ -24,6 +24,7 @@ class ModelAliasSpec:
     hf_repo: str
     mtp_repo: str | None = None
     dflash_repo: str | None = None
+    zmoe_draft_repo: str | None = None
     prebuilt_zmoe_repo: str | None = None
     default_profile: str = "M"
     hi_only: bool = False
@@ -36,6 +37,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
         dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
+        zmoe_draft_repo="moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B",
         prebuilt_zmoe_repo="moeinference/Qwen3.6-35B-A3B-zmoe",
         default_profile="M",
         description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
@@ -45,6 +47,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
         dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
+        zmoe_draft_repo="moeinference/ZeroMoE-Draft-Qwen3.6-35B-A3B",
         prebuilt_zmoe_repo="moeinference/Qwen3.6-35B-A3B-zmoe",
         default_profile="M",
         description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
@@ -228,8 +231,22 @@ def ensure_model_ready(
                 mtp_repo_id=eff_mtp,
             )
 
+    eff_zdraft = alias.zmoe_draft_repo if alias is not None else None
+    has_zdraft = (slab_path / "zmoe_draft.safetensors").exists() and (slab_path / "zmoe_draft_config.json").exists()
+    if eff_zdraft and not has_zdraft:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            if status_cb is not None:
+                status_cb(f"Checking standalone ZeroMoE-Draft {eff_zdraft}...")
+            hf_hub_download(repo_id=eff_zdraft, filename="zmoe_draft_config.json", local_dir=str(slab_path))
+            hf_hub_download(repo_id=eff_zdraft, filename="zmoe_draft.safetensors", local_dir=str(slab_path))
+            has_zdraft = True
+        except Exception:
+            has_zdraft = False
+
     eff_dflash = dflash_repo if dflash_repo is not None else (alias.dflash_repo if alias else None)
-    if eff_dflash and not (slab_path / "dflash.safetensors").exists():
+    if (not has_zdraft) and eff_dflash and not (slab_path / "dflash.safetensors").exists():
         if status_cb is not None:
             status_cb(f"Packing DFlash block-diffusion drafter {eff_dflash} -> {slab_path.name}/dflash.safetensors...")
         pack_dflash_checkpoint_to_zmoe(eff_dflash, slab_path, quantize_int4=True, delete_hf_cache=True)
