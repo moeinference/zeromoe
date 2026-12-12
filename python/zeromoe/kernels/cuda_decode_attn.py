@@ -35,6 +35,7 @@ if HAS_TRITON:
         kv_len_ptr,  # int64 [1]: live length INCLUDING the T new tokens
         part_acc_ptr,  # f32 [NS, Hkv * NRB * BLOCK_R, D]
         part_ml_ptr,  # f32 [NS, Hkv * NRB * BLOCK_R, 2]
+        tree_anc_mask_ptr,  # int32 [T] (optional, used if HAS_TREE_MASK)
         scale,
         T: tl.constexpr,
         HQ: tl.constexpr,
@@ -46,6 +47,7 @@ if HAS_TRITON:
         BLOCK_R: tl.constexpr,
         NRB: tl.constexpr,
         WINDOW: tl.constexpr,
+        HAS_TREE_MASK: tl.constexpr,
     ) -> None:
         sid = tl.program_id(0)
         pid = tl.program_id(1)
@@ -63,6 +65,12 @@ if HAS_TRITON:
         t_idx = offs_r % T
         hq = hkv * REP + h_local
         q_pos = kv_len - T + t_idx  # absolute position of each query row
+        kv_base = kv_len - T
+        anc_m = (
+            tl.load(tree_anc_mask_ptr + t_idx, mask=row_ok, other=0)
+            if HAS_TREE_MASK
+            else tl.zeros((BLOCK_R,), dtype=tl.int32)
+        )
         offs_d = tl.arange(0, D)
 
         part_row = (sid * (HKV * NRB) + pid) * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -86,7 +94,14 @@ if HAS_TRITON:
             k = tl.load(k_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
             v = tl.load(v_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
             sc = tl.dot(q, tl.trans(k)).to(tl.float32) * scale  # [BLOCK_R, BLOCK_S]
-            valid = s_ok[None, :] & (offs_s[None, :] <= q_pos[:, None]) & row_ok[:, None]
+            if HAS_TREE_MASK:
+                is_prefix = offs_s[None, :] < kv_base
+                s_local = tl.maximum(offs_s[None, :] - kv_base, 0)
+                in_tree = (offs_s[None, :] >= kv_base) & (offs_s[None, :] < kv_len)
+                tree_ok = (((anc_m[:, None] >> s_local) & 1) != 0) & in_tree
+                valid = s_ok[None, :] & (is_prefix | tree_ok) & row_ok[:, None]
+            else:
+                valid = s_ok[None, :] & (offs_s[None, :] <= q_pos[:, None]) & row_ok[:, None]
             if WINDOW > 0:
                 valid = valid & ((q_pos[:, None] - offs_s[None, :]) < WINDOW)
             sc = tl.where(valid, sc, float("-inf"))
@@ -271,6 +286,7 @@ def triton_gqa_decode_attention(
     *,
     scale: float,
     window: int = 0,
+    tree_anc_mask: Any | None = None,
 ) -> Any:
     """`q` [T, Hq, D] (T <= ws.max_t), caches [CAP, Hkv, D]; `kv_len_dev` int64 [1] includes the T new tokens."""
     t_len, hq, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -279,6 +295,8 @@ def triton_gqa_decode_attention(
     q_c = q.contiguous()
     out = torch.empty_like(q_c)
     block_s = 32 if d >= 256 else 64
+    has_tree = tree_anc_mask is not None
+    anc_arg = tree_anc_mask if has_tree else kv_len_dev
     _decode_attn_split_kernel[(ws.ns, ws.hkv * nrb)](
         q_c,
         k_cache,
@@ -286,6 +304,7 @@ def triton_gqa_decode_attention(
         kv_len_dev,
         ws.part_acc,
         ws.part_ml,
+        anc_arg,
         float(scale),
         T=t_len,
         HQ=hq,
@@ -297,6 +316,7 @@ def triton_gqa_decode_attention(
         BLOCK_R=ws.block_r,
         NRB=nrb,
         WINDOW=int(window),
+        HAS_TREE_MASK=has_tree,
         num_warps=4,
         num_stages=3,
     )

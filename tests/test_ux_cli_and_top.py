@@ -135,3 +135,124 @@ def test_cli_subcommands_run_list_top_parse_and_execute(capsys: pytest.CaptureFi
     payload = json.loads(capsys.readouterr().out)
     assert "aliases" in payload
     assert "qwen3.6-35b-a3b" in payload["aliases"]
+    assert payload["aliases"]["qwen3.6-35b-a3b"]["prebuilt_zmoe_repo"] == "moeinference/Qwen3.6-35B-A3B-zmoe"
+
+
+def test_cli_welcome_doctor_version_and_clean_errors(capsys: pytest.CaptureFixture[str]) -> None:
+    from zeromoe import __version__
+
+    assert __version__ == "1.0.0"
+
+    # 1. Bare `zmoe` prints branded quick-start overview instead of argparse crash
+    assert main([]) == 0
+    welcome_out = capsys.readouterr().out
+    assert "MoE Inference Lab" in welcome_out
+    assert "ZeroMoE v1.0.0" in welcome_out
+    assert "zmoe doctor" in welcome_out
+
+    # 2. `zmoe doctor --json` and human-readable `zmoe doctor`
+    assert main(["doctor", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["zeromoe_version"] == "1.0.0"
+    assert doc["rust_abi3_extension"] is True
+    assert "host_ram_gib" in doc["hardware"]
+
+    assert main(["doctor"]) == 0
+    assert "Environment Check" in capsys.readouterr().out
+
+    # 3. Unknown model in `zmoe run` prints clean single-line error with exit code 1
+    assert main(["run", "nonexistent-model-xyz"]) == 1
+    err_out = capsys.readouterr().err
+    assert "[ZeroMoE] Error:" in err_out
+    assert "Traceback" not in err_out
+
+
+def test_http_web_console_favicon_cors_and_cudagraph_prefill_guard() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from zeromoe.models.cuda_graph import CUDAGraphDecodeMixin
+    from zeromoe.serve.raw_http import RawAsyncHttpServer
+
+    # 1. Non-speculative CUDAGraph guard: short 2..12 token prompts must fall through to eager prefill
+    class _DummyGraphModel(CUDAGraphDecodeMixin):
+        def __init__(self) -> None:
+            self._cg_enabled = True
+            self._cg_max_seq_len = 4096
+            self._cg_max_spec_m = 12
+            self._spec_hist_len = None
+            self.blocks = []
+
+        def seq_len(self) -> int:
+            return 10
+
+    dummy_m = _DummyGraphModel()
+    assert dummy_m._try_replay_cuda_graph([1, 2, 3, 4]) is None
+
+    # 2. RawAsyncHttpServer serves Web Console (`GET /`), light icon (`GET /favicon.svg`), and CORS (`OPTIONS`)
+    fake_engine = SimpleNamespace(
+        model=SimpleNamespace(
+            manifest=SimpleNamespace(
+                model_id="moeinference/Qwen3.6-35B-A3B-zmoe",
+                model_type="qwen3_next",
+                profile="M",
+                num_layers=40,
+                num_experts=256,
+                top_k=8,
+                hi_only=False,
+            ),
+            backend="mlx",
+            is_mode_a=True,
+            is_nested_4bit=True,
+            pool=SimpleNamespace(
+                policy="nested-4bit",
+                hot_cap=128,
+                warm_cap=128,
+                telemetry=SimpleNamespace(
+                    tier0_hot_hits=100,
+                    tier1_warm_hits=20,
+                    tier2_ssd_hits=0,
+                    tier2_turbo_pruned=0,
+                    lfu_promotions_to_4bit=0,
+                    nvme_bytes_read=0,
+                ),
+            ),
+        ),
+        state_cache=SimpleNamespace(telemetry=SimpleNamespace(matched_tokens=64, computed_tokens=36)),
+        survival_policy=SimpleNamespace(regime="pcie_uva"),
+    )
+    srv = RawAsyncHttpServer(fake_engine, tokenizer=None)  # type: ignore[arg-type]
+
+    class _BufWriter:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.buf.extend(data)
+
+        async def drain(self) -> None:
+            return None
+
+    async def _exercise() -> None:
+        w_root = _BufWriter()
+        await srv._dispatch("GET", "/", b"", w_root)  # type: ignore[arg-type]
+        txt_root = w_root.buf.decode("utf-8")
+        assert "HTTP/1.1 200 OK" in txt_root
+        assert "Access-Control-Allow-Origin: *" in txt_root
+        assert "MOE INFERENCE LAB · V1.0.0" in txt_root
+        assert "Profile N" in txt_root
+        assert "#F04E23" in txt_root
+
+        w_icon = _BufWriter()
+        await srv._dispatch("GET", "/favicon.svg", b"", w_icon)  # type: ignore[arg-type]
+        txt_icon = w_icon.buf.decode("utf-8")
+        assert "image/svg+xml" in txt_icon
+        assert "<svg" in txt_icon
+
+        w_opt = _BufWriter()
+        await srv._dispatch("OPTIONS", "/v1/chat/completions", b"", w_opt)  # type: ignore[arg-type]
+        txt_opt = w_opt.buf.decode("utf-8")
+        assert "HTTP/1.1 204 No Content" in txt_opt
+        assert "Access-Control-Allow-Methods: GET, POST, OPTIONS" in txt_opt
+
+    asyncio.run(_exercise())

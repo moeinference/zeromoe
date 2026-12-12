@@ -12,7 +12,7 @@ from typing import Any
 
 from zeromoe.kernels import HAS_TORCH
 from zeromoe.serve.tokenizer_jinja import MultimodalNotSupportedError, SlabTokenizer
-from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+from zeromoe.speculate import CascadedSpecEngine
 
 
 def _current_rss_gb() -> float:
@@ -34,6 +34,194 @@ def _current_vram_gb(backend: str) -> tuple[float, float]:
     return round(alloc, 2), round(total, 2)
 
 
+def active_runtime_profile(model: Any) -> str:
+    """Resolve the effective loaded runtime profile (`L | N | M | S`) from live pool & bit-plane state."""
+    pool = getattr(model, "pool", None)
+    manifest = getattr(model, "manifest", None)
+    if getattr(model, "is_nested_4bit", False) or getattr(pool, "policy", "") == "nested-4bit":
+        return "N"
+    hot_cap = int(getattr(pool, "hot_cap", 0))
+    warm_cap = int(getattr(pool, "warm_cap", 0))
+    if hot_cap > 0 and warm_cap == 0 and bool(getattr(model, "is_mode_a", False)):
+        return "L"
+    if hot_cap == 0 and (bool(getattr(manifest, "hi_only", False)) or not bool(getattr(model, "is_mode_a", True))):
+        return "S"
+    if hot_cap == 0 and warm_cap > 0:
+        return "S"
+    return str(getattr(manifest, "profile", "M") or "M")
+
+
+_ZEROMOE_LIGHT_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    '<rect width="512" height="512" rx="96" fill="#F6F6F3"/>'
+    '<g fill="#DDDDD6">'
+    '<rect x="218" y="116" width="76" height="76" rx="14"/>'
+    '<rect x="320" y="116" width="76" height="76" rx="14"/>'
+    '<rect x="116" y="218" width="76" height="76" rx="14"/>'
+    '<rect x="218" y="218" width="76" height="76" rx="14"/>'
+    '<rect x="320" y="218" width="76" height="76" rx="14"/>'
+    '<rect x="116" y="320" width="76" height="76" rx="14"/>'
+    '<rect x="218" y="320" width="76" height="76" rx="14"/>'
+    "</g>"
+    '<path d="M 68 154 L 336 154 Q 358 154 342 170 L 170 342 Q 154 358 176 358 L 330 358" '
+    'fill="none" stroke="#111214" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>'
+    '<circle cx="68" cy="154" r="14" fill="#111214"/>'
+    '<rect x="116" y="116" width="76" height="76" rx="14" fill="#F04E23"/>'
+    '<rect x="320" y="320" width="76" height="76" rx="14" fill="#F04E23"/>'
+    '<circle cx="154" cy="154" r="9" fill="#F6F6F3"/>'
+    '<circle cx="358" cy="358" r="9" fill="#F6F6F3"/>'
+    "</svg>"
+)
+
+_CORS_HEADERS = (
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+)
+
+
+def render_web_console_html(status: dict[str, Any]) -> str:
+    """Render zero-dependency Swiss web console (`GET /`) with the light ZeroMoE icon and live streaming chat."""
+    from zeromoe import __version__
+
+    mid = status.get("model_id", "ZeroMoE")
+    prof = status.get("profile", "M")
+    backend = status.get("backend", "-")
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ZeroMoE v{__version__} · {mid}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <style>
+    :root {{ --bg:#F6F6F3; --card:#FAFAF8; --line:#E4E4DE; --ink:#111214; --muted:#686C77; --orange:#F04E23; }}
+    * {{ box-sizing:border-box; }}
+    body {{
+      margin:0; background:var(--bg); color:var(--ink);
+      font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",sans-serif;
+    }}
+    .wrap {{ max-width:980px; margin:0 auto; padding:28px 20px 48px; }}
+    header {{ display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:20px; }}
+    .brand {{ display:flex; align-items:center; gap:14px; }}
+    .brand svg {{ width:48px; height:48px; flex:none; border:1px solid var(--line); border-radius:11px; }}
+    .kicker {{
+      font:600 11px/1 "SF Mono","JetBrains Mono",ui-monospace,monospace;
+      letter-spacing:1.3px; color:var(--orange);
+    }}
+    h1 {{ margin:3px 0 0; font-size:24px; letter-spacing:-0.6px; }}
+    .pill {{
+      font:500 12px/1 "SF Mono",ui-monospace,monospace; padding:7px 11px;
+      border-radius:8px; background:var(--card); border:1px solid var(--line); color:var(--muted);
+    }}
+    .grid {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }}
+    @media (max-width:720px) {{ .grid {{ grid-template-columns:repeat(2,1fr); }} }}
+    .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }}
+    .lbl {{ font:500 11px/1 "SF Mono",ui-monospace,monospace; color:var(--muted); text-transform:uppercase; }}
+    .val {{ font-size:24px; font-weight:650; letter-spacing:-0.7px; margin-top:6px; }}
+    .bar {{ height:6px; background:#E7E7E0; border-radius:3px; overflow:hidden; margin-top:8px; }}
+    .bar > i {{ display:block; height:100%; background:var(--orange); width:0%; transition:width .25s ease; }}
+    .chat {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }}
+    #log {{
+      min-height:220px; max-height:420px; overflow-y:auto; white-space:pre-wrap;
+      font:13.5px/1.55 "SF Mono","JetBrains Mono",ui-monospace,monospace; padding:4px 2px 12px;
+    }}
+    .msg-u {{ color:var(--muted); margin:10px 0 4px; }}
+    .msg-a {{ color:var(--ink); margin:0 0 12px; }}
+    form {{ display:flex; gap:8px; border-top:1px solid var(--line); padding-top:12px; }}
+    input {{
+      flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:8px;
+      background:#FFF; font:inherit; color:var(--ink); outline:none;
+    }}
+    input:focus {{ border-color:var(--orange); }}
+    button {{
+      padding:10px 16px; border:0; border-radius:8px; background:var(--orange);
+      color:#FFF; font-weight:600; cursor:pointer;
+    }}
+    button.sec {{ background:#ECECE6; color:var(--ink); }}
+    .foot {{ margin-top:14px; font:12px/1.5 "SF Mono",ui-monospace,monospace; color:var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        {_ZEROMOE_LIGHT_ICON_SVG}
+        <div>
+          <div class="kicker">MOE INFERENCE LAB · V{__version__}</div>
+          <h1>ZeroMoE</h1>
+        </div>
+      </div>
+      <div class="pill" id="meta">{mid} · Profile {prof} · {backend}</div>
+    </header>
+    <div class="grid">
+      <div class="card"><div class="lbl">Decode Speed</div><div class="val" id="tps">0.0 tok/s</div></div>
+      <div class="card"><div class="lbl">Spec Verify</div><div class="val" id="tpv">1.00x</div></div>
+      <div class="card"><div class="lbl">Radix Prefix Hit</div><div class="val" id="rad">0.0%</div></div>
+      <div class="card">
+        <div class="lbl">Tier 0 Hot-4bit Hit</div><div class="val" id="hot">0.0%</div>
+        <div class="bar"><i id="hotbar"></i></div>
+      </div>
+    </div>
+    <div class="chat">
+      <div id="log">Ready. Send a prompt below or point any OpenAI SDK client at /v1/chat/completions.</div>
+      <form id="f">
+        <input id="q" placeholder="Ask {mid} anything..." autocomplete="off">
+        <button type="submit" id="go">Send</button>
+        <button type="button" class="sec" id="clr">Clear</button>
+      </form>
+    </div>
+    <div class="foot">API: POST /v1/chat/completions · GET /v1/models · GET /v1/metrics · Terminal TUI: zmoe top</div>
+  </div>
+  <script>
+    const msgs = [], log = document.getElementById('log'), q = document.getElementById('q');
+    async function poll() {{
+      try {{
+        const m = await (await fetch('/v1/metrics')).json();
+        document.getElementById('tps').textContent = (m.last_tok_per_sec || 0).toFixed(1) + ' tok/s';
+        document.getElementById('tpv').textContent = (m.last_tokens_per_verify || 1).toFixed(2) + 'x';
+        const rm = m.radix_matched_tokens || 0, rc = m.radix_computed_tokens || 0;
+        document.getElementById('rad').textContent = ((rm / Math.max(1, rm + rc)) * 100).toFixed(1) + '%';
+        const t0 = m.tier0_hot_hits || 0, tot = Math.max(1, t0 + (m.tier1_warm_hits||0) + (m.tier2_ssd_hits||0));
+        const pct = ((t0 / tot) * 100).toFixed(1) + '%';
+        document.getElementById('hot').textContent = pct;
+        document.getElementById('hotbar').style.width = pct;
+      }} catch (_) {{}}
+    }}
+    document.getElementById('clr').onclick = () => {{ msgs.length = 0; log.textContent = 'Cleared.'; }};
+    document.getElementById('f').onsubmit = async (e) => {{
+      e.preventDefault();
+      const text = q.value.trim(); if (!text) return;
+      if (!msgs.length) log.textContent = '';
+      q.value = ''; msgs.push({{role:'user', content:text}});
+      const u = document.createElement('div'); u.className = 'msg-u'; u.textContent = '>>> ' + text; log.appendChild(u);
+      const a = document.createElement('div'); a.className = 'msg-a'; log.appendChild(a);
+      const r = await fetch('/v1/chat/completions', {{
+        method:'POST', headers:{{'Content-Type':'application/json'}},
+        body: JSON.stringify({{messages: msgs, stream: true, max_tokens: 512}})
+      }});
+      const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '', full = '';
+      while (true) {{
+        const {{value, done}} = await reader.read(); if (done) break;
+        buf += dec.decode(value, {{stream:true}});
+        const parts = buf.split('\\n\\n'); buf = parts.pop() || '';
+        for (const p of parts) {{
+          const line = p.trim(); if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+          try {{
+            const d = JSON.parse(line.slice(6)).choices?.[0]?.delta?.content || '';
+            full += d; a.textContent = full; log.scrollTop = log.scrollHeight;
+          }} catch (_) {{}}
+        }}
+      }}
+      msgs.push({{role:'assistant', content: full}}); poll();
+    }};
+    poll(); setInterval(poll, 1500);
+  </script>
+</body>
+</html>
+"""
+
+
 def build_engine_status(
     engine: CascadedSpecEngine,
     *,
@@ -46,7 +234,8 @@ def build_engine_status(
     status: dict[str, Any] = {
         "model_id": engine.model.manifest.model_id,
         "model_type": engine.model.manifest.model_type,
-        "profile": engine.model.manifest.profile,
+        "profile": active_runtime_profile(engine.model),
+        "slab_profile": engine.model.manifest.profile,
         "backend": engine.model.backend,
         "execution_mode": "mode_a_whole_graph" if engine.model.is_mode_a else "mode_b_nvme_stream",
         "spec_regime": getattr(pol, "regime", "default"),
@@ -139,19 +328,48 @@ class RawAsyncHttpServer:
             writer.close()
             await writer.wait_closed()
 
-    async def _send_json(self, writer: asyncio.StreamWriter, status: int, payload: dict[str, Any]) -> None:
-        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error"}.get(status, "Error")
-        body = (json.dumps(payload) + "\n").encode("utf-8")
+    async def _send_bytes(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        reason = {
+            200: "OK",
+            204: "No Content",
+            400: "Bad Request",
+            404: "Not Found",
+            500: "Internal Server Error",
+        }.get(status, "Error")
         hdr = (
             f"HTTP/1.1 {status} {reason}\r\n"
-            "Content-Type: application/json\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"{_CORS_HEADERS}"
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n"
         ).encode("latin-1")
         writer.write(hdr + body)
         await writer.drain()
 
+    async def _send_json(self, writer: asyncio.StreamWriter, status: int, payload: dict[str, Any]) -> None:
+        body = (json.dumps(payload) + "\n").encode("utf-8")
+        await self._send_bytes(writer, status, "application/json", body)
+
     async def _dispatch(self, method: str, path: str, raw_body: bytes, writer: asyncio.StreamWriter) -> bool:
+        if method == "OPTIONS":
+            await self._send_bytes(writer, 204, "text/plain; charset=utf-8", b"")
+            return True
+
+        if method == "GET" and path in ("/favicon.svg", "/favicon.ico"):
+            await self._send_bytes(writer, 200, "image/svg+xml; charset=utf-8", _ZEROMOE_LIGHT_ICON_SVG.encode("utf-8"))
+            return True
+
+        if method == "GET" and path == "/":
+            html = render_web_console_html(self._metrics_snapshot()).encode("utf-8")
+            await self._send_bytes(writer, 200, "text/html; charset=utf-8", html)
+            return True
+
         if method == "GET" and path in ("/health", "/v1/metrics"):
             await self._send_json(writer, 200, {"status": "ok", **self._metrics_snapshot()})
             return True
@@ -202,9 +420,10 @@ class RawAsyncHttpServer:
 
             if req.get("stream", False):
                 hdr = (
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                    b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-                )
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    f"{_CORS_HEADERS}"
+                    "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                ).encode("latin-1")
                 writer.write(hdr)
                 await writer.drain()
 

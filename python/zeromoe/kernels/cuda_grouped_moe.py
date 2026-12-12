@@ -37,12 +37,14 @@ if HAS_TRITON:
         t_r0_ptr,
         t_r1_ptr,
         w_ptr,
+        lo_w_ptr,
         s_ptr,
         z_ptr,
         inter_ptr,
         N: tl.constexpr,
         K: tl.constexpr,
         BITS: tl.constexpr,
+        HAS_LO: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
         USE_BF16: tl.constexpr,
@@ -78,15 +80,31 @@ if HAS_TRITON:
             xs = tl.sum(xt.to(tl.float32), axis=1)
             pg = tl.load(w_ptr + w_base + offs_n[:, None] * KW + (g * WPG + offs_w)[None, :], mask=mn[:, None], other=0)
             pu = tl.load(w_ptr + w_base + offs_u[:, None] * KW + (g * WPG + offs_w)[None, :], mask=mn[:, None], other=0)
-            qg = tl.trans(tl.reshape(((pg[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
-            qu = tl.trans(tl.reshape(((pu[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
+            if BITS == 2 and HAS_LO:
+                lg = tl.load(
+                    lo_w_ptr + w_base + offs_n[:, None] * KW + (g * WPG + offs_w)[None, :], mask=mn[:, None], other=0
+                )
+                lu = tl.load(
+                    lo_w_ptr + w_base + offs_u[:, None] * KW + (g * WPG + offs_w)[None, :], mask=mn[:, None], other=0
+                )
+                qg_raw = (((pg[:, :, None] >> shifts[None, None, :]) & 0x3) << 2) | (
+                    (lg[:, :, None] >> shifts[None, None, :]) & 0x3
+                )
+                qu_raw = (((pu[:, :, None] >> shifts[None, None, :]) & 0x3) << 2) | (
+                    (lu[:, :, None] >> shifts[None, None, :]) & 0x3
+                )
+                qg = tl.trans(tl.reshape(qg_raw.to(DT), (BN, 64)))
+                qu = tl.trans(tl.reshape(qu_raw.to(DT), (BN, 64)))
+            else:
+                qg = tl.trans(tl.reshape(((pg[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
+                qu = tl.trans(tl.reshape(((pu[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
             dg = tl.dot(xt, qg)
             du = tl.dot(xt, qu)
             sg = tl.load(s_ptr + s_base + offs_n * NG + g, mask=mn, other=0.0).to(tl.float32)
             zg = tl.load(z_ptr + s_base + offs_n * NG + g, mask=mn, other=0.0).to(tl.float32)
             su = tl.load(s_ptr + s_base + offs_u * NG + g, mask=mn, other=0.0).to(tl.float32)
             zu = tl.load(z_ptr + s_base + offs_u * NG + g, mask=mn, other=0.0).to(tl.float32)
-            if BITS == 2:
+            if BITS == 2 and not HAS_LO:
                 zg = zg + 1.5 * sg
                 sg = 4.0 * sg
                 zu = zu + 1.5 * su
@@ -105,12 +123,14 @@ if HAS_TRITON:
         t_r0_ptr,
         t_r1_ptr,
         w_ptr,
+        lo_w_ptr,
         s_ptr,
         z_ptr,
         out_ptr,  # f32 [rows, H]
         H: tl.constexpr,
         N: tl.constexpr,
         BITS: tl.constexpr,
+        HAS_LO: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
         USE_BF16: tl.constexpr,
@@ -144,11 +164,20 @@ if HAS_TRITON:
             ).to(DT)
             asum = tl.sum(at.to(tl.float32), axis=1)
             pk = tl.load(w_ptr + w_base + offs_h[:, None] * NW + (g * WPG + offs_w)[None, :], mask=mh[:, None], other=0)
-            q = tl.trans(tl.reshape(((pk[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
+            if BITS == 2 and HAS_LO:
+                lk = tl.load(
+                    lo_w_ptr + w_base + offs_h[:, None] * NW + (g * WPG + offs_w)[None, :], mask=mh[:, None], other=0
+                )
+                q_raw = (((pk[:, :, None] >> shifts[None, None, :]) & 0x3) << 2) | (
+                    (lk[:, :, None] >> shifts[None, None, :]) & 0x3
+                )
+                q = tl.trans(tl.reshape(q_raw.to(DT), (BN, 64)))
+            else:
+                q = tl.trans(tl.reshape(((pk[:, :, None] >> shifts[None, None, :]) & MASKV).to(DT), (BN, 64)))
             d = tl.dot(at, q)
             s = tl.load(s_ptr + s_base + offs_h * NG + g, mask=mh, other=0.0).to(tl.float32)
             z = tl.load(z_ptr + s_base + offs_h * NG + g, mask=mh, other=0.0).to(tl.float32)
-            if BITS == 2:
+            if BITS == 2 and not HAS_LO:
                 z = z + 1.5 * s
                 s = 4.0 * s
             acc += d * s[None, :] + asum[:, None] * z[None, :]
@@ -213,26 +242,49 @@ def grouped_moe_prefill(
     inter = torch.empty((max(1, n_valid), n), device=dev, dtype=x.dtype)
     slot_out = torch.empty((max(1, n_valid), h), device=dev, dtype=torch.float32)
 
-    cb = cold_override or {
-        "cold_w13": bank.cold_w13,
-        "cold_s13": bank.cold_s13,
-        "cold_z13": bank.cold_z13,
-        "cold_w2": bank.cold_w2,
-        "cold_s2": bank.cold_s2,
-        "cold_z2": bank.cold_z2,
-    }
-    for tier_mask, slots, bits, w13, s13, z13, w2, s2, z2 in (
-        (hot_mask, hot_slots, 4, bank.hot_w13, bank.hot_s13, bank.hot_z13, bank.hot_w2, bank.hot_s2, bank.hot_z2),
+    use_nested = bool(
+        getattr(bank, "has_nested_lo", False)
+        and (not getattr(bank, "skip_lo_plane", False))
+        and getattr(bank, "cold_lo_w13", None) is not None
+    )
+    ov = cold_override or {}
+    cb_w13 = ov.get("cold_w13", bank.cold_w13)
+    cb_s13 = ov.get("cold_s13", bank.cold_s13)
+    cb_z13 = ov.get("cold_z13", bank.cold_z13)
+    cb_w2 = ov.get("cold_w2", bank.cold_w2)
+    cb_s2 = ov.get("cold_s2", bank.cold_s2)
+    cb_z2 = ov.get("cold_z2", bank.cold_z2)
+    cb_lo_w13 = ov.get("cold_lo_w13", getattr(bank, "cold_lo_w13", None)) if use_nested else cb_w13
+    cb_lo_w2 = ov.get("cold_lo_w2", getattr(bank, "cold_lo_w2", None)) if use_nested else cb_w2
+
+    for tier_mask, slots, bits, has_lo, w13, lo_w13, s13, z13, w2, lo_w2, s2, z2 in (
+        (
+            hot_mask,
+            hot_slots,
+            4,
+            False,
+            bank.hot_w13,
+            bank.hot_w13,
+            bank.hot_s13,
+            bank.hot_z13,
+            bank.hot_w2,
+            bank.hot_w2,
+            bank.hot_s2,
+            bank.hot_z2,
+        ),
         (
             cold_mask,
             cold_slots,
             2,
-            cb["cold_w13"],
-            cb["cold_s13"],
-            cb["cold_z13"],
-            cb["cold_w2"],
-            cb["cold_s2"],
-            cb["cold_z2"],
+            use_nested,
+            cb_w13,
+            cb_lo_w13,
+            cb_s13,
+            cb_z13,
+            cb_w2,
+            cb_lo_w2,
+            cb_s2,
+            cb_z2,
         ),
     ):
         tc = np.where(tier_mask, counts, 0)
@@ -250,12 +302,14 @@ def grouped_moe_prefill(
             t_r0,
             t_r1,
             w13,
+            lo_w13,
             s13,
             z13,
             inter,
             N=n,
             K=h,
             BITS=bits,
+            HAS_LO=has_lo,
             BM=bm,
             BN=bn,
             USE_BF16=use_bf16,
@@ -268,12 +322,14 @@ def grouped_moe_prefill(
             t_r0,
             t_r1,
             w2,
+            lo_w2,
             s2,
             z2,
             slot_out,
             H=h,
             N=n,
             BITS=bits,
+            HAS_LO=has_lo,
             BM=bm,
             BN=bn,
             USE_BF16=use_bf16,

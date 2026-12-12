@@ -113,20 +113,30 @@ def load_hybrid_moe_from_zmoe(
         vram_budget_gb=vram_budget_gb,
         kv_reserve_gb=kv_res,
         strict_int4=(eff_policy == "strict-int4") and not manifest.hi_only,
+        nested_4bit=(eff_policy == "nested-4bit") and not manifest.hi_only,
         hi_only=manifest.hi_only,
         reclaimable_bytes=pre_load_reclaim,
         mix_hbm_hot_ratio=mix_hbm_hot_ratio,
     )
 
-    # Auto-enable CUDA pinned UVA only when RAM-offload is requested (NOT in MixMoE HBM mode!)
-    eff_uva = (mix_hbm_hot_ratio is None) and (
-        use_cuda_uva_for_warm
-        or (
-            backend == "torch"
-            and str(device).startswith("cuda")
-            and vram_budget_gb is not None
-            and budget_plan.execution_mode == "mode_a_device"
-            and budget_plan.warm_2bit_slots_per_layer > 0
+    # Auto-enable CUDA pinned UVA whenever discrete-GPU Mode A spills warm/nested-lo slots out of VRAM
+    is_nested_cuda = (
+        eff_policy in ("nested-4bit", "strict-int4")
+        and backend == "torch"
+        and str(device).startswith("cuda")
+        and budget_plan.warm_2bit_slots_per_layer > 0
+    )
+    eff_uva = is_nested_cuda or (
+        (mix_hbm_hot_ratio is None)
+        and (
+            use_cuda_uva_for_warm
+            or (
+                backend == "torch"
+                and str(device).startswith("cuda")
+                and (not hw.is_unified_memory)
+                and budget_plan.execution_mode == "mode_a_whole_graph"
+                and budget_plan.warm_2bit_slots_per_layer > 0
+            )
         )
     )
 

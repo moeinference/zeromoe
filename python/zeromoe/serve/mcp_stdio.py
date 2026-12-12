@@ -8,7 +8,7 @@ from typing import Any, TextIO
 
 from zeromoe.serve.raw_http import build_engine_status
 from zeromoe.serve.tokenizer_jinja import SlabTokenizer
-from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+from zeromoe.speculate import CascadedSpecEngine
 
 MCP_TOOLS_SCHEMA = [
     {
@@ -59,13 +59,15 @@ def handle_mcp_jsonrpc_message(
         return None
 
     if method == "initialize":
+        from zeromoe import __version__
+
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "zeromoe-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "zeromoe-mcp", "version": __version__},
             },
         }
 

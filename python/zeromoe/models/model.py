@@ -10,6 +10,7 @@ import numpy as np
 
 from zeromoe.blocks import (
     FourStreamGatedResidual,
+    GatedDeltaNetMixer,
     HyperConnectionResidual,
     PLEEngramLayer,
     Qwen38PLELayer,
@@ -231,15 +232,25 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._dflash_observer = runner
 
     def set_expert_budget(self, budget: int, *, resident_bonus: float = 0.25) -> None:
-        """Enable/disable zero-sync `SpecMoE` top-`budget` expert cap (`0` = 100% lossless) with `ExpertFlow` bonus."""
+        """Enable/disable zero-sync `[lossy]` top-`budget` expert cap (`0` = exact verify) with residency bonus."""
         b = max(0, int(budget))
         for blk in self.blocks:
             blk.moe.expert_budget = b
             blk.moe.resident_bonus = float(resident_bonus)
         if self._cg_enabled and self._cg_graphs:
-            self._cg_graphs.clear()
-            if HAS_TORCH:
-                self._cg_pool = torch.cuda.graphs.graph_pool_handle()
+            self._reset_cuda_graphs()
+
+    def set_deterministic(self, enabled: bool = True) -> None:
+        """Enable/disable deterministic MoE slot-summation (replaces `atomic_add` for strict batch-invariance)."""
+        det = bool(enabled)
+        changed = False
+        for blk in self.blocks:
+            runner = getattr(blk.moe, "cuda_runner", None)
+            if runner is not None and bool(getattr(runner, "deterministic", False)) != det:
+                runner.deterministic = det
+                changed = True
+        if changed and self._cg_enabled and self._cg_graphs:
+            self._reset_cuda_graphs()
 
     def set_dflash_capture_layers(self, layer_ids: tuple[int, ...] | list[int]) -> None:
         """Configure zero-copy target hidden-state capture for `DFlashRunner`."""
@@ -248,9 +259,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self._dflash_capture_ids = new_ids
             self._dflash_captured_layers = []
             if self._cg_enabled and self._cg_graphs:
-                self._cg_graphs.clear()
-                if HAS_TORCH:
-                    self._cg_pool = torch.cuda.graphs.graph_pool_handle()
+                self._reset_cuda_graphs()
 
     def resident_masks(self, *, include_warm: bool | None = None) -> list[Any]:
         """Per-layer bool masks `[E]` of experts readable without a slow bus (PCIe UVA or NVMe)."""
@@ -274,6 +283,20 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         for i, blk in enumerate(self.blocks):
             blk.moe.router.draft_mask = None if masks is None else masks[i]
             blk.moe.router.draft_mode = mode
+
+    @property
+    def is_nested_4bit(self) -> bool:
+        """Return True when `Profile N` (`Nested 2+2 Exact-4bit`) is active on this model."""
+        return self.pool.policy == "nested-4bit" and not self.pool.manifest.hi_only and self.pool.warm_cap > 0
+
+    def set_draft_bitplane_hi(self, enabled: bool) -> None:
+        """Toggle O(1) pure-HBM `Hi-2.5b` self-speculation mode (`0` PCIe reads, `0` dropped experts) on `Profile N`."""
+        skip = bool(enabled)
+        for blk in self.blocks:
+            if blk.moe.cuda_bank is not None and blk.moe.cuda_bank.has_nested_lo:
+                blk.moe.cuda_bank.skip_lo_plane = skip
+            if blk.moe.metal_bank is not None and blk.moe.metal_bank.has_nested_lo:
+                blk.moe.metal_bank.skip_lo_plane = skip
 
     def set_router_record(self, enabled: bool) -> list[list[Any]]:
         """Start/stop tracing exact top-k ids per layer; returns the per-layer trace lists."""
@@ -338,6 +361,102 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         ):
             acc_toks = self._spec_verify_tokens[:n_accepted]
             acc_hid = self._spec_verify_hidden[:n_accepted]
+            self._advance_mtp_verified(acc_toks, acc_hid)
+        self._spec_verify_tokens = None
+        self._spec_verify_hidden = None
+
+    def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
+        """O(1) lossless commit along a winning speculative tree path `[0, c_1, ..., win_node]`."""
+        n_accepted = len(accepted_path)
+        if self._spec_hist_len is not None:
+            base = self._spec_hist_len
+            del self._token_history[base:]
+            if self._spec_verify_tokens is not None:
+                self._token_history.extend(self._spec_verify_tokens[p] for p in accepted_path)
+            self._spec_hist_len = None
+        eff_total = max(total_verified, self._spec_last_bucket_m)
+        self._spec_last_bucket_m = 0
+        # Fast 1-launch CUDAGraph batch commit for all 30 GDN layers (`1.35 ms -> ~0.15 ms`!)
+        use_gdn_cg_commit = (
+            self.backend == "torch"
+            and HAS_TORCH
+            and self._cg_enabled
+            and n_accepted > 0
+            and eff_total <= self._cg_max_spec_m
+        )
+        gdn_cg_done = False
+        if use_gdn_cg_commit:
+            win_slot = int(accepted_path[-1]) + 1
+            if not hasattr(self, "_cg_gdn_commit_graphs"):
+                self._cg_gdn_commit_graphs: dict[int, Any] = {}
+            cg_com = self._cg_gdn_commit_graphs.get(win_slot)
+            gdn_mixers = [
+                b.mixer
+                for b in self.blocks
+                if isinstance(b.mixer, GatedDeltaNetMixer)
+                and b.mixer._cg_ring_cap > 0
+                and b.mixer._cg_ring_state is not None
+                and not b.mixer._ring_states
+            ]
+            if gdn_mixers and win_slot <= gdn_mixers[0]._cg_ring_cap:
+                if cg_com is None:
+                    # Capture all GDN ring->state + ring->conv copies into 1 single CUDAGraph
+                    for gm in gdn_mixers:
+                        gm._state.copy_(gm._cg_ring_state[win_slot])
+                        gm._conv_buf.copy_(gm._cg_ring_conv[win_slot])
+                    torch.cuda.synchronize()
+                    cg_com = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cg_com, pool=self._cg_pool):
+                        for gm in gdn_mixers:
+                            gm._state.copy_(gm._cg_ring_state[win_slot])
+                            gm._conv_buf.copy_(gm._cg_ring_conv[win_slot])
+                    self._cg_gdn_commit_graphs[win_slot] = cg_com
+                else:
+                    cg_com.replay()
+                for gm in gdn_mixers:
+                    gm._pos = gm._cg_spec_base_pos + n_accepted
+                    gm._spec_active = False
+                gdn_cg_done = True
+
+        shared_kv_idx = None
+        if (
+            self.backend == "torch"
+            and HAS_TORCH
+            and n_accepted > 0
+            and accepted_path != list(range(n_accepted))
+            and self.blocks
+        ):
+            for b in self.blocks:
+                st_l = getattr(b.mixer, "_spec_start_len", None)
+                if st_l is not None:
+                    shared_kv_idx = torch.tensor(
+                        [st_l + int(p) for p in accepted_path], device=self.device, dtype=torch.int64
+                    )
+                    break
+        for b in self.blocks:
+            if gdn_cg_done and isinstance(b.mixer, GatedDeltaNetMixer):
+                continue
+            if hasattr(b.mixer, "commit_speculative_tree"):
+                if shared_kv_idx is not None and isinstance(b.mixer, StandardGQAMixer):
+                    b.mixer.commit_speculative_tree(accepted_path, eff_total, shared_idx_th=shared_kv_idx)
+                else:
+                    b.mixer.commit_speculative_tree(accepted_path, eff_total)
+            else:
+                b.mixer.commit_speculative(n_accepted, eff_total)
+        if self.q38_ple_layer is not None:
+            self.q38_ple_layer.commit_speculative_tree(accepted_path, eff_total)
+        if (
+            self._mtp_observer is not None
+            and n_accepted > 0
+            and self._spec_verify_tokens is not None
+            and self._spec_verify_hidden is not None
+        ):
+            acc_toks = [self._spec_verify_tokens[p] for p in accepted_path]
+            if self.backend == "mlx":
+                acc_hid = self._spec_verify_hidden[mx.array(accepted_path, dtype=mx.int32)]
+            else:
+                idx_t = torch.tensor(accepted_path, device=self._spec_verify_hidden.device, dtype=torch.int64)
+                acc_hid = self._spec_verify_hidden.index_select(0, idx_t)
             self._advance_mtp_verified(acc_toks, acc_hid)
         self._spec_verify_tokens = None
         self._spec_verify_hidden = None
@@ -458,10 +577,11 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         *,
         enable_nvme_lookahead: bool = True,
         last_logits_only: bool = False,
+        tree_plan: Any | None = None,
     ) -> tuple[Any, Any]:
         """Run full `L`-layer forward pass returning `(logits [M, V], mtp_state_hidden [M, H or 4*H])`."""
         ids_list = [int(t) for t in token_ids]
-        cg_res = self._try_replay_cuda_graph(ids_list)
+        cg_res = self._try_replay_cuda_graph(ids_list, tree_plan=tree_plan)
         if cg_res is not None:
             return cg_res
 
@@ -491,29 +611,58 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 stager.reset()
                 stager.prefetch(self.blocks[0].moe.cuda_bank)
 
+        eager_tree_meta: dict[str, Any] | None = None
+        if tree_plan is not None and (not tree_plan.is_linear) and s_len >= 2:
+            eager_tree_meta = {
+                "parent_list": list(tree_plan.parent_idx),
+                "depth_list": list(tree_plan.depth),
+                "anc_mask_list": list(tree_plan.anc_mask),
+                "conv_src_list": [list(r) for r in tree_plan.conv_src],
+            }
+            if self.backend == "torch" and HAS_TORCH and str(self.device).startswith("cuda"):
+                eager_tree_meta["parent_dev"] = torch.tensor(
+                    tree_plan.parent_idx, device=self.device, dtype=torch.int32
+                )
+                eager_tree_meta["depth_dev"] = torch.tensor(tree_plan.depth, device=self.device, dtype=torch.int32)
+                eager_tree_meta["anc_mask_dev"] = torch.tensor(
+                    tree_plan.anc_mask, device=self.device, dtype=torch.int32
+                )
+                eager_tree_meta["conv_src_dev"] = torch.tensor(
+                    tree_plan.conv_src, device=self.device, dtype=torch.int32
+                )
+            for blk in self.blocks:
+                if hasattr(blk.mixer, "set_tree_metadata"):
+                    blk.mixer.set_tree_metadata(eager_tree_meta)
+
         cap_ids = self._dflash_capture_ids
         cap_set = set(cap_ids) if cap_ids else None
         cap_map: dict[int, Any] = {}
-        for idx, blk in enumerate(self.blocks):
-            if stager is not None and (idx + 1) < n_layers:
-                stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
-            if self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:
-                h = h + self.q38_ple_layer.forward(ids_list, h)
-            h_mid = blk.forward_mixer_stage(h)
-            next_pred_dev = None
-            next_l = None
-            if use_lookahead and (idx + 1) < n_layers:
-                nxt = self.blocks[idx + 1]
-                rin_nxt = nxt.prepare_moe_router_input(h_mid)
-                if use_direct_pf:
-                    # Prefetch top-9 highest-weight uncached SSD misses across all M tokens behind Layer l GPU MoE
-                    next_pred_dev = nxt.moe.router.predict_top_m(rin_nxt, top_m=9)
-                else:
-                    next_pred_dev, _ = nxt.moe.router(rin_nxt)
-                next_l = idx + 1
-            h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
-            if cap_set is not None and idx in cap_set:
-                cap_map[idx] = h
+        try:
+            for idx, blk in enumerate(self.blocks):
+                if stager is not None and (idx + 1) < n_layers:
+                    stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
+                if self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:
+                    h = h + self.q38_ple_layer.forward(ids_list, h, tree_plan=tree_plan)
+                h_mid = blk.forward_mixer_stage(h)
+                next_pred_dev = None
+                next_l = None
+                if use_lookahead and (idx + 1) < n_layers:
+                    nxt = self.blocks[idx + 1]
+                    rin_nxt = nxt.prepare_moe_router_input(h_mid)
+                    if use_direct_pf:
+                        # Prefetch top-9 highest-weight uncached SSD misses across all M tokens behind Layer l GPU MoE
+                        next_pred_dev = nxt.moe.router.predict_top_m(rin_nxt, top_m=9)
+                    else:
+                        next_pred_dev, _ = nxt.moe.router(rin_nxt)
+                    next_l = idx + 1
+                h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
+                if cap_set is not None and idx in cap_set:
+                    cap_map[idx] = h
+        finally:
+            if eager_tree_meta is not None:
+                for blk in self.blocks:
+                    if hasattr(blk.mixer, "set_tree_metadata"):
+                        blk.mixer.set_tree_metadata(None)
         self._dflash_captured_layers = [cap_map[i] for i in cap_ids if i in cap_map] if cap_ids else []
 
         if self.final_gr is not None:

@@ -1,0 +1,65 @@
+{
+  "slab": "/content/zmoe_cache/models/qwen3.6-35b-a3b.zmoe",
+  "total_corpus_tokens": 297053,
+  "profiles": {
+    "Profile_L_Full_4bit": {
+      "ppl": 7.5119,
+      "mean_nll": 2.016484,
+      "evaluated_tokens": 130944,
+      "seq_len": 1024,
+      "num_chunks": 128,
+      "eval_seconds": 64.21,
+      "eval_tok_per_sec": 2039.2,
+      "vram_gib": 18.73,
+      "hot_4bit_slots": 256,
+      "warm_slots": 0,
+      "is_nested_4bit": false
+    },
+    "Profile_N_Nested_2plus2_Exact_4bit": {
+      "ppl": 7.5138,
+      "mean_nll": 2.01674,
+      "evaluated_tokens": 130944,
+      "seq_len": 1024,
+      "num_chunks": 128,
+      "eval_seconds": 75.21,
+      "eval_tok_per_sec": 1741.1,
+      "vram_gib": 13.06,
+      "hot_4bit_slots": 64,
+      "warm_slots": 192,
+      "is_nested_4bit": true
+    },
+    "Profile_M_Mixed_25_75_2.50bw": {
+      "ppl": 8.5753,
+      "mean_nll": 2.148888,
+      "evaluated_tokens": 130944,
+      "seq_len": 1024,
+      "num_chunks": 128,
+      "eval_seconds": 66.85,
+      "eval_tok_per_sec": 1958.9,
+      "vram_gib": 13.06,
+      "hot_4bit_slots": 64,
+      "warm_slots": 192,
+      "is_nested_4bit": false
+    },
+    "Profile_S_Compact_HiOnly_2.50bw": {
+      "ppl": 8.9765,
+      "mean_nll": 2.194611,
+      "evaluated_tokens": 130944,
+      "seq_len": 1024,
+      "num_chunks": 128,
+      "eval_seconds": 64.06,
+      "eval_tok_per_sec": 2044.2,
+      "vram_gib": 11.25,
+      "hot_4bit_slots": 0,
+      "warm_slots": 256,
+      "is_nested_4bit": false
+    }
+  },
+  "p4_routing_memoization": {
+    "span_tokens": 83,
+    "mean_token_jaccard_all_layers": 0.3541,
+    "mean_token_jaccard_shallow_half": 0.4652,
+    "mean_token_jaccard_deep_half": 0.2431,
+    "mean_window6_top4_union_recall": 0.3245
+  }
+}

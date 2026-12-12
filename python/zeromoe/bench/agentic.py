@@ -24,7 +24,7 @@ from typing import Any
 
 from zeromoe.cache.hybrid_state import HybridStateCache
 from zeromoe.roofline import BusBandwidth, build_roofline, estimate_token_traffic, measure_bus_bandwidth
-from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+from zeromoe.speculate import CascadedSpecEngine
 
 AGENT_SYSTEM = (
     "You are an autonomous software engineering agent working inside a Python + Rust repository. "
@@ -151,7 +151,7 @@ def collect_repo_files(
         if txt.strip():
             out.append((rel, txt))
     # Put the files the task is about first, like a real agent would read them.
-    prio = ("cli.py", "registry.py", "mixers.py", "hybrid_state.py", "cascade_engine.py")
+    prio = ("cli.py", "registry.py", "mixers.py", "hybrid_state.py", "engine.py")
     out.sort(key=lambda f: (0 if f[0].endswith(prio) else 1, f[0]))
     return out
 

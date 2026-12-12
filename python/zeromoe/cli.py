@@ -1,4 +1,4 @@
-"""`zmoe` / `zeromoe` CLI (`run | list | top | plan | pull | calibrate | chat | serve | mcp | bench`)."""
+"""`zmoe` / `zeromoe` CLI (`run | list | top | doctor | plan | pull | calibrate | chat | serve | mcp | bench`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import shutil
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -23,14 +25,19 @@ from zeromoe.checkpoints import (
     pull_and_build_hf_slab,
 )
 from zeromoe.hw_profile import plan_tier_allocation, probe_hardware
-from zeromoe.kernels import HAS_MLX
-from zeromoe.model_hub import MODEL_ALIASES, ensure_model_ready, list_local_slabs
+from zeromoe.kernels import HAS_MLX, HAS_TORCH
+from zeromoe.model_hub import MODEL_ALIASES, default_models_dir, ensure_model_ready, list_local_slabs
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.serve.mcp_stdio import run_mcp_stdio_loop
-from zeromoe.serve.raw_http import build_engine_status, serve_http
+from zeromoe.serve.raw_http import active_runtime_profile, build_engine_status, serve_http
 from zeromoe.serve.tokenizer_jinja import SlabTokenizer
 from zeromoe.speculate import MoESpecEngine
 from zeromoe.tui_top import run_top_loop
+
+try:
+    import readline as _readline  # noqa: F401
+except ImportError:  # pragma: no cover
+    _readline = None
 
 if HAS_MLX:
     import mlx.core as mx
@@ -74,9 +81,9 @@ def compute_sequence_ppl(model: HybridMoEModel, eval_tokens: list[int]) -> float
 def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--profile",
-        choices=["L", "M", "S", "l", "m", "s"],
+        choices=["L", "N", "M", "S", "l", "n", "m", "s"],
         default=None,
-        help="Checkpoint tier profile: L (Lossless INT4) | M (Progressive 2+2) | S (Compact 2-bit)",
+        help="Profile: L (Full 4-bit) | N (Nested 2+2 Exact-4bit) | M (Mixed 4/2-bit Zipf) | S (Compact 2.5-bit)",
     )
     p.add_argument("--memory-budget-gb", type=float, default=None, help="Explicit host/unified RAM budget in GiB")
     p.add_argument("--vram-budget-gb", type=float, default=None, help="CUDA VRAM budget in GiB (rest via pinned UVA)")
@@ -86,13 +93,24 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         "--expert-budget",
         type=int,
         default=0,
-        help="Optional SpecMoE zero-sync per-layer active expert budget during M>=2 verify (0=lossless, e.g. 16 or 20)",
+        help="[lossy] Optional per-layer active expert cap during M>=2 verify (0=exact verification, >0=approximate)",
     )
     p.add_argument(
         "--mix-hbm-ratio",
         type=float,
         default=None,
-        help="MixMoE single-launch HBM mixed precision: hot 4-bit ratio (e.g. 0.25 = 25%% 4b + 75%% 2b in HBM)",
+        help="Single-launch HBM mixed precision: hot 4-bit ratio (e.g. 0.25 = 25%% 4b + 75%% 2b in HBM, 2.50 b/w)",
+    )
+    p.add_argument(
+        "--tree-mode",
+        choices=["expert", "prob", "off"],
+        default="expert",
+        help="Speculative tree verification mode: expert (tier-aware tree) | prob (prob-only tree) | off (linear)",
+    )
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Use deterministic MoE slot-summation instead of atomic_add for strict batch-invariance",
     )
     p.add_argument("--cold-ssd", action="store_true", help="Force 0 resident experts (100% cold NVMe SSD benchmark)")
     p.add_argument("--backend", choices=["mlx", "torch"], default=None, help="Override compute backend")
@@ -216,6 +234,7 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     vram = getattr(args, "vram_budget_gb", None)
     policy = _resolve_policy(args, manifest_profile=manifest.profile)
     mix_ratio = getattr(args, "mix_hbm_ratio", None)
+    use_uva = ((vram is not None) or (policy == "nested-4bit")) and (mix_ratio is None)
     model = HybridMoEModel.from_zmoe(
         args.slab,
         profile=getattr(args, "profile", None),
@@ -224,12 +243,14 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
         policy=policy,
         cold_ssd=args.cold_ssd,
         backend=args.backend,
-        use_cuda_uva_for_warm=(vram is not None) and (mix_ratio is None),
+        use_cuda_uva_for_warm=use_uva,
         mix_hbm_hot_ratio=mix_ratio,
     )
     no_spec = bool(getattr(args, "no_spec", False))
     max_seq = int(getattr(args, "max_seq_len", 8192))
     if model.backend == "torch":
+        if bool(getattr(args, "deterministic", False)):
+            model.set_deterministic(True)
         eb = int(getattr(args, "expert_budget", 0) or 0)
         if eb > 0:
             model.set_expert_budget(eb)
@@ -238,7 +259,8 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
         model.enable_cuda_graph_decode(max_seq_len=max_seq, max_spec_m=1 if no_spec else 12)
     tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
     max_draft = 0 if no_spec else None
-    engine = MoESpecEngine(model, max_draft_tokens=max_draft)
+    tree_mode = str(getattr(args, "tree_mode", "expert") or "expert")
+    engine = MoESpecEngine(model, max_draft_tokens=max_draft, tree_mode=tree_mode)
     return engine, tok
 
 
@@ -256,14 +278,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     engine, tok = _load_engine_and_tok(args)
 
     if getattr(args, "serve", False):
+        eff_prof = active_runtime_profile(engine.model)
         sys.stderr.write(
-            f"[ZeroMoE] Serving {engine.model.manifest.model_id} at http://{args.host}:{args.port}/v1\n"
-            f"[ZeroMoE] Run `zmoe top --url http://{args.host}:{args.port}` for live telemetry.\n"
+            f"[ZeroMoE] Serving {engine.model.manifest.model_id} (Profile {eff_prof}) "
+            f"at http://{args.host}:{args.port}\n"
+            f"[ZeroMoE] Web Console: http://{args.host}:{args.port}  |  OpenAI API: http://{args.host}:{args.port}/v1\n"
+            f"[ZeroMoE] Run `zmoe top --url http://{args.host}:{args.port}` for live terminal telemetry.\n"
         )
         asyncio.run(serve_http(engine, tok, host=args.host, port=args.port))
         return 0
 
-    def _stream_reply(messages: list[dict[str, str]]) -> str:
+    def _stream_reply(messages: list[dict[str, str]]) -> str | None:
         rendered = tok.render_chat_prompt(messages)
         p_ids = tok.encode(rendered)
         emitted: list[int] = []
@@ -279,13 +304,19 @@ def cmd_run(args: argparse.Namespace) -> int:
                 sys.stdout.flush()
                 prev_len = len(full)
 
-        res = engine.generate(
-            p_ids,
-            max_new_tokens=args.max_tokens,
-            temperature=float(getattr(args, "temperature", 0.0)),
-            eos_token_ids=tok.eos_token_ids,
-            on_tokens=_on_tokens,
-        )
+        try:
+            res = engine.generate(
+                p_ids,
+                max_new_tokens=args.max_tokens,
+                temperature=float(getattr(args, "temperature", 0.0)),
+                eos_token_ids=tok.eos_token_ids,
+                on_tokens=_on_tokens,
+            )
+        except KeyboardInterrupt:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            sys.stderr.write("[ZeroMoE] Generation stopped.\n")
+            return tok.decode(emitted) if emitted else None
         sys.stdout.write("\n")
         sys.stdout.flush()
         sys.stderr.write(
@@ -298,26 +329,51 @@ def cmd_run(args: argparse.Namespace) -> int:
         _stream_reply([{"role": "user", "content": args.prompt}])
         return 0
 
+    eff_prof = active_runtime_profile(engine.model)
+    pool = engine.model.pool
     sys.stderr.write(
         f"[ZeroMoE] Ready: {engine.model.manifest.model_id} "
-        f"(profile={engine.model.manifest.profile}, backend={engine.model.backend})\n"
-        "[ZeroMoE] Commands: /stats, /clear, /exit\n"
+        f"(Profile {eff_prof}, backend={engine.model.backend}, "
+        f"slots/layer={pool.hot_cap} Hot-4b + {pool.warm_cap} Warm-2b)\n"
+        "[ZeroMoE] Commands: /help, /stats, /system <prompt>, /clear, /exit\n"
     )
+    system_prompt: str | None = None
     messages: list[dict[str, str]] = []
+    use_tty = sys.stdin.isatty()
     while True:
         try:
-            sys.stderr.write("\n>>> ")
-            sys.stderr.flush()
-            line = sys.stdin.readline()
-        except KeyboardInterrupt:
-            break
-        if not line:
+            if use_tty:
+                line = input("\n>>> ")
+            else:
+                sys.stderr.write("\n>>> ")
+                sys.stderr.flush()
+                raw = sys.stdin.readline()
+                if not raw:
+                    break
+                line = raw
+        except (KeyboardInterrupt, EOFError):
+            sys.stderr.write("\n")
             break
         user_q = line.strip()
         if not user_q:
             continue
         if user_q in ("/exit", "/quit"):
             break
+        if user_q in ("/help", "/?"):
+            sys.stderr.write(
+                "  /stats            Show live 3-tier routing hit-rates, VRAM/RSS, and Radix prefix stats\n"
+                "  /system <prompt>  Set or clear (empty) system prompt and reset conversation\n"
+                "  /clear            Clear conversation history and Radix KV prefix cache\n"
+                "  /exit             Quit chat\n"
+            )
+            continue
+        if user_q.startswith("/system"):
+            system_prompt = user_q[len("/system") :].strip() or None
+            messages.clear()
+            engine.state_cache.clear()
+            msg_note = f"System prompt set ({len(system_prompt)} chars)." if system_prompt else "System prompt cleared."
+            sys.stderr.write(f"[ZeroMoE] {msg_note}\n")
+            continue
         if user_q == "/clear":
             messages.clear()
             engine.state_cache.clear()
@@ -326,14 +382,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         if user_q == "/stats":
             print(json.dumps(build_engine_status(engine), indent=2))
             continue
+        if not messages and system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_q})
         reply = _stream_reply(messages)
-        messages.append({"role": "assistant", "content": reply})
+        if reply is not None:
+            messages.append({"role": "assistant", "content": reply})
+        else:
+            messages.pop()
     return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     slabs = list_local_slabs()
+    cached_names = {s["name"] for s in slabs}
     if getattr(args, "json", False):
         seen: dict[str, dict[str, Any]] = {}
         for k, spec in sorted(MODEL_ALIASES.items()):
@@ -342,6 +404,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                 {
                     "aliases": [],
                     "hf_repo": spec.hf_repo,
+                    "prebuilt_zmoe_repo": spec.prebuilt_zmoe_repo,
+                    "cached": f"{spec.slug}.zmoe" in cached_names,
                     "default_profile": spec.default_profile,
                     "description": spec.description,
                 },
@@ -359,7 +423,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 f"{s['layers']}L×{s['experts']}E  {s['size_gb']:5.1f} GB  [{cal}{mtp}]"
             )
     else:
-        print("  (none yet — try `zmoe run qwen3.6-35b`)")
+        print("  (none yet — try `zmoe run qwen3.6-35b` or `zmoe run olmoe`)")
 
     print("\nBuilt-in model aliases (use with `zmoe run <alias>`):")
     printed: set[str] = set()
@@ -367,7 +431,83 @@ def cmd_list(args: argparse.Namespace) -> int:
         if spec.slug in printed:
             continue
         printed.add(spec.slug)
-        print(f"  {name:<18s} -> {spec.hf_repo}  (profile={spec.default_profile})  {spec.description}")
+        src_repo = spec.prebuilt_zmoe_repo or spec.hf_repo
+        badges = [f"profile={spec.default_profile}"]
+        if spec.prebuilt_zmoe_repo:
+            badges.append("prebuilt .zmoe")
+        if f"{spec.slug}.zmoe" in cached_names:
+            badges.append("cached")
+        badge_str = ", ".join(badges)
+        print(f"  {name:<18s} -> {src_repo:<36s} ({badge_str})  {spec.description}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Inspect hardware, Rust/MLX/CUDA/Triton runtime health, and local `.zmoe` cache storage."""
+    from zeromoe import __version__
+
+    hw = probe_hardware()
+    mdir = default_models_dir()
+    mdir.parent.mkdir(parents=True, exist_ok=True)
+    disk = shutil.disk_usage(mdir.parent)
+    slabs = list_local_slabs(models_dir=mdir)
+
+    cuda_ok = False
+    triton_ok = False
+    torch_ver = None
+    if HAS_TORCH:
+        import torch
+
+        torch_ver = torch.__version__
+        cuda_ok = bool(torch.cuda.is_available())
+        try:
+            import triton  # noqa: F401
+
+            triton_ok = True
+        except ImportError:
+            triton_ok = False
+
+    mlx_ver = None
+    if HAS_MLX:
+        mlx_ver = getattr(mx, "__version__", "installed")
+
+    report = {
+        "zeromoe_version": __version__,
+        "rust_abi3_extension": True,
+        "hardware": {
+            "backend": hw.backend,
+            "device_name": hw.device_name,
+            "host_ram_gib": round(hw.host_ram_bytes / (1024**3), 2),
+            "vram_gib": round(hw.vram_bytes / (1024**3), 2),
+            "nvme_read_gb_s": round(hw.nvme_read_gb_s, 2),
+        },
+        "backends": {
+            "mlx": mlx_ver,
+            "torch": torch_ver,
+            "cuda_available": cuda_ok,
+            "triton_available": triton_ok,
+        },
+        "cache": {
+            "models_dir": str(mdir),
+            "disk_free_gib": round(disk.free / (1024**3), 2),
+            "cached_slabs_count": len(slabs),
+        },
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0
+
+    h = report["hardware"]
+    c = report["cache"]
+    print(f"MoE Inference Lab · ZeroMoE v{__version__} Environment Check")
+    print(f"  Device     : {h['device_name']} (preferred backend: {h['backend']})")
+    print(f"  Memory     : {h['host_ram_gib']} GiB Host RAM  |  {h['vram_gib']} GiB GPU VRAM")
+    print(f"  Storage    : {h['nvme_read_gb_s']} GB/s NVMe read  |  {c['disk_free_gib']} GiB free at {c['models_dir']}")
+    print(
+        f"  Runtimes   : Rust _rs=ok  |  MLX={mlx_ver or 'no'}  |  "
+        f"PyTorch={torch_ver or 'no'} (CUDA={'yes' if cuda_ok else 'no'}, Triton={'yes' if triton_ok else 'no'})"
+    )
+    print(f"  Local Slabs: {c['cached_slabs_count']} cached (run `zmoe list` for details)")
     return 0
 
 
@@ -503,9 +643,41 @@ def cmd_bench_agentic(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_welcome_overview() -> None:
+    from zeromoe import __version__
+
+    use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    org = "\033[38;5;202m\033[1m■ MoE Inference Lab\033[0m" if use_color else "■ MoE Inference Lab"
+    bld = "\033[1m" if use_color else ""
+    dim = "\033[2m" if use_color else ""
+    rst = "\033[0m" if use_color else ""
+    print(f"{org} · {bld}ZeroMoE v{__version__}{rst}")
+    print(f"{dim}Standalone 2+2 bit-plane Mixture-of-Experts runtime (Rust + CUDA Triton + Apple Metal){rst}\n")
+    print("Quick start:")
+    print("  zmoe run qwen3.6-35b              Download calibrated .zmoe and open streaming chat")
+    print("  zmoe run qwen3.6-35b --profile N  Run Nested 2+2 Exact-4bit (saves ~6-8 GiB VRAM)")
+    print("  zmoe run qwen3.6-35b --serve      Start OpenAI /v1 server + Web Console on :8000")
+    print("  zmoe top                          Live 3-tier HBM/RAM/NVMe telemetry monitor")
+    print("  zmoe list                         List cached .zmoe models and curated aliases")
+    print("  zmoe doctor                       Verify hardware, MLX/CUDA/Triton, and cache health")
+    print("\nRun `zmoe --help` or `zmoe <command> --help` for all options.")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="zmoe", description="ZeroMoE standalone hierarchical MoE inference engine")
-    sub = parser.add_subparsers(dest="command", required=True)
+    from zeromoe import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="zmoe",
+        description="ZeroMoE standalone Mixture-of-Experts inference engine (MoE Inference Lab)",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"ZeroMoE {__version__} (MoE Inference Lab)",
+    )
+    parser.add_argument("--traceback", action="store_true", help="Print full Python traceback on error")
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_run = sub.add_parser("run", help="One-command MoE run: auto-pull, auto-calibrate, and chat or serve")
     p_run.add_argument("model", help="Model alias (e.g. qwen3.6-35b), HF repo (org/model), or local .zmoe path")
@@ -531,9 +703,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_top.add_argument("--once", action="store_true", help="Render a single frame and exit")
     p_top.set_defaults(func=cmd_top)
 
+    p_doc = sub.add_parser("doctor", help="Check hardware, MLX/CUDA/Triton backends, and local .zmoe cache")
+    p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_doc.set_defaults(func=cmd_doctor)
+
     p_plan = sub.add_parser("plan", help="Probe hardware NVMe/VRAM and compute 3-tier 2+2 expert allocation")
     p_plan.add_argument("slab", nargs="?", default=None, help="Optional .zmoe directory")
-    p_plan.add_argument("--profile", choices=["L", "M", "S", "l", "m", "s"], default=None)
+    p_plan.add_argument("--profile", choices=["L", "N", "M", "S", "l", "n", "m", "s"], default=None)
     p_plan.add_argument("--memory-budget-gb", type=float, default=None)
     p_plan.add_argument("--vram-budget-gb", type=float, default=None)
     p_plan.add_argument("--strict-int4", action="store_true", help=argparse.SUPPRESS)
@@ -544,9 +720,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("-o", "--output", default=None, help="Target .zmoe output path")
     p_pull.add_argument(
         "--profile",
-        choices=["L", "M", "S", "l", "m", "s"],
+        choices=["L", "N", "M", "S", "l", "n", "m", "s"],
         default="M",
-        help="Checkpoint tier profile: L (Lossless INT4) | M (Progressive 2+2, default) | S (Compact 2-bit)",
+        help="Slab profile: L (Full 4-bit) | N (Nested 2+2 Exact-4bit) | M (Progressive 2+2) | S (Compact 2.5-bit)",
     )
     p_pull.add_argument(
         "--cache-dir",
@@ -576,7 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_flags(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 
-    p_serve = sub.add_parser("serve", help="Start zero-commodity /v1 HTTP inference server")
+    p_serve = sub.add_parser("serve", help="Start OpenAI-compatible /v1 HTTP server and Swiss web console")
     p_serve.add_argument("slab", help="Path to <model>.zmoe directory")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
@@ -628,7 +804,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    if getattr(args, "command", None) is None:
+        _print_welcome_overview()
+        return 0
+    show_tb = bool(getattr(args, "traceback", False) or os.environ.get("ZEROMOE_DEBUG"))
+    try:
+        return int(args.func(args))
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        if show_tb:
+            raise
+        sys.stderr.write(f"[ZeroMoE] Error: {exc}\n")
+        return 1
 
 
 if __name__ == "__main__":

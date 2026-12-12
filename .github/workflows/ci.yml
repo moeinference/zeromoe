@@ -38,7 +38,7 @@ jobs:
           fi
 
       - name: Ruff lint
-        run: ruff check python/ tests/
+        run: ruff check python/ tests/ scripts/publish_hf_slabs.py benchmarks/eval_v100_quality_and_speed.py benchmarks/eval_v100_competitors.py
 
       - name: Build Rust extension (maturin)
         run: |

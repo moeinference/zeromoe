@@ -120,6 +120,7 @@ class GatedDeltaNetMixer(SequenceMixer):
         self._cg_ring_state: Any = None
         self._cg_ring_conv: Any = None
         self._cg_spec_base_pos: int = 0
+        self._tree_meta: dict[str, Any] | None = None
         self.reset_state()
 
     def enable_static_spec_ring(self, max_m: int = 12) -> None:
@@ -174,6 +175,9 @@ class GatedDeltaNetMixer(SequenceMixer):
             return
         self._ring_states = [self._clone_pair()]
 
+    def set_tree_metadata(self, meta: dict[str, Any] | None) -> None:
+        self._tree_meta = meta
+
     def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
         if not self._spec_active:
             return
@@ -186,13 +190,12 @@ class GatedDeltaNetMixer(SequenceMixer):
             and total_verified <= self._cg_ring_cap
             and not self._ring_states
         ):
-            if n_accepted < total_verified:
-                self._state.copy_(self._cg_ring_state[n_accepted])
-                self._conv_buf.copy_(self._cg_ring_conv[n_accepted])
-                self._pos = self._cg_spec_base_pos + n_accepted
+            self._state.copy_(self._cg_ring_state[n_accepted])
+            self._conv_buf.copy_(self._cg_ring_conv[n_accepted])
+            self._pos = self._cg_spec_base_pos + n_accepted
             self._spec_active = False
             return
-        if n_accepted < total_verified and n_accepted < len(self._ring_states):
+        if n_accepted < len(self._ring_states):
             st, cb, pos = self._ring_states[n_accepted]
             if self.backend == "mlx":
                 self._state, self._conv_buf, self._pos = st, cb, pos
@@ -200,6 +203,40 @@ class GatedDeltaNetMixer(SequenceMixer):
                 self._state.copy_(st)
                 self._conv_buf.copy_(cb)
                 self._pos = pos
+        self._ring_states.clear()
+        self._spec_active = False
+
+    def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
+        """O(1) lossless state commit along an arbitrary winning speculative tree path `[0, c_1, ..., win_node]`."""
+        if not self._spec_active:
+            return
+        if not accepted_path:
+            self.commit_speculative(0, total_verified)
+            return
+        win_node = int(accepted_path[-1])
+        n_acc = len(accepted_path)
+        if (
+            self.backend == "torch"
+            and self._cg_ring_cap > 0
+            and self._cg_ring_state is not None
+            and total_verified <= self._cg_ring_cap
+            and not self._ring_states
+        ):
+            self._state.copy_(self._cg_ring_state[win_node + 1])
+            self._conv_buf.copy_(self._cg_ring_conv[win_node + 1])
+            self._pos = self._cg_spec_base_pos + n_acc
+            self._spec_active = False
+            return
+        slot = win_node + 1
+        if 0 <= slot < len(self._ring_states):
+            st, cb, _ = self._ring_states[slot]
+            base_pos = self._ring_states[0][2]
+            if self.backend == "mlx":
+                self._state, self._conv_buf, self._pos = st, cb, base_pos + n_acc
+            else:
+                self._state.copy_(st)
+                self._conv_buf.copy_(cb)
+                self._pos = base_pos + n_acc
         self._ring_states.clear()
         self._spec_active = False
 
@@ -294,6 +331,70 @@ class GatedDeltaNetMixer(SequenceMixer):
         return compiled
 
     def _forward_mlx(self, x: Any, t_len: int) -> Any:
+        if self._tree_meta is not None and t_len >= 2 and self._spec_active:
+            proj = self.in_proj_lin(x)
+            qkv_raw = proj[:, : self.qkv_dim]
+            z_gate = proj[:, self.qkv_dim : self.qkv_dim + self.z_dim].reshape(t_len, self.num_heads, self.dv)
+            ab = proj[:, self.qkv_dim + self.z_dim :].astype(mx.float32)
+            a_raw = ab[:, : self.num_heads]
+            b_raw = ab[:, self.num_heads :]
+            k_m1 = self.conv_kernel - 1
+            parent_list: list[int] = self._tree_meta["parent_list"]
+            conv_src_list: list[list[int]] = self._tree_meta["conv_src_list"]
+            cw_t = self.conv_wt_mlx
+
+            qkv_convs = []
+            post_cbs = []
+            for t in range(t_len):
+                taps = conv_src_list[t]
+                acc_c = None
+                rows_for_cb = []
+                for tap_i, s_val in enumerate(taps):
+                    row = self._conv_buf[k_m1 + s_val] if s_val < 0 else qkv_raw[s_val]
+                    if tap_i >= 1:
+                        rows_for_cb.append(row)
+                    term = row * cw_t[tap_i]
+                    acc_c = term if acc_c is None else (acc_c + term)
+                qkv_convs.append(acc_c)
+                post_cbs.append(mx.stack(rows_for_cb, axis=0))
+            qkv_conv = mx.stack(qkv_convs, axis=0)
+            qkv_act = (qkv_conv * mx.sigmoid(qkv_conv)).astype(mx.float32)
+            q_all = qkv_act[:, : self.k_total].reshape(t_len, self.num_k_heads, self.dk)
+            k_all = qkv_act[:, self.k_total : 2 * self.k_total].reshape(t_len, self.num_k_heads, self.dk)
+            v_all = qkv_act[:, 2 * self.k_total :].reshape(t_len, self.num_heads, self.dv)
+            q_norm = q_all * mx.rsqrt(mx.sum(q_all * q_all, axis=-1, keepdims=True) + 1e-6) * (self.dk**-0.5)
+            k_norm = k_all * mx.rsqrt(mx.sum(k_all * k_all, axis=-1, keepdims=True) + 1e-6)
+            if self.kv_rep > 1:
+                q_norm = mx.repeat(q_norm, self.kv_rep, axis=1)
+                k_norm = mx.repeat(k_norm, self.kv_rep, axis=1)
+            sp = mx.logaddexp(mx.zeros_like(a_raw), a_raw + self.dt_bias[None, :])
+            alphas = mx.exp(self.neg_exp_a[None, :] * sp)[:, :, None, None]
+            betas = mx.sigmoid(b_raw)[:, :, None, None]
+
+            node_states: list[Any] = []
+            outs = []
+            base_pos = self._pos
+            for t in range(t_len):
+                p = parent_list[t]
+                st_prev = self._state if p < 0 else node_states[p]
+                decayed = alphas[t] * st_prev
+                kt = k_norm[t]
+                qt = q_norm[t]
+                vt = v_all[t]
+                pred_v = mx.matmul(decayed, kt[..., None]).squeeze(-1)
+                delta_v = vt - pred_v
+                st_cur = decayed + betas[t] * delta_v[..., None] * kt[:, None, :]
+                ot = mx.matmul(st_cur, qt[..., None]).squeeze(-1)
+                node_states.append(st_cur)
+                outs.append(ot)
+                self._ring_states.append((st_cur, post_cbs[t], base_pos + t + 1))
+            y = mx.stack(outs, axis=0).astype(x.dtype)
+            z_act = mx.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else (z_gate * mx.sigmoid(z_gate))
+            if self.per_head_out_norm:
+                y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
+            else:
+                y_gated = self.out_norm((y * z_act).reshape(t_len, self.z_dim))
+            return self.out_proj_lin(y_gated)
         proj = self.in_proj_lin(x)
         if self.dk <= 256 and self._compiled_pre_mlx is not None and self._compiled_post_mlx is not None:
             q_norm, k_norm, v_all, alphas_2d, betas_2d, z_gate, padded = self._compiled_pre_mlx(
@@ -409,6 +510,9 @@ class GatedDeltaNetMixer(SequenceMixer):
             and ((not self._spec_active) or (self._cg_ring_cap > 0 and t_len <= self._cg_ring_cap))
         )
         if use_fused_gdn:
+            t_meta = self._tree_meta if (self._spec_active and t_len >= 2) else None
+            t_conv_dev = t_meta.get("conv_src_dev") if t_meta is not None else None
+            t_par_dev = t_meta.get("parent_dev") if t_meta is not None else None
             ring_cb = self._cg_ring_conv if (self._spec_active and self._cg_ring_cap > 0) else None
             q_norm, k_norm, v_all, alphas_2d, betas_2d = triton_gdn_pre_scan(
                 proj,
@@ -422,6 +526,7 @@ class GatedDeltaNetMixer(SequenceMixer):
                 dv=self.dv,
                 conv_kernel=self.conv_kernel,
                 ring_conv=ring_cb,
+                tree_conv_src=t_conv_dev,
             )
             ring_st_dst = (
                 self._cg_ring_state[1 : t_len + 1]
@@ -436,8 +541,9 @@ class GatedDeltaNetMixer(SequenceMixer):
                 betas_2d,
                 self._state,
                 save_ring=self._spec_active,
-                in_place_state=True,
+                in_place_state=(t_par_dev is None),
                 ring_dst=ring_st_dst,
+                tree_parent_idx=t_par_dev,
             )
             if (
                 self._spec_active
@@ -457,6 +563,69 @@ class GatedDeltaNetMixer(SequenceMixer):
         ab = proj[:, self.qkv_dim + self.z_dim :].to(torch.float32)
         a_raw = ab[:, : self.num_heads]
         b_raw = ab[:, self.num_heads :]
+
+        t_meta = self._tree_meta if (self._spec_active and t_len >= 2) else None
+        if t_meta is not None and "conv_src_list" in t_meta:
+            k_m1 = self.conv_kernel - 1
+            cw_t = self.conv_w.T
+            conv_src_list: list[list[int]] = t_meta["conv_src_list"]
+            parent_list: list[int] = t_meta["parent_list"]
+            qkv_convs = []
+            post_cbs = []
+            for t in range(t_len):
+                taps = conv_src_list[t]
+                acc_c = torch.zeros((self.qkv_dim,), device=x.device, dtype=x.dtype)
+                rows_cb = []
+                for tap_i, s_val in enumerate(taps):
+                    row = self._conv_buf[k_m1 + s_val] if s_val < 0 else qkv_raw[s_val]
+                    if tap_i >= 1:
+                        rows_cb.append(row)
+                    acc_c = acc_c + row * cw_t[tap_i]
+                qkv_convs.append(acc_c)
+                post_cbs.append(torch.stack(rows_cb, dim=0))
+            qkv_conv = torch.stack(qkv_convs, dim=0)
+            qkv_act = F.silu(qkv_conv)
+            qk_split = self.k_total
+            q_all = qkv_act[:, :qk_split].reshape(t_len, self.num_k_heads, self.dk).to(torch.float32)
+            k_all = qkv_act[:, qk_split : 2 * qk_split].reshape(t_len, self.num_k_heads, self.dk).to(torch.float32)
+            v_all = qkv_act[:, 2 * qk_split :].reshape(t_len, self.num_heads, self.dv).to(torch.float32)
+            q_norm = F.normalize(q_all, p=2.0, dim=-1, eps=1e-6) * (self.dk**-0.5)
+            k_norm = F.normalize(k_all, p=2.0, dim=-1, eps=1e-6)
+            if self.kv_rep > 1:
+                q_norm = q_norm.repeat_interleave(self.kv_rep, dim=1)
+                k_norm = k_norm.repeat_interleave(self.kv_rep, dim=1)
+            sp = F.softplus(a_raw + self.dt_bias[None, :])
+            alphas = torch.exp(self.neg_exp_a[None, :] * sp)[:, :, None, None]
+            betas = torch.sigmoid(b_raw)[:, :, None, None]
+
+            node_states: list[Any] = []
+            outs = []
+            base_pos = self._pos
+            for t in range(t_len):
+                p = parent_list[t]
+                st_prev = self._state if p < 0 else node_states[p]
+                decayed = alphas[t] * st_prev
+                kt = k_norm[t]
+                qt = q_norm[t]
+                vt = v_all[t]
+                pred_v = torch.bmm(decayed, kt.unsqueeze(-1)).squeeze(-1)
+                delta_v = vt - pred_v
+                st_cur = decayed + betas[t] * delta_v.unsqueeze(-1) * kt.unsqueeze(1)
+                ot = torch.bmm(st_cur, qt.unsqueeze(-1)).squeeze(-1)
+                node_states.append(st_cur)
+                outs.append(ot)
+                if self._cg_ring_cap > 0 and self._cg_ring_state is not None and t_len <= self._cg_ring_cap:
+                    self._cg_ring_state[t + 1].copy_(st_cur)
+                    self._cg_ring_conv[t + 1].copy_(post_cbs[t])
+                else:
+                    self._ring_states.append((st_cur.clone(), post_cbs[t].clone(), base_pos + t + 1))
+            y = torch.stack(outs, dim=0).to(x.dtype)
+            z_act = torch.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else F.silu(z_gate)
+            if self.per_head_out_norm:
+                y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
+            else:
+                y_gated = self.out_norm((y * z_act).reshape(t_len, self.z_dim))
+            return self.out_proj_lin(y_gated)
 
         padded = torch.cat([self._conv_buf, qkv_raw], dim=0)
         cw_t = self.conv_w.T

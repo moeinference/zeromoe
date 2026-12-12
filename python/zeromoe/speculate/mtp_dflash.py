@@ -101,6 +101,39 @@ class FRVocabHead:
             prob = float(top_p.item())
         return int(self._active_ids_np[sub_i]), prob
 
+    def predict_topk_and_probs(
+        self,
+        hidden_1d: Any,
+        *,
+        top_b: int = 4,
+        already_normed: bool = False,
+    ) -> tuple[list[int], list[float]]:
+        """Return top-`B` token IDs and softmax probabilities for `ExpertTree` branching."""
+        b_use = max(1, int(top_b))
+        logits = self.model.project_logits(
+            hidden_1d.reshape(1, -1),
+            subset_wt=self._subset_wt,
+            already_normed=already_normed,
+        )[0]
+        if self.model.backend == "mlx":
+            lf = logits.astype(mx.float32)
+            probs_all = mx.exp(lf - mx.logsumexp(lf))
+            mx.eval(probs_all)
+            p_np = np.asarray(probs_all, dtype=np.float32)
+            b_eff = min(b_use, p_np.shape[0])
+            part = np.argpartition(-p_np, b_eff - 1)[:b_eff]
+            order = np.argsort(-p_np[part])
+            top_i = part[order]
+            return [int(self._active_ids_np[i]) for i in top_i.tolist()], [float(p_np[i]) for i in top_i.tolist()]
+        lf = logits.to(torch.float32)
+        probs = torch.softmax(lf, dim=-1)
+        b_eff = min(b_use, int(probs.shape[-1]))
+        top_p, top_i = torch.topk(probs, k=b_eff, dim=-1)
+        return (
+            [int(self._active_ids_np[i]) for i in top_i.detach().cpu().tolist()],
+            [float(p) for p in top_p.detach().cpu().tolist()],
+        )
+
 
 class NativeMTPRunner:
     """Zero-external-VRAM Native Multi-Token Prediction runner (`Qwen4`, `Qwen3.8`, `Qwen3.6`, `MiMo`).
@@ -348,3 +381,63 @@ class NativeMTPRunner:
             tok = pred_tok
 
         return drafts
+
+    def draft_topk(
+        self,
+        prev_hidden: Any,
+        cur_token: int,
+        *,
+        max_k: int = 3,
+        top_b: int = 4,
+    ) -> tuple[list[list[int]], list[list[float]]]:
+        """Draft up to `max_k` autoregressive MTP depths returning `[K, B]` top-B candidates for `ExpertTree`."""
+        if max_k <= 0:
+            return [], []
+        cand_toks: list[list[int]] = []
+        cand_probs: list[list[float]] = []
+        h_cur = prev_hidden.reshape(1, -1)
+        tok = int(cur_token)
+
+        if self.mtp_block is not None:
+            self.mtp_block.mixer.begin_speculative()
+            steps_run = 0
+            try:
+                for depth in range(max_k):
+                    x_in = self._build_mtp_input(h_cur, [tok])
+                    steps_run += 1
+                    h_mid = self.mtp_block.forward_mixer_stage(x_in)
+                    h_blk = self.mtp_block.forward_moe_stage(h_mid)
+                    if self.kind == "qwen38_4stream":
+                        assert self.final_gr is not None
+                        normed_out, _ = self.final_gr.read(h_blk)
+                        next_state = h_blk.reshape(1, self.num_streams * self.model.hidden_dim)
+                    else:
+                        assert self.final_norm is not None
+                        normed_out = self.final_norm(h_blk)
+                        next_state = normed_out
+                    toks_b, probs_b = self.fr_head.predict_topk_and_probs(
+                        normed_out[0], top_b=top_b, already_normed=True
+                    )
+                    cand_toks.append(toks_b)
+                    cand_probs.append(probs_b)
+                    if not self.gate.accepts(probs_b[0], depth):
+                        break
+                    h_cur = next_state
+                    tok = toks_b[0]
+            finally:
+                self.mtp_block.mixer.commit_speculative(0, steps_run)
+            return cand_toks, cand_probs
+
+        for depth in range(max_k):
+            h_next = self._build_mtp_input(h_cur, [tok])
+            if self.ffn is not None:
+                normed = self.post_norm(h_next) if self.post_norm is not None else h_next
+                h_next = h_next + self.ffn(normed)
+            toks_b, probs_b = self.fr_head.predict_topk_and_probs(h_next[0], top_b=top_b, already_normed=False)
+            cand_toks.append(toks_b)
+            cand_probs.append(probs_b)
+            if not self.gate.accepts(probs_b[0], depth):
+                break
+            h_cur = h_next
+            tok = toks_b[0]
+        return cand_toks, cand_probs

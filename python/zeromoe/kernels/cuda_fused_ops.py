@@ -84,6 +84,7 @@ if HAS_FUSED_TRITON:
         v_out_ptr,  # [T, H, DV] f32
         alpha_out_ptr,  # [T, H] f32
         beta_out_ptr,  # [T, H] f32
+        tree_conv_src_ptr,  # int32 [T, CONV_K] (optional, used if IS_TREE)
         inv_sqrt_dk,
         PROJ_DIM: tl.constexpr,
         QKV_DIM: tl.constexpr,
@@ -94,6 +95,7 @@ if HAS_FUSED_TRITON:
         DK: tl.constexpr,
         DV: tl.constexpr,
         CONV_K: tl.constexpr,
+        IS_TREE: tl.constexpr,
     ) -> None:
         """Fuses conv1d + SiLU + Q/K L2-norm + KV-repeat + alpha/beta gates for one `(t, h)` in 1 CTA."""
         t = tl.program_id(0)
@@ -112,19 +114,31 @@ if HAS_FUSED_TRITON:
         v_acc = tl.zeros((DV,), dtype=tl.float32)
 
         for tap in tl.static_range(CONV_K):
-            src_idx = t + tap  # index into [conv_buf (0..k_m1-1); proj (k_m1..k_m1+T-1)]
             wq = tl.load(cw_ptr + tap * QKV_DIM + q_col).to(tl.float32)
             wk = tl.load(cw_ptr + tap * QKV_DIM + k_col).to(tl.float32)
             wv = tl.load(cw_ptr + tap * QKV_DIM + v_col).to(tl.float32)
-            if src_idx < k_m1:
-                xq = tl.load(cb_ptr + src_idx * QKV_DIM + q_col).to(tl.float32)
-                xk = tl.load(cb_ptr + src_idx * QKV_DIM + k_col).to(tl.float32)
-                xv = tl.load(cb_ptr + src_idx * QKV_DIM + v_col).to(tl.float32)
+            if IS_TREE:
+                s_val = tl.load(tree_conv_src_ptr + t * CONV_K + tap)
+                if s_val < 0:
+                    cb_row = k_m1 + s_val
+                    xq = tl.load(cb_ptr + cb_row * QKV_DIM + q_col).to(tl.float32)
+                    xk = tl.load(cb_ptr + cb_row * QKV_DIM + k_col).to(tl.float32)
+                    xv = tl.load(cb_ptr + cb_row * QKV_DIM + v_col).to(tl.float32)
+                else:
+                    xq = tl.load(proj_ptr + s_val * PROJ_DIM + q_col).to(tl.float32)
+                    xk = tl.load(proj_ptr + s_val * PROJ_DIM + k_col).to(tl.float32)
+                    xv = tl.load(proj_ptr + s_val * PROJ_DIM + v_col).to(tl.float32)
             else:
-                pt = src_idx - k_m1
-                xq = tl.load(proj_ptr + pt * PROJ_DIM + q_col).to(tl.float32)
-                xk = tl.load(proj_ptr + pt * PROJ_DIM + k_col).to(tl.float32)
-                xv = tl.load(proj_ptr + pt * PROJ_DIM + v_col).to(tl.float32)
+                src_idx = t + tap  # index into [conv_buf (0..k_m1-1); proj (k_m1..k_m1+T-1)]
+                if src_idx < k_m1:
+                    xq = tl.load(cb_ptr + src_idx * QKV_DIM + q_col).to(tl.float32)
+                    xk = tl.load(cb_ptr + src_idx * QKV_DIM + k_col).to(tl.float32)
+                    xv = tl.load(cb_ptr + src_idx * QKV_DIM + v_col).to(tl.float32)
+                else:
+                    pt = src_idx - k_m1
+                    xq = tl.load(proj_ptr + pt * PROJ_DIM + q_col).to(tl.float32)
+                    xk = tl.load(proj_ptr + pt * PROJ_DIM + k_col).to(tl.float32)
+                    xv = tl.load(proj_ptr + pt * PROJ_DIM + v_col).to(tl.float32)
             q_acc += xq * wq
             k_acc += xk * wk
             v_acc += xv * wv
@@ -157,46 +171,60 @@ if HAS_FUSED_TRITON:
         proj_ptr,  # [T, PROJ_DIM]
         cb_ptr,  # [K_M1, QKV_DIM] (updated in-place!)
         ring_ptr,  # [CAP + 1, K_M1, QKV_DIM] (optional, used if SAVE_RING)
+        tree_conv_src_ptr,  # int32 [T, K_M1 + 1] (optional, used if IS_TREE)
         T,
         PROJ_DIM: tl.constexpr,
         QKV_DIM: tl.constexpr,
         K_M1: tl.constexpr,
         BLOCK_C: tl.constexpr,
         SAVE_RING: tl.constexpr,
+        IS_TREE: tl.constexpr,
     ) -> None:
         """Shifts `conv_buf` in-place (and fills speculative `ring_conv[1..T]` if `SAVE_RING`) in 1 kernel."""
         pid = tl.program_id(0)
         offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
         mask = offs < QKV_DIM
 
-        # Load the K_M1 - 1 tail rows into registers before overwriting cb_ptr in-place!
+        # Load the K_M1 tail rows into registers before overwriting cb_ptr in-place!
         # Supports K_M1 == 3 (conv_kernel == 4, Qwen3.6/3.8/4 standard).
+        old0 = tl.load(cb_ptr + 0 * QKV_DIM + offs, mask=mask, other=0.0)
         old1 = tl.load(cb_ptr + 1 * QKV_DIM + offs, mask=mask, other=0.0)
         old2 = tl.load(cb_ptr + 2 * QKV_DIM + offs, mask=mask, other=0.0)
 
         if SAVE_RING:
             for step in range(0, T):
-                # Ring slot `step + 1` holds padded[step + 1 : step + 4]
                 for r in tl.static_range(3):
-                    src = step + 1 + r
-                    if src == 1:
-                        v = old1
-                    elif src == 2:
-                        v = old2
+                    if IS_TREE:
+                        s_val = tl.load(tree_conv_src_ptr + step * 4 + (r + 1))
+                        if s_val == -3:
+                            v = old0
+                        elif s_val == -2:
+                            v = old1
+                        elif s_val == -1:
+                            v = old2
+                        else:
+                            v = tl.load(proj_ptr + s_val * PROJ_DIM + offs, mask=mask, other=0.0)
                     else:
-                        v = tl.load(proj_ptr + (src - 3) * PROJ_DIM + offs, mask=mask, other=0.0)
+                        src = step + 1 + r
+                        if src == 1:
+                            v = old1
+                        elif src == 2:
+                            v = old2
+                        else:
+                            v = tl.load(proj_ptr + (src - 3) * PROJ_DIM + offs, mask=mask, other=0.0)
                     tl.store(ring_ptr + ((step + 1) * 3 + r) * QKV_DIM + offs, v, mask=mask)
 
-        # Final conv_buf holds padded[T : T + 3]
-        for r in tl.static_range(3):
-            src = T + r
-            if src == 1:
-                v = old1
-            elif src == 2:
-                v = old2
-            else:
-                v = tl.load(proj_ptr + (src - 3) * PROJ_DIM + offs, mask=mask, other=0.0)
-            tl.store(cb_ptr + r * QKV_DIM + offs, v, mask=mask)
+        # Final conv_buf holds last node's post-conv state (for linear: padded[T : T + 3])
+        if not IS_TREE:
+            for r in tl.static_range(3):
+                src = T + r
+                if src == 1:
+                    v = old1
+                elif src == 2:
+                    v = old2
+                else:
+                    v = tl.load(proj_ptr + (src - 3) * PROJ_DIM + offs, mask=mask, other=0.0)
+                tl.store(cb_ptr + r * QKV_DIM + offs, v, mask=mask)
 
     @triton.jit
     def _gdn_out_norm_silu_kernel(
@@ -237,6 +265,7 @@ if HAS_FUSED_TRITON:
         gate_out_ptr,  # [T, Hq, D] (optional if HAS_GATE)
         k_cache_ptr,  # [CAP, Hkv, D]
         v_cache_ptr,  # [CAP, Hkv, D]
+        tree_depth_ptr,  # int32 [T] (optional, used if IS_TREE)
         eps,
         HQ: tl.constexpr,
         HKV: tl.constexpr,
@@ -246,13 +275,16 @@ if HAS_FUSED_TRITON:
         HAS_QNORM: tl.constexpr,
         HAS_KNORM: tl.constexpr,
         USE_BF16: tl.constexpr,
+        IS_TREE: tl.constexpr,
     ) -> None:
         """Fuses Q/gate split + Q/K RMSNorm + partial RoPE + in-place static KV cache write."""
         t = tl.program_id(0)
         head = tl.program_id(1)
-        pos = tl.load(kv_pos_ptr).to(tl.int64) + t
+        base_pos = tl.load(kv_pos_ptr).to(tl.int64)
+        kv_slot = base_pos + t
+        rope_pos = (base_pos + tl.load(tree_depth_ptr + t).to(tl.int64)) if IS_TREE else kv_slot
         offs_h = tl.arange(0, HALF)
-        angles = pos.to(tl.float32) * tl.load(inv_freq_ptr + offs_h)
+        angles = rope_pos.to(tl.float32) * tl.load(inv_freq_ptr + offs_h)
         cos = tl.cos(angles)
         sin = tl.sin(angles)
 
@@ -299,7 +331,7 @@ if HAS_FUSED_TRITON:
                 kv_tail = kv * inv * kw
             else:
                 kv_tail = kv
-            dst_base = (pos * HKV + hkv) * D
+            dst_base = (kv_slot * HKV + hkv) * D
             tl.store(v_cache_ptr + dst_base + offs_d, vv)
             if 2 * HALF < D:
                 k_tail_c = kv_tail.to(tl.bfloat16) if USE_BF16 else kv_tail.to(tl.float16)
@@ -464,6 +496,7 @@ def triton_gdn_pre_scan(
     dv: int,
     conv_kernel: int,
     ring_conv: Any | None = None,
+    tree_conv_src: Any | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
     t_len = int(proj.shape[0])
     proj_dim = int(proj.shape[1])
@@ -479,6 +512,8 @@ def triton_gdn_pre_scan(
     a_out = torch.empty((t_len, num_heads), device=dev, dtype=torch.float32)
     b_out = torch.empty((t_len, num_heads), device=dev, dtype=torch.float32)
 
+    is_tree = tree_conv_src is not None
+    tcs_arg = tree_conv_src if is_tree else conv_buf
     _gdn_pre_scan_kernel[(t_len, num_heads)](
         proj,
         conv_buf,
@@ -490,6 +525,7 @@ def triton_gdn_pre_scan(
         v_out,
         a_out,
         b_out,
+        tcs_arg,
         float(dk**-0.5),
         PROJ_DIM=proj_dim,
         QKV_DIM=qkv_dim,
@@ -500,6 +536,7 @@ def triton_gdn_pre_scan(
         DK=dk,
         DV=dv,
         CONV_K=conv_kernel,
+        IS_TREE=is_tree,
         num_warps=4,
     )
     save_ring = ring_conv is not None
@@ -508,12 +545,14 @@ def triton_gdn_pre_scan(
         proj,
         conv_buf,
         ring_arg,
+        tcs_arg,
         t_len,
         PROJ_DIM=proj_dim,
         QKV_DIM=qkv_dim,
         K_M1=conv_kernel - 1,
         BLOCK_C=256,
         SAVE_RING=save_ring,
+        IS_TREE=is_tree,
         num_warps=4,
     )
     return q_out, k_out, v_out, a_out, b_out
@@ -556,6 +595,7 @@ def triton_gqa_qk_norm_rope_kv_write(
     head_dim: int,
     has_gate: bool,
     eps: float,
+    tree_depth: Any | None = None,
 ) -> tuple[Any, Any | None]:
     t_len = int(q_raw.shape[0])
     dev = q_raw.device
@@ -564,6 +604,8 @@ def triton_gqa_qk_norm_rope_kv_write(
     gate_out = torch.empty((t_len, num_q_heads, head_dim), device=dev, dtype=dt) if has_gate else q_out
     qw_arg = q_norm_w if q_norm_w is not None else inv_freq
     kw_arg = k_norm_w if k_norm_w is not None else inv_freq
+    is_tree = tree_depth is not None
+    td_arg = tree_depth if is_tree else kv_pos_gpu
     _gqa_qk_norm_rope_kv_write_kernel[(t_len, num_q_heads + num_kv_heads)](
         q_raw.contiguous(),
         k_raw.contiguous(),
@@ -576,6 +618,7 @@ def triton_gqa_qk_norm_rope_kv_write(
         gate_out,
         k_cache,
         v_cache,
+        td_arg,
         float(eps),
         HQ=num_q_heads,
         HKV=num_kv_heads,
@@ -585,6 +628,7 @@ def triton_gqa_qk_norm_rope_kv_write(
         HAS_QNORM=q_norm_w is not None,
         HAS_KNORM=k_norm_w is not None,
         USE_BF16=dt == torch.bfloat16,
+        IS_TREE=is_tree,
         num_warps=4,
     )
     return q_out, (gate_out if has_gate else None)

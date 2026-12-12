@@ -160,18 +160,21 @@ class MoERouter:
             and self.bias is None
             and resident_mask is None
             and self.draft_mask is None
-            and self.record is None
-            and self.trace_gpu_dst is None
             and self.num_experts <= 512
             and self.top_k <= 16
             and int(x.shape[0]) <= 16
         ):
-            return triton_router_softmax_topk(
+            topk_ids, topk_w = triton_router_softmax_topk(
                 logits_raw,
                 self.top_k,
                 renormalize=self.renormalize,
                 routed_scaling_factor=self.routed_scaling_factor,
             )
+            if self.record is not None:
+                self.record.append(topk_ids.detach().clone())
+            if self.trace_gpu_dst is not None and int(topk_ids.shape[0]) == 1:
+                self.trace_gpu_dst.copy_(topk_ids[0])
+            return topk_ids, topk_w
         logits = logits_raw.to(torch.float32)
         probs = torch.softmax(logits, dim=-1) if self.scoring == "softmax" else torch.sigmoid(logits)
         sel_scores = probs + self.bias[None, :] if self.bias is not None else probs

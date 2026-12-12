@@ -182,7 +182,9 @@ class _DFlashLayer:
             self._v_ctx = self._v_ctx[:n]
             self._ctx_len = n
 
-    def append_context_kv(self, target_hidden: Any, cos: Any, sin: Any) -> None:
+    def append_context_kv(
+        self, target_hidden: Any, cos: Any, sin: Any, *, pos_start: int | None = None
+    ) -> None:
         t_len = int(target_hidden.shape[0])
         if t_len == 0:
             return
@@ -190,21 +192,21 @@ class _DFlashLayer:
         k_c = _apply_rope(k_c, cos, sin, backend=self.backend)
         v_c = self.v_proj(target_hidden).reshape(t_len, self.n_kv, self.hd)
         if self._static_k is not None:
-            end_pos = self._ctx_len + t_len
-            if end_pos <= self._static_max_ctx:
-                self._static_k[0, :, self._ctx_len : end_pos, :] = k_c.transpose(0, 1)
-                self._static_v[0, :, self._ctx_len : end_pos, :] = v_c.transpose(0, 1)
+            cap = self._static_max_ctx
+            p0 = self._ctx_len if pos_start is None else int(pos_start)
+            end_pos = p0 + t_len
+            if end_pos <= cap:
+                self._static_k[0, :, p0:end_pos, :] = k_c.transpose(0, 1)
+                self._static_v[0, :, p0:end_pos, :] = v_c.transpose(0, 1)
                 self._ctx_len = end_pos
                 return
-            # Overflow beyond static capacity: keep sliding window tail
-            keep = max(0, self._static_max_ctx - t_len)
-            if keep > 0:
-                self._static_k[0, :, :keep, :] = self._static_k[0, :, self._ctx_len - keep : self._ctx_len, :].clone()
-                self._static_v[0, :, :keep, :] = self._static_v[0, :, self._ctx_len - keep : self._ctx_len, :].clone()
-            take = min(t_len, self._static_max_ctx)
-            self._static_k[0, :, keep : keep + take, :] = k_c[-take:].transpose(0, 1)
-            self._static_v[0, :, keep : keep + take, :] = v_c[-take:].transpose(0, 1)
-            self._ctx_len = keep + take
+            # Circular ring addressing matching `_dflash_kv_scatter_kernel` (`slot = pos % MAX_CTX`)
+            take = min(t_len, cap)
+            ring_p0 = end_pos - take
+            slots = torch.arange(ring_p0, end_pos, device=self.device, dtype=torch.int64) % cap
+            self._static_k[0, :, slots, :] = k_c[-take:].transpose(0, 1)
+            self._static_v[0, :, slots, :] = v_c[-take:].transpose(0, 1)
+            self._ctx_len = cap
             return
         if self._k_ctx is None:
             self._k_ctx = k_c
@@ -466,10 +468,10 @@ class DFlashRunner:
         self._cg_step_meta: Any = None
         self._cg_step_out_idx: Any = None
         self._cg_step_out_probs: Any = None
-        if self.backend == "torch" and HAS_TORCH and torch.cuda.is_available():
-            self._init_cuda_static_graph(max_ctx=1024)
+        if self.backend == "torch" and HAS_TORCH and str(self.device).startswith("cuda") and torch.cuda.is_available():
+            self._init_cuda_static_graph(max_ctx=4096)
 
-    def _init_cuda_static_graph(self, max_ctx: int = 1024) -> None:
+    def _init_cuda_static_graph(self, max_ctx: int = 4096) -> None:
         """Preallocate GPU RoPE table, static KV cache, and capture buffers for 1-launch CUDAGraph drafting."""
         dtype = getattr(self.model, "_torch_dtype", torch.bfloat16)
         b_sz = self.cfg.block_size
@@ -488,7 +490,8 @@ class DFlashRunner:
         # Bool mask: True = attend, False = masked out; [1, 1, 1, max_ctx + b_sz]
         self._cg_attn_mask = torch.zeros((1, 1, 1, self._cg_max_ctx + b_sz), device=self.device, dtype=torch.bool)
         self._cg_attn_mask[0, 0, 0, self._cg_max_ctx :] = True
-        self._cg_mask_emb = self.model.lookup_token_embeddings([self.cfg.mask_token_id])[0].to(dtype)
+        lookup_fn = getattr(self.model, "lookup_token_embeddings", self.model.embed_tokens)
+        self._cg_mask_emb = lookup_fn([self.cfg.mask_token_id])[0].to(dtype)
         n_cap = max(1, len(self.cfg.target_layer_ids))
         self._cg_ing_buf = torch.zeros(
             (self._cg_max_step, n_cap * self.cfg.hidden_size), device=self.device, dtype=dtype
@@ -500,6 +503,8 @@ class DFlashRunner:
             (self._cg_max_step, 1, self.cfg.head_dim // 2), device=self.device, dtype=torch.float32
         )
         self._cg_step_meta = torch.zeros((2,), device=self.device, dtype=torch.int32)
+        self._cg_step_meta_cpu = torch.zeros((2,), dtype=torch.int32).pin_memory()
+        self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
         self._cg_enabled = True
 
     def _update_static_mask(self) -> None:
@@ -519,21 +524,31 @@ class DFlashRunner:
             h = self._cg_blk_emb
             for layer in self.layers:
                 h = layer.forward_block_static(h, self._cg_cos_b, self._cg_sin_b, self._cg_attn_mask)
-            h_out = self.norm(h[1:])
+            h_out = self.norm(h[1:12])
             logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
             lf = logits.to(torch.float32)
-            p_all = torch.softmax(lf, dim=-1)
-            probs, idx = torch.max(p_all, dim=-1)
+            lse = torch.logsumexp(lf, dim=-1, keepdim=True)
+            top_v, idx = torch.topk(lf, k=4, dim=-1)
+            probs = torch.exp(top_v - lse)
             return idx, probs
 
         # Warmup on current stream before capture
         self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
         for _ in range(2):
             _ = _body()
+        import gc
+
+        gc.collect()
         torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            out_idx, out_probs = _body()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out_idx, out_probs = _body()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         self._cg_graph = g
         self._cg_out_idx = out_idx
         self._cg_out_probs = out_probs
@@ -557,11 +572,12 @@ class DFlashRunner:
                     self._cg_step_meta,
                     write_mask=(idx == 0),
                 )
-            h_out = self.norm(h[1:])
+            h_out = self.norm(h[1:12])
             logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
             lf = logits.to(torch.float32)
-            p_all = torch.softmax(lf, dim=-1)
-            probs, idx = torch.max(p_all, dim=-1)
+            lse = torch.logsumexp(lf, dim=-1, keepdim=True)
+            top_v, idx = torch.topk(lf, k=4, dim=-1)
+            probs = torch.exp(top_v - lse)
             return idx, probs
 
         # Save real KV state before warmup/capture
@@ -570,10 +586,19 @@ class DFlashRunner:
         self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
         for _ in range(2):
             _ = _body()
+        import gc
+
+        gc.collect()
         torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            out_idx, out_probs = _body()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out_idx, out_probs = _body()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         self._cg_step_meta.copy_(saved_meta)
         self._cg_step_graph = g
         self._cg_step_out_idx = out_idx
@@ -621,39 +646,49 @@ class DFlashRunner:
                 layer._v_ctx = v_s if (v_s is None or self.backend == "mlx") else v_s.clone()
                 layer._ctx_len = 0 if k_s is None else int(k_s.shape[0])
 
-    def step_and_draft(
+    def step_and_draft_topk(
         self,
         captured_layers: list[Any],
         n_valid: int,
         anchor_token: int,
         *,
         max_k: int | None = None,
-    ) -> tuple[list[int], list[float]]:
-        """Fused 1-CUDAGraph `ingest_target_features(n_valid)` + `draft_block(anchor_token)`."""
-        k_want = min(self.cfg.block_size - 1, int(max_k)) if max_k is not None else (self.cfg.block_size - 1)
+        top_b: int = 4,
+        path_indices: list[int] | None = None,
+    ) -> tuple[list[list[int]], list[list[float]]]:
+        """Fused 1-CUDAGraph `ingest_target_features` + `draft_block` returning `[K, B]` top-B candidates."""
+        max_cg_k = min(11, self.cfg.block_size - 1) if self._cg_enabled else (self.cfg.block_size - 1)
+        k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
+        b_use = max(1, min(4, int(top_b)))
+        eff_n = len(path_indices) if path_indices is not None else int(n_valid)
         if (
             self._cg_enabled
             and HAS_TRITON
             and captured_layers
-            and 1 <= n_valid <= self._cg_max_step
+            and 1 <= eff_n <= self._cg_max_step
             and k_want > 0
-            and (self._ctx_pos + n_valid + self.cfg.block_size) <= self._cg_rope_cos.shape[0]
+            and (self._ctx_pos + eff_n + self.cfg.block_size) <= self._cg_rope_cos.shape[0]
             and self.cfg.block_size == 16
         ):
             pos0 = self._ctx_pos
             h_dim = self.cfg.hidden_size
-            for j, t in enumerate(captured_layers):
-                self._cg_ing_buf[:n_valid, j * h_dim : (j + 1) * h_dim].copy_(t[:n_valid])
+            if path_indices is not None and path_indices != list(range(eff_n)):
+                idx_t = torch.tensor(path_indices, device=self.device, dtype=torch.int64)
+                for j, t in enumerate(captured_layers):
+                    self._cg_ing_buf[:eff_n, j * h_dim : (j + 1) * h_dim].copy_(t.index_select(0, idx_t))
+            else:
+                for j, t in enumerate(captured_layers):
+                    self._cg_ing_buf[:eff_n, j * h_dim : (j + 1) * h_dim].copy_(t[:eff_n])
             self._cg_ing_cos.copy_(self._cg_rope_cos[pos0 : pos0 + self._cg_max_step])
             self._cg_ing_sin.copy_(self._cg_rope_sin[pos0 : pos0 + self._cg_max_step])
-            self._cg_step_meta[0] = pos0
-            self._cg_step_meta[1] = n_valid
+            self._cg_step_meta_cpu[0] = pos0
+            self._cg_step_meta_cpu[1] = eff_n
+            self._cg_step_meta.copy_(self._cg_step_meta_cpu, non_blocking=True)
 
-            pos_blk = pos0 + n_valid
+            pos_blk = pos0 + eff_n
             b_sz = self.cfg.block_size
             anchor_emb = self.model.lookup_token_embeddings([int(anchor_token)])[0]
             self._cg_blk_emb[0].copy_(anchor_emb)
-            self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
             self._cg_cos_b.copy_(self._cg_rope_cos[pos_blk : pos_blk + b_sz])
             self._cg_sin_b.copy_(self._cg_rope_sin[pos_blk : pos_blk + b_sz])
 
@@ -664,16 +699,41 @@ class DFlashRunner:
             self._ctx_pos = pos_blk
             for layer in self.layers:
                 layer._ctx_len = min(self._ctx_pos, self._cg_max_ctx)
-            sub_ids = self._cg_step_out_idx[:k_want].detach().cpu().tolist()
-            p_list = self._cg_step_out_probs[:k_want].detach().cpu().tolist()
-            toks = [int(self.fr_head._active_ids_np[i]) for i in sub_ids]
-            return toks, [float(p) for p in p_list]
+            sub_ids = self._cg_step_out_idx[:k_want, :b_use].detach().cpu().tolist()
+            p_list = self._cg_step_out_probs[:k_want, :b_use].detach().cpu().tolist()
+            id_lut = self.fr_head._active_ids_np
+            toks_2d = [[int(id_lut[i]) for i in row] for row in sub_ids]
+            probs_2d = [[float(p) for p in row] for row in p_list]
+            return toks_2d, probs_2d
 
-        self.ingest_target_features(captured_layers, n_valid=n_valid)
-        return self.draft_block(anchor_token, max_k=max_k)
+        if path_indices is not None and captured_layers and path_indices != list(range(eff_n)):
+            if self.backend == "mlx":
+                idx_m = mx.array(path_indices, dtype=mx.int32)
+                sel_caps = [t[idx_m] for t in captured_layers]
+            else:
+                idx_t = torch.tensor(path_indices, device=captured_layers[0].device, dtype=torch.int64)
+                sel_caps = [t.index_select(0, idx_t) for t in captured_layers]
+            self.ingest_target_features(sel_caps, n_valid=eff_n)
+        else:
+            self.ingest_target_features(captured_layers, n_valid=eff_n)
+        return self.draft_block_topk(anchor_token, max_k=max_k, top_b=b_use)
+
+    def step_and_draft(
+        self,
+        captured_layers: list[Any],
+        n_valid: int,
+        anchor_token: int,
+        *,
+        max_k: int | None = None,
+    ) -> tuple[list[int], list[float]]:
+        """Fused 1-CUDAGraph `ingest_target_features(n_valid)` + `draft_block(anchor_token)`."""
+        toks_2d, probs_2d = self.step_and_draft_topk(
+            captured_layers, n_valid, anchor_token, max_k=max_k, top_b=1
+        )
+        return [r[0] for r in toks_2d], [r[0] for r in probs_2d]
 
     @classmethod
-    def try_load(cls, model: Any, slab_dir: str | Path, *, fr_vocab_size: int = 49152) -> DFlashRunner | None:
+    def try_load(cls, model: Any, slab_dir: str | Path, *, fr_vocab_size: int = 32768) -> DFlashRunner | None:
         sdir = Path(slab_dir)
         if not ((sdir / "dflash_config.json").exists() and (sdir / "dflash.safetensors").exists()):
             return None
@@ -729,16 +789,25 @@ class DFlashRunner:
                 self._ctx_pos, t_len, self.cfg.head_dim, self.cfg.rope_theta, backend=self.backend, device=self.device
             )
         for layer in self.layers:
-            layer.append_context_kv(ctx_h, cos, sin)
+            layer.append_context_kv(ctx_h, cos, sin, pos_start=self._ctx_pos)
         self._ctx_pos += t_len
         self._update_static_mask()
 
-    def draft_block(self, anchor_token: int, *, max_k: int | None = None) -> tuple[list[int], list[float]]:
-        """Run 1 parallel block-diffusion pass returning `(draft_tokens, top1_probs)` for `K` positions."""
-        k_want = min(self.cfg.block_size - 1, int(max_k)) if max_k is not None else (self.cfg.block_size - 1)
+    def draft_block_topk(
+        self,
+        anchor_token: int,
+        *,
+        max_k: int | None = None,
+        top_b: int = 4,
+    ) -> tuple[list[list[int]], list[list[float]]]:
+        """Run 1 parallel block-diffusion pass returning `[K, B]` `(cand_tokens, cand_probs)`."""
+        max_cg_k = min(11, self.cfg.block_size - 1) if self._cg_enabled else (self.cfg.block_size - 1)
+        k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
+        b_use = max(1, min(4, int(top_b)))
         if k_want <= 0:
             return [], []
 
+        id_lut = self.fr_head._active_ids_np
         if self._cg_enabled and (self._ctx_pos + self.cfg.block_size) <= self._cg_rope_cos.shape[0]:
             b_sz = self.cfg.block_size
             anchor_emb = self.model.lookup_token_embeddings([int(anchor_token)])[0]
@@ -749,10 +818,9 @@ class DFlashRunner:
             if self._cg_graph is None:
                 self._capture_draft_graph()
             self._cg_graph.replay()
-            sub_ids = self._cg_out_idx[:k_want].detach().cpu().tolist()
-            p_list = self._cg_out_probs[:k_want].detach().cpu().tolist()
-            toks = [int(self.fr_head._active_ids_np[i]) for i in sub_ids]
-            return toks, [float(p) for p in p_list]
+            sub_ids = self._cg_out_idx[:k_want, :b_use].detach().cpu().tolist()
+            p_list = self._cg_out_probs[:k_want, :b_use].detach().cpu().tolist()
+            return [[int(id_lut[i]) for i in row] for row in sub_ids], [[float(p) for p in row] for row in p_list]
 
         b_len = k_want + 1
         blk_ids = [int(anchor_token)] + [self.cfg.mask_token_id] * k_want
@@ -767,18 +835,30 @@ class DFlashRunner:
         logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
         if self.backend == "mlx":
             lf = logits.astype(mx.float32)
-            idx = mx.argmax(lf, axis=-1)
-            max_v = mx.max(lf, axis=-1)
-            probs = mx.exp(max_v - mx.logsumexp(lf, axis=-1))
-            mx.eval(idx, probs)
-            sub_ids = np.array(idx, dtype=np.int64).tolist()
-            p_list = np.array(probs, dtype=np.float32).tolist()
-        else:
-            lf = logits.to(torch.float32)
-            p_all = torch.softmax(lf, dim=-1)
-            probs, idx = torch.max(p_all, dim=-1)
-            sub_ids = idx.detach().cpu().tolist()
-            p_list = probs.detach().cpu().tolist()
+            lse = mx.logsumexp(lf, axis=-1, keepdims=True)
+            probs_all = mx.exp(lf - lse)
+            mx.eval(probs_all)
+            p_np = np.asarray(probs_all, dtype=np.float32)
+            b_eff = min(b_use, p_np.shape[-1])
+            part = np.argpartition(-p_np, b_eff - 1, axis=-1)[:, :b_eff]
+            row_idx = np.arange(p_np.shape[0])[:, None]
+            order = np.argsort(-p_np[row_idx, part], axis=-1)
+            top_ids = part[row_idx, order]
+            top_ps = p_np[row_idx, top_ids]
+            return (
+                [[int(id_lut[i]) for i in row] for row in top_ids.tolist()],
+                [[float(p) for p in row] for row in top_ps.tolist()],
+            )
 
-        toks = [int(self.fr_head._active_ids_np[i]) for i in sub_ids]
-        return toks, [float(p) for p in p_list]
+        lf = logits.to(torch.float32)
+        p_all = torch.softmax(lf, dim=-1)
+        b_eff = min(b_use, int(p_all.shape[-1]))
+        probs, idx = torch.topk(p_all, k=b_eff, dim=-1)
+        sub_ids = idx.detach().cpu().tolist()
+        p_list = probs.detach().cpu().tolist()
+        return [[int(id_lut[i]) for i in row] for row in sub_ids], [[float(p) for p in row] for row in p_list]
+
+    def draft_block(self, anchor_token: int, *, max_k: int | None = None) -> tuple[list[int], list[float]]:
+        """Run 1 parallel block-diffusion pass returning `(draft_tokens, top1_probs)` for `K` positions."""
+        toks_2d, probs_2d = self.draft_block_topk(anchor_token, max_k=max_k, top_b=1)
+        return [r[0] for r in toks_2d], [r[0] for r in probs_2d]

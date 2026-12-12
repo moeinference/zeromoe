@@ -276,9 +276,14 @@ def test_checkpoint_profiles_and_zipf_calibration_and_reorder(tmp_path: Path) ->
         encoding="utf-8",
     )
 
+    def _to_f32_np(x: object) -> np.ndarray:
+        if hasattr(x, "detach"):
+            return x.detach().float().cpu().numpy()  # type: ignore[union-attr]
+        return np.asarray(x, dtype=np.float32)
+
     m_before = HybridMoEModel.from_zmoe(slab_dir)
     m_before.reset_cache()
-    logits_before = np.asarray(m_before.forward([1, 5, 9, 13]), dtype=np.float32)
+    logits_before = _to_f32_np(m_before.forward([1, 5, 9, 13]))
 
     # 1) Metadata Zipf calibration (`0 ms` cold start ordering in TieredExpertPool)
     zipf_ord = calibrate_slab_zipf(slab_dir, model=m_before, calibration_tokens=[1, 3, 5, 7, 9, 11, 13, 15])
@@ -298,5 +303,5 @@ def test_checkpoint_profiles_and_zipf_calibration_and_reorder(tmp_path: Path) ->
 
     m_after = HybridMoEModel.from_zmoe(slab_dir)
     m_after.reset_cache()
-    logits_after = np.asarray(m_after.forward([1, 5, 9, 13]), dtype=np.float32)
+    logits_after = _to_f32_np(m_after.forward([1, 5, 9, 13]))
     np.testing.assert_allclose(logits_before, logits_after, rtol=1e-3, atol=1e-3)

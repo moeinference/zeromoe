@@ -912,7 +912,7 @@ def metal_gdn_recurrent_scan(
 
 @dataclass
 class Metal2Plus2LayerBank:
-    """Device-resident `mx.array` bank for one MoE layer (`Hot 4-bit` + `Cold/Warm Hi-2bit`)."""
+    """Device-resident `mx.array` bank for one MoE layer (`Hot 4-bit` + `Cold/Warm Hi-2bit` + optional `Nested Lo`)."""
 
     is_hot_lut: Any  # uint32 [E]
     slot_lut: Any  # uint32 [E]
@@ -930,6 +930,83 @@ class Metal2Plus2LayerBank:
     cold_z2: Any  # float16 [N_cold, K, N // 64]
     hidden_dim: int
     inter_dim: int
+    has_nested_lo: bool = False
+    skip_lo_plane: bool = False
+    cold_lo_w13: Any = None  # uint32 [N_cold, 2*N, K // 16]
+    cold_lo_w2: Any = None  # uint32 [N_cold, K, N // 16]
+
+
+def _dilate_2bit_u16_mlx(x: Any) -> Any:
+    v = x & mx.array(0x0000FFFF, dtype=mx.uint32)
+    v = (v | (v << 8)) & mx.array(0x00FF00FF, dtype=mx.uint32)
+    v = (v | (v << 4)) & mx.array(0x0F0F0F0F, dtype=mx.uint32)
+    return (v | (v << 2)) & mx.array(0x33333333, dtype=mx.uint32)
+
+
+def _merge_hi_lo_mlx(hi_w: Any, lo_w: Any) -> Any:
+    """Fuse `hi_w` + `lo_w` (`uint32 [..., C // 16]`) into exact 4-bit `uint32 [..., C // 8]` on Apple Metal."""
+    w0 = (_dilate_2bit_u16_mlx(hi_w) << 2) | _dilate_2bit_u16_mlx(lo_w)
+    w1 = (_dilate_2bit_u16_mlx(hi_w >> 16) << 2) | _dilate_2bit_u16_mlx(lo_w >> 16)
+    return mx.stack([w0, w1], axis=-1).reshape(*hi_w.shape[:-1], hi_w.shape[-1] * 2)
+
+
+def _materialize_nested_active_metal_bank(
+    bank: Metal2Plus2LayerBank,
+    expert_ids: Any,
+) -> tuple[Metal2Plus2LayerBank, Any]:
+    """On-the-fly fuse ONLY the deduplicated active cold experts' `Hi + Lo` planes into exact 4-bit for verify."""
+    mx.eval(expert_ids)
+    e_np = np.asarray(expert_ids, dtype=np.int32)
+    orig_shape = e_np.shape
+    flat = e_np.reshape(-1)
+    is_hot_np = np.asarray(bank.is_hot_lut, dtype=np.uint32)
+    slot_np = np.asarray(bank.slot_lut, dtype=np.uint32)
+    num_e = len(is_hot_np)
+
+    uniq = np.unique(flat)
+    uniq = uniq[(uniq >= 0) & (uniq < num_e)]
+    cold_e = uniq[is_hot_np[uniq] == 0]
+    if cold_e.size == 0:
+        return bank, expert_ids
+    cold_slots = slot_np[cold_e].astype(np.int32)
+    cold_seen = {int(e): i for i, e in enumerate(cold_e.tolist())}
+
+    n_hot = int(bank.hot_w13.shape[0])
+    c_idx = mx.array(cold_slots, dtype=mx.int32)
+    merged_w13 = _merge_hi_lo_mlx(bank.cold_w13[c_idx], bank.cold_lo_w13[c_idx])
+    merged_w2 = _merge_hi_lo_mlx(bank.cold_w2[c_idx], bank.cold_lo_w2[c_idx])
+    hot_w13 = mx.concatenate([bank.hot_w13, merged_w13], axis=0)
+    hot_s13 = mx.concatenate([bank.hot_s13, bank.cold_s13[c_idx]], axis=0)
+    hot_z13 = mx.concatenate([bank.hot_z13, bank.cold_z13[c_idx]], axis=0)
+    hot_w2 = mx.concatenate([bank.hot_w2, merged_w2], axis=0)
+    hot_s2 = mx.concatenate([bank.hot_s2, bank.cold_s2[c_idx]], axis=0)
+    hot_z2 = mx.concatenate([bank.hot_z2, bank.cold_z2[c_idx]], axis=0)
+
+    new_is_hot = is_hot_np.copy()
+    new_slot = slot_np.copy()
+    for e, rel_idx in cold_seen.items():
+        new_is_hot[e] = 1
+        new_slot[e] = n_hot + rel_idx
+
+    tmp_bank = Metal2Plus2LayerBank(
+        is_hot_lut=mx.array(new_is_hot),
+        slot_lut=mx.array(new_slot),
+        hot_w13=hot_w13,
+        hot_s13=hot_s13,
+        hot_z13=hot_z13,
+        hot_w2=hot_w2,
+        hot_s2=hot_s2,
+        hot_z2=hot_z2,
+        cold_w13=bank.cold_w13,
+        cold_s13=bank.cold_s13,
+        cold_z13=bank.cold_z13,
+        cold_w2=bank.cold_w2,
+        cold_s2=bank.cold_s2,
+        cold_z2=bank.cold_z2,
+        hidden_dim=bank.hidden_dim,
+        inter_dim=bank.inter_dim,
+    )
+    return tmp_bank, mx.array(e_np.reshape(orig_shape))
 
 
 def metal_moe_2plus2_forward(
@@ -943,6 +1020,9 @@ def metal_moe_2plus2_forward(
     """Execute zero-atomic Progressive `2+2` MoE FFN with unique-expert W13+W2 coalescing on Apple Metal."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2plus2_forward")
+
+    if bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None:
+        bank, expert_ids = _materialize_nested_active_metal_bank(bank, expert_ids)
 
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim

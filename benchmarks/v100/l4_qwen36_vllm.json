@@ -1,0 +1,220 @@
+{
+  "engine": "vllm",
+  "engine_version": "0.35.0",
+  "device": "NVIDIA L4",
+  "vram_total_gib": 22.03,
+  "model": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+  "pure_gpu_status": "OOM_EXCEEDS_24GB_VRAM",
+  "pure_gpu_error": "23.25 GiB AWQ checkpoint exceeds 22.03 GiB NVIDIA L4 physical VRAM (EngineCore OOM)",
+  "load_mode": "cpu_offload_gb_6_max_num_seqs_4",
+  "vram_driver_used_gib": 19.64,
+  "suites": {
+    "humaneval": {
+      "suite": "humaneval",
+      "dataset_revision": "7dce6050",
+      "target": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+      "mode": "vllm-uva-offload",
+      "num_samples": 1,
+      "num_turns": 1,
+      "total_completion_tokens": 64,
+      "mean_ttft_ms": 760.49,
+      "p50_ttft_ms": 760.49,
+      "mean_decode_tok_s": 6.86,
+      "weighted_decode_tok_s": 6.86,
+      "mean_tokens_per_verify": 1.0,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 10.71,
+      "records": [
+        {
+          "sample_id": "HumanEval/0",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 144,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 760.487,
+          "decode_ms": 9187.347,
+          "total_ms": 9947.83,
+          "decode_tok_s": 6.86,
+          "tokens_per_verify": 1.0
+        }
+      ]
+    },
+    "mt-bench": {
+      "suite": "mt-bench",
+      "dataset_revision": "e3a795c5",
+      "target": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+      "mode": "vllm-uva-offload",
+      "num_samples": 1,
+      "num_turns": 2,
+      "total_completion_tokens": 128,
+      "mean_ttft_ms": 412.77,
+      "p50_ttft_ms": 412.77,
+      "mean_decode_tok_s": 6.83,
+      "weighted_decode_tok_s": 6.83,
+      "mean_tokens_per_verify": 1.0,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 20.105,
+      "records": [
+        {
+          "sample_id": "mt-81",
+          "category": "writing",
+          "turn_idx": 0,
+          "prompt_tokens": 32,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 295.286,
+          "decode_ms": 9211.75,
+          "total_ms": 9507.04,
+          "decode_tok_s": 6.84,
+          "tokens_per_verify": 1.0
+        },
+        {
+          "sample_id": "mt-81",
+          "category": "writing",
+          "turn_idx": 1,
+          "prompt_tokens": 120,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 530.245,
+          "decode_ms": 9238.877,
+          "total_ms": 9769.12,
+          "decode_tok_s": 6.82,
+          "tokens_per_verify": 1.0
+        }
+      ]
+    },
+    "speed-bench": {
+      "suite": "speed-bench",
+      "dataset_revision": "speed-bench-offline",
+      "target": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+      "mode": "vllm-uva-offload",
+      "num_samples": 1,
+      "num_turns": 1,
+      "total_completion_tokens": 64,
+      "mean_ttft_ms": 354.93,
+      "p50_ttft_ms": 354.93,
+      "mean_decode_tok_s": 6.85,
+      "weighted_decode_tok_s": 6.85,
+      "mean_tokens_per_verify": 1.0,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 9.913,
+      "records": [
+        {
+          "sample_id": "speed-code-1",
+          "category": "coding",
+          "turn_idx": 0,
+          "prompt_tokens": 52,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 354.934,
+          "decode_ms": 9202.518,
+          "total_ms": 9557.45,
+          "decode_tok_s": 6.85,
+          "tokens_per_verify": 1.0
+        }
+      ]
+    },
+    "zeta-edit": {
+      "suite": "zeta-edit",
+      "dataset_revision": "main",
+      "target": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+      "mode": "vllm-uva-offload",
+      "num_samples": 1,
+      "num_turns": 1,
+      "total_completion_tokens": 64,
+      "mean_ttft_ms": 528.47,
+      "p50_ttft_ms": 528.47,
+      "mean_decode_tok_s": 6.85,
+      "weighted_decode_tok_s": 6.85,
+      "mean_tokens_per_verify": 1.0,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 10.258,
+      "records": [
+        {
+          "sample_id": "zeta-0",
+          "category": "code_edit",
+          "turn_idx": 0,
+          "prompt_tokens": 113,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 528.472,
+          "decode_ms": 9200.312,
+          "total_ms": 9728.78,
+          "decode_tok_s": 6.85,
+          "tokens_per_verify": 1.0
+        }
+      ]
+    },
+    "swe-multiturn": {
+      "suite": "swe-multiturn",
+      "dataset_revision": "continuum-swe-v1",
+      "target": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
+      "mode": "vllm-uva-offload",
+      "num_samples": 1,
+      "num_turns": 4,
+      "total_completion_tokens": 256,
+      "mean_ttft_ms": 1499.93,
+      "p50_ttft_ms": 1444.81,
+      "mean_decode_tok_s": 7.05,
+      "weighted_decode_tok_s": 7.04,
+      "mean_tokens_per_verify": 1.0,
+      "prefix_cache_hit_pct": 0.0,
+      "total_wall_s": 47.827,
+      "records": [
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 0,
+          "prompt_tokens": 326,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 841.659,
+          "decode_ms": 9207.522,
+          "total_ms": 10049.18,
+          "decode_tok_s": 6.84,
+          "tokens_per_verify": 1.0
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 1,
+          "prompt_tokens": 1062,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 1500.108,
+          "decode_ms": 9206.735,
+          "total_ms": 10706.84,
+          "decode_tok_s": 6.84,
+          "tokens_per_verify": 1.0
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 2,
+          "prompt_tokens": 1851,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 2268.455,
+          "decode_ms": 8177.529,
+          "total_ms": 10445.98,
+          "decode_tok_s": 7.7,
+          "tokens_per_verify": 1.0
+        },
+        {
+          "sample_id": "swe-trajectory-1",
+          "category": "agentic_coding",
+          "turn_idx": 3,
+          "prompt_tokens": 2085,
+          "prefill_matched_tokens": 0,
+          "completion_tokens": 64,
+          "ttft_ms": 1389.506,
+          "decode_ms": 9216.105,
+          "total_ms": 10605.61,
+          "decode_tok_s": 6.84,
+          "tokens_per_verify": 1.0
+        }
+      ]
+    }
+  }
+}

@@ -79,6 +79,7 @@ class ColdBankStager:
     """Double-buffered bulk DMA of a layer's cold (pinned-host) expert bank into device memory during prefill."""
 
     _FIELDS = ("cold_w13", "cold_s13", "cold_z13", "cold_w2", "cold_s2", "cold_z2")
+    _LO_FIELDS = ("cold_lo_w13", "cold_lo_w2")
 
     def __init__(self, device: Any) -> None:
         self.device = torch.device(device)
@@ -88,28 +89,43 @@ class ColdBankStager:
         self.events = [torch.cuda.Event(), torch.cuda.Event()]
         self._next = 0
 
-    @staticmethod
-    def is_host_backed(bank: Any) -> bool:
-        return bool(getattr(bank, "has_cold", False)) and hasattr(bank.cold_w13, "_zmoe_host")
+    @classmethod
+    def _active_fields(cls, bank: Any) -> tuple[str, ...]:
+        if (
+            bool(getattr(bank, "has_nested_lo", False))
+            and not bool(getattr(bank, "skip_lo_plane", False))
+            and getattr(bank, "cold_lo_w13", None) is not None
+            and hasattr(bank.cold_lo_w13, "_zmoe_host")
+        ):
+            return cls._LO_FIELDS
+        if bool(getattr(bank, "has_cold", False)) and hasattr(bank.cold_w13, "_zmoe_host"):
+            return cls._FIELDS
+        return ()
+
+    @classmethod
+    def is_host_backed(cls, bank: Any) -> bool:
+        return bool(cls._active_fields(bank))
 
     def reset(self) -> None:
         self.owner = [-1, -1]
 
     def prefetch(self, bank: Any) -> None:
-        if not self.is_host_backed(bank) or id(bank) in self.owner:
+        fields = self._active_fields(bank)
+        if not fields or id(bank) in self.owner:
             return
         i = self._next
         self._next ^= 1
         buf = self.bufs[i]
-        if buf is None or buf["cold_w13"].shape != bank.cold_w13.shape:
+        first_f = fields[0]
+        if buf is None or first_f not in buf or buf[first_f].shape != getattr(bank, first_f).shape:
             buf = {
                 f: torch.empty(getattr(bank, f).shape, device=self.device, dtype=getattr(bank, f).dtype)
-                for f in self._FIELDS
+                for f in fields
             }
             self.bufs[i] = buf
         self.stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(self.stream):
-            for f in self._FIELDS:
+            for f in fields:
                 buf[f].copy_(getattr(bank, f)._zmoe_host, non_blocking=True)
             self.events[i].record(self.stream)
         self.owner[i] = id(bank)
@@ -145,6 +161,10 @@ class Cuda2Plus2LayerBank:
     inter_dim: int
     has_hot: bool = True
     has_cold: bool = True
+    has_nested_lo: bool = False
+    skip_lo_plane: bool = False
+    cold_lo_w13: Any = None
+    cold_lo_w2: Any = None
     _pinned_refs: tuple[Any, ...] = field(default=(), repr=False)
     cache_map: Any = None
     cache_w13: Any = None
@@ -153,10 +173,24 @@ class Cuda2Plus2LayerBank:
     cache_w2: Any = None
     cache_s2: Any = None
     cache_z2: Any = None
+    cache_lo_w13: Any = None
+    cache_lo_w2: Any = None
 
     def enable_cold_cache(self, cache_cap: int = 24) -> bool:
         """Allocate a static HBM cold-expert cache (`cache_cap` slots) for draft-overlapped PCIe bulk DMA."""
-        if not (HAS_TORCH and self.has_cold and hasattr(self.cold_w13, "_zmoe_host")):
+        if not HAS_TORCH or not self.has_cold:
+            return False
+        if self.has_nested_lo and self.cold_lo_w13 is not None and hasattr(self.cold_lo_w13, "_zmoe_host"):
+            n_cold = int(self.cold_lo_w13.shape[0])
+            cap = min(max(1, int(cache_cap)), n_cold)
+            dev = self.tier_map.device
+            self.cache_map = torch.full((n_cold,), -1, device=dev, dtype=torch.int32)
+            self.cache_lo_w13 = torch.empty(
+                (cap, *self.cold_lo_w13.shape[1:]), device=dev, dtype=self.cold_lo_w13.dtype
+            )
+            self.cache_lo_w2 = torch.empty((cap, *self.cold_lo_w2.shape[1:]), device=dev, dtype=self.cold_lo_w2.dtype)
+            return True
+        if not hasattr(self.cold_w13, "_zmoe_host"):
             return False
         n_cold = int(self.cold_w13.shape[0])
         cap = min(max(1, int(cache_cap)), n_cold)
@@ -199,6 +233,14 @@ def reference_2plus2_moe_pytorch(
         w = (z4 + 1.5 * s4) + (4.0 * s4) * q
         return w.reshape(out_r, in_c)
 
+    def _deq_nested(q_hi: Any, q_lo: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
+        qh = (q_hi.to(dev).unsqueeze(-1) >> shifts2) & 0x3
+        ql = (q_lo.to(dev).unsqueeze(-1) >> shifts2) & 0x3
+        q4 = ((qh << 2) | ql).reshape(out_r, in_c // 64, 64).to(torch.float32)
+        w = zr.to(dev, torch.float32).unsqueeze(-1) + sc.to(dev, torch.float32).unsqueeze(-1) * q4
+        return w.reshape(out_r, in_c)
+
+    use_nested = bool(bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None)
     for m in range(m_tok):
         xm = x[m].to(torch.float32)
         for s in range(top_k):
@@ -212,8 +254,28 @@ def reference_2plus2_moe_pytorch(
                 w2 = _deq_hot(bank.hot_w2[code], bank.hot_s2[code], bank.hot_z2[code], k_dim, inter)
             elif code <= -2:
                 c_slot = -(code + 2)
-                w13 = _deq_cold(bank.cold_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot], 2 * inter, k_dim)
-                w2 = _deq_cold(bank.cold_w2[c_slot], bank.cold_s2[c_slot], bank.cold_z2[c_slot], k_dim, inter)
+                if use_nested:
+                    w13 = _deq_nested(
+                        bank.cold_w13[c_slot],
+                        bank.cold_lo_w13[c_slot],
+                        bank.cold_s13[c_slot],
+                        bank.cold_z13[c_slot],
+                        2 * inter,
+                        k_dim,
+                    )
+                    w2 = _deq_nested(
+                        bank.cold_w2[c_slot],
+                        bank.cold_lo_w2[c_slot],
+                        bank.cold_s2[c_slot],
+                        bank.cold_z2[c_slot],
+                        k_dim,
+                        inter,
+                    )
+                else:
+                    w13 = _deq_cold(
+                        bank.cold_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot], 2 * inter, k_dim
+                    )
+                    w2 = _deq_cold(bank.cold_w2[c_slot], bank.cold_s2[c_slot], bank.cold_z2[c_slot], k_dim, inter)
             else:
                 continue
             gu = torch.matmul(w13, xm)

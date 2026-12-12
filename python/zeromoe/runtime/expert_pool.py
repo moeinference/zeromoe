@@ -22,8 +22,10 @@ from zeromoe.slab_format import (
     ExpertRecordLayout,
     UnpackedHiExpert,
     UnpackedHot4Expert,
+    UnpackedLoExpert,
     ZMoeManifest,
     parse_hi_record,
+    parse_lo_record,
     promote_hi_and_lo_to_hot4,
 )
 
@@ -70,7 +72,7 @@ class TieredExpertPool:
         use_direct_arena: bool = False,
         direct_arena_slots: int | None = None,
     ) -> None:
-        if policy not in ("auto", "strict-int4", "nucleus", "turbo"):
+        if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
         self.slab_dir = Path(slab_dir)
         self.manifest = ZMoeManifest.load(self.slab_dir)
@@ -115,8 +117,8 @@ class TieredExpertPool:
         )
         self.stage_cap = max(16, ssd_stage_slots, min(160, self.num_experts))
 
-        if self.manifest.hi_only and policy == "strict-int4":
-            raise ValueError("Cannot use strict-int4 policy on a hi_only (2-bit) .zmoe slab")
+        if self.manifest.hi_only and policy in ("strict-int4", "nested-4bit"):
+            raise ValueError(f"Cannot use {policy} policy on a hi_only (2-bit) .zmoe slab")
 
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
@@ -137,7 +139,9 @@ class TieredExpertPool:
             if self.use_direct_arena
             else max(self.stage_cap, self.num_experts)
         )
-        need_lo_arena = (not self.manifest.hi_only) and (self.hot_cap > 0 or self.policy == "strict-int4")
+        need_lo_arena = (not self.manifest.hi_only) and (
+            self.hot_cap > 0 or self.policy in ("strict-int4", "nested-4bit")
+        )
         lo_slots = max(self.stage_cap, self.num_experts) if need_lo_arena else 1
         self.hi_arena = PyAlignedArena(hi_slots, self.layout.hi_record_bytes)
         self.lo_arena = PyAlignedArena(lo_slots, self.layout.lo_record_bytes)
@@ -246,6 +250,9 @@ class TieredExpertPool:
         self.tier_map = np.full((self.num_layers, self.num_experts), TIER_SSD_SENTINEL, dtype=np.int32)
         self.hot_bank: list[list[UnpackedHot4Expert | None]] = [[None] * self.hot_cap for _ in range(self.num_layers)]
         self.warm_bank: list[list[UnpackedHiExpert | None]] = [[None] * self.warm_cap for _ in range(self.num_layers)]
+        self.warm_lo_bank: list[list[UnpackedLoExpert | None]] = [
+            [None] * self.warm_cap for _ in range(self.num_layers)
+        ]
         self.hot_slot_owner: list[list[int]] = [[-1] * self.hot_cap for _ in range(self.num_layers)]
         self.warm_slot_owner: list[list[int]] = [[-1] * self.warm_cap for _ in range(self.num_layers)]
 
@@ -382,10 +389,16 @@ class TieredExpertPool:
         warm_eids = order[self.hot_cap : self.hot_cap + self.warm_cap]
         w_tasks = [(l_idx, int(eid), u) for u, eid in enumerate(warm_eids)]
         self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, w_tasks)
+        load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self.manifest.hi_only
+        if load_nested_lo:
+            self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, w_tasks)
         for u, eid in enumerate(warm_eids):
             eid_i = int(eid)
             hi_exp = self._unpack_hi_from_row(self._hi_arena_view[u], copy=True)
             self.warm_bank[l_idx][u] = hi_exp
+            if load_nested_lo:
+                lo_raw = self.lo_arena.read_slot_bytes(u, self.layout.lo_record_bytes)
+                self.warm_lo_bank[l_idx][u] = parse_lo_record(lo_raw, self.layout, copy=True)
             self.warm_slot_owner[l_idx][u] = eid_i
             self.tier_map[l_idx, eid_i] = -(u + 2)
         if self.use_direct_arena:

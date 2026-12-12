@@ -335,7 +335,7 @@ def test_hf_checkpoint_converter_100_percent_tensor_accounting_ledger(tmp_path: 
 def test_qwen4_exp_text_4stream_ple_mtp_stage_packer_and_int4_dense(tmp_path: Path) -> None:
     """End-to-end verification of `qwen4_exp_text` (`Qwen3.8-Flash-Next`), INT4 dense trunk, PLE, MTP, & StagePacker."""
     from zeromoe.slab_format import PrepackedInt4Weight, load_dense_trunk
-    from zeromoe.speculate.cascade_engine import CascadedSpecEngine
+    from zeromoe.speculate import CascadedSpecEngine
     from zeromoe.speculate.mtp_dflash import StaircaseConfidenceGate
 
     hf_dir = tmp_path / "hf_qwen38_mini"
@@ -618,7 +618,7 @@ def test_gdn_sigmoid_output_gate_cross_backend() -> None:
 def test_rss_engine_lossless_parity_and_lut_extract(tmp_path: Path) -> None:
     """Verify `ResidentSubnetSpecEngine` matches 1-token greedy decoding and `_extract_hi2_from_hot4` LUT is exact."""
     from zeromoe.runtime.expert_pool import _BYTE_Q4_TO_HI2_LUT
-    from zeromoe.speculate.rss_engine import ResidentSubnetSpecEngine
+    from zeromoe.speculate import ResidentSubnetSpecEngine
 
     rng = np.random.default_rng(99)
     q4 = rng.integers(0, 1 << 32, size=(32, 16), dtype=np.uint32)
@@ -645,11 +645,11 @@ def test_rss_engine_lossless_parity_and_lut_extract(tmp_path: Path) -> None:
     prompt = [5, 12, 33, 41]
     model.reset_cache()
     lg, _ = model.forward_with_hidden(prompt, last_logits_only=True)
-    nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().cpu().numpy()))
+    nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().float().cpu().numpy()))
     ref_out = [nxt]
     for _ in range(9):
         lg = model.forward([nxt])
-        nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().cpu().numpy()))
+        nxt = int(np.argmax(np.array(lg[-1]) if backend == "mlx" else lg[-1].detach().float().cpu().numpy()))
         ref_out.append(nxt)
 
     eng = ResidentSubnetSpecEngine(model, draft_k=3, draft_mode="drop")

@@ -130,10 +130,16 @@ class TieredMoELayer:
             hot_items.append((he.w13_q4, he.w13_scale, he.w13_zero, he.w2_q4, he.w2_scale, he.w2_zero))
 
         cold_items: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        lo_items: list[tuple[np.ndarray, np.ndarray]] = []
+        is_nested = self.pool.policy in ("nested-4bit", "strict-int4") and not self.pool.manifest.hi_only
         for u in range(self.pool.warm_cap):
             ce = self.pool.warm_bank[self.layer_idx][u]
             assert ce is not None
             cold_items.append((ce.w13_q_hi, ce.w13_scale, ce.w13_zero, ce.w2_q_hi, ce.w2_scale, ce.w2_zero))
+            if is_nested:
+                le = self.pool.warm_lo_bank[self.layer_idx][u]
+                assert le is not None
+                lo_items.append((le.w13_q_lo, le.w2_q_lo))
 
         k, n = self.hidden_dim, self.inter_dim
         if self.backend == "mlx":
@@ -168,6 +174,9 @@ class TieredMoELayer:
                 cold_z2=_mx_stk(cold_items, 5, (k, n // 64), mx.float16),
                 hidden_dim=k,
                 inter_dim=n,
+                has_nested_lo=bool(lo_items),
+                cold_lo_w13=_mx_stk(lo_items, 0, (2 * n, k // 16), mx.uint32) if lo_items else None,
+                cold_lo_w2=_mx_stk(lo_items, 1, (k, n // 16), mx.uint32) if lo_items else None,
             )
             mx.eval(bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2)
             self.metal_bank = bank
@@ -194,6 +203,7 @@ class TieredMoELayer:
             and self.cuda_bank.tier_map.shape == tmap_np.shape
             and self.cuda_bank.hot_w13.shape[0] == max(1, len(hot_items))
             and self.cuda_bank.cold_w13.shape[0] == max(1, len(cold_items))
+            and self.cuda_bank.has_nested_lo == bool(lo_items)
         ):
             self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, dtype=torch.int32))
             if hot_items:
@@ -204,7 +214,10 @@ class TieredMoELayer:
                 self.cuda_bank.hot_s2.copy_(_th_stk(hot_items, 4, (k, n // 64), torch.float16))
                 self.cuda_bank.hot_z2.copy_(_th_stk(hot_items, 5, (k, n // 64), torch.float16))
         else:
-            use_uva = self.use_cuda_uva_for_warm
+            # In Profile N (`is_nested`), ALL Hi-2.5b planes stay in fast HBM (`uva=False`) while ONLY Lo-2.0b
+            # refinement planes (`0.75 MiB`/expert) live in pinned host UVA (`uva=self.use_cuda_uva_for_warm`)!
+            hi_uva = self.use_cuda_uva_for_warm and (not is_nested)
+            lo_uva = self.use_cuda_uva_for_warm
             self.cuda_bank = Cuda2Plus2LayerBank(
                 tier_map=torch.as_tensor(tmap_np, device=dev, dtype=torch.int32),
                 hot_w13=_th_stk(hot_items, 0, (2 * n, k // 8), torch.int32),
@@ -213,16 +226,19 @@ class TieredMoELayer:
                 hot_w2=_th_stk(hot_items, 3, (k, n // 8), torch.int32),
                 hot_s2=_th_stk(hot_items, 4, (k, n // 64), torch.float16),
                 hot_z2=_th_stk(hot_items, 5, (k, n // 64), torch.float16),
-                cold_w13=_th_stk(cold_items, 0, (2 * n, k // 16), torch.int32, uva=use_uva),
-                cold_s13=_th_stk(cold_items, 1, (2 * n, k // 64), torch.float16, uva=use_uva),
-                cold_z13=_th_stk(cold_items, 2, (2 * n, k // 64), torch.float16, uva=use_uva),
-                cold_w2=_th_stk(cold_items, 3, (k, n // 16), torch.int32, uva=use_uva),
-                cold_s2=_th_stk(cold_items, 4, (k, n // 64), torch.float16, uva=use_uva),
-                cold_z2=_th_stk(cold_items, 5, (k, n // 64), torch.float16, uva=use_uva),
+                cold_w13=_th_stk(cold_items, 0, (2 * n, k // 16), torch.int32, uva=hi_uva),
+                cold_s13=_th_stk(cold_items, 1, (2 * n, k // 64), torch.float16, uva=hi_uva),
+                cold_z13=_th_stk(cold_items, 2, (2 * n, k // 64), torch.float16, uva=hi_uva),
+                cold_w2=_th_stk(cold_items, 3, (k, n // 16), torch.int32, uva=hi_uva),
+                cold_s2=_th_stk(cold_items, 4, (k, n // 64), torch.float16, uva=hi_uva),
+                cold_z2=_th_stk(cold_items, 5, (k, n // 64), torch.float16, uva=hi_uva),
                 hidden_dim=k,
                 inter_dim=n,
                 has_hot=bool(hot_items),
                 has_cold=bool(cold_items),
+                has_nested_lo=bool(lo_items),
+                cold_lo_w13=_th_stk(lo_items, 0, (2 * n, k // 16), torch.int32, uva=lo_uva) if lo_items else None,
+                cold_lo_w2=_th_stk(lo_items, 1, (k, n // 16), torch.int32, uva=lo_uva) if lo_items else None,
             )
         self.is_mode_a = bool(np.all(tmap_np != TIER_SSD_SENTINEL))
         self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)

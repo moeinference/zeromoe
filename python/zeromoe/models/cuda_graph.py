@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from typing import Any
 
 from zeromoe.blocks import GatedDeltaNetMixer, QwenSparseAttentionMixer, StandardGQAMixer
@@ -39,7 +40,7 @@ class CUDAGraphDecodeMixin:
     _cg_max_seq_len: int
     _cg_max_spec_m: int
     _cg_pool: Any
-    _cg_graphs: dict[tuple[int, bool, bool], tuple[Any, Any, Any, Any]]
+    _cg_graphs: dict[tuple[int, bool, int], tuple[Any, Any, Any, Any]]
 
     def enable_cuda_graph_decode(self, max_seq_len: int = 4096, max_spec_m: int = 12) -> bool:
         """Enable zero-sync Whole-Model `CUDAGraph` capture for `Mode A` (`M = 1..max_spec_m`, both 1-tok & spec)."""
@@ -65,23 +66,41 @@ class CUDAGraphDecodeMixin:
         self._cg_enabled = True
         self._cg_max_seq_len = int(max_seq_len)
         self._cg_max_spec_m = int(max_spec_m)
-        self._cg_pool = torch.cuda.graph_pool_handle()
-        self._cg_graphs.clear()
+        self._reset_cuda_graphs()
         return True
 
-    def _capture_cuda_graph(self, m_tok: int, is_spec: bool, is_rss: bool = False) -> tuple[Any, Any, Any, Any]:
+    def _reset_cuda_graphs(self) -> None:
+        """Safely release all captured `CUDAGraph` buffers outside stream capture and refresh the pool."""
+        self._cg_graphs.clear()
+        if hasattr(self, "_cg_dflash_caps"):
+            self._cg_dflash_caps.clear()
+        if hasattr(self, "_cg_tree_bufs"):
+            self._cg_tree_bufs.clear()
+        if hasattr(self, "_cg_gdn_commit_graphs"):
+            self._cg_gdn_commit_graphs.clear()
+        if hasattr(self, "_dflash_captured_layers"):
+            self._dflash_captured_layers = []
+        self._spec_verify_hidden = None
+        for blk in getattr(self, "blocks", ()):
+            if hasattr(blk.mixer, "set_tree_metadata"):
+                blk.mixer.set_tree_metadata(None)
+        gc.collect()
+        if HAS_TORCH and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            self._cg_pool = torch.cuda.graph_pool_handle()
+
+    def _capture_cuda_graph(self, m_tok: int, is_spec: bool, draft_kind: int = 0) -> tuple[Any, Any, Any, Any]:
         assert HAS_TORCH and self.device is not None
         saved_state = self.export_prefix_state(cursor_kv=True)  # type: ignore[attr-defined]
         saved_spec_hist_len = self._spec_hist_len
         dt = preferred_torch_dtype(self.device)
         in_h = torch.zeros((m_tok, self.hidden_dim), device=self.device, dtype=dt)
 
-        # ExpertFlow l -> l+1 zero-training lookahead prefetch:
-        # - For M=1 without SelectiveColdCache (or always for M>=2 speculative verification, where
-        #   MoE(l) takes ~1.0-1.5ms and fully overlaps PCIe DMA for SelectiveColdCache misses!).
+        # ExpertFlow l -> l+1 zero-training lookahead prefetch (`draft_kind == 0` = full verify only;
+        # `draft_kind in {1 (RSS), 2 (BitPlane-Hi)}` runs 100% in HBM with zero PCIe traffic!).
         use_pingpong_pf = (
             1 <= m_tok <= 12
-            and (not is_rss)
+            and (draft_kind == 0)
             and bool(self.blocks)
             and any(bool(getattr(b.moe, "use_cuda_uva_for_warm", False)) for b in self.blocks)
         )
@@ -182,6 +201,32 @@ class CUDAGraphDecodeMixin:
             out_h = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
             return logits, out_h
 
+        tree_bufs: dict[str, Any] | None = None
+        if is_spec and (draft_kind == 0) and m_tok >= 2:
+            # Single contiguous packed GPU buffer `[7 * m_tok]` + pinned CPU staging for 1-shot async H2D copy!
+            packed_dev = torch.zeros((7 * m_tok,), device=self.device, dtype=torch.int32)
+            t_parent = packed_dev[0:m_tok]
+            t_depth = packed_dev[m_tok : 2 * m_tok]
+            t_anc = packed_dev[2 * m_tok : 3 * m_tok]
+            t_conv = packed_dev[3 * m_tok : 7 * m_tok].view(m_tok, 4)
+            t_parent.copy_(torch.tensor([-1] + list(range(m_tok - 1)), dtype=torch.int32))
+            t_depth.copy_(torch.arange(m_tok, dtype=torch.int32))
+            t_anc.copy_(torch.tensor([(1 << (i + 1)) - 1 for i in range(m_tok)], dtype=torch.int32))
+            t_conv.copy_(torch.tensor([[i - 3 + k for k in range(4)] for i in range(m_tok)], dtype=torch.int32))
+            pinned_cpu = torch.zeros((7 * m_tok,), dtype=torch.int32).pin_memory()
+            tree_bufs = {
+                "packed_dev": packed_dev,
+                "pinned_cpu": pinned_cpu,
+                "parent_dev": t_parent,
+                "depth_dev": t_depth,
+                "anc_mask_dev": t_anc,
+                "conv_src_dev": t_conv,
+                "last_key": None,
+            }
+            for blk in self.blocks:
+                if hasattr(blk.mixer, "set_tree_metadata"):
+                    blk.mixer.set_tree_metadata(tree_bufs)
+
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
@@ -197,9 +242,22 @@ class CUDAGraphDecodeMixin:
             for blk in self.blocks:
                 blk.mixer.begin_speculative()
 
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, pool=self._cg_pool):
-            out_logits, out_hidden = _body()
+        gc.collect()
+        torch.cuda.synchronize()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self._cg_pool):
+                out_logits, out_hidden = _body()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+        if tree_bufs is not None:
+            for blk in self.blocks:
+                if hasattr(blk.mixer, "set_tree_metadata"):
+                    blk.mixer.set_tree_metadata(None)
 
         self.import_prefix_state(saved_state)  # type: ignore[attr-defined]
         self._spec_hist_len = saved_spec_hist_len
@@ -208,20 +266,32 @@ class CUDAGraphDecodeMixin:
                 blk.mixer.begin_speculative()
 
         entry = (g, in_h, out_logits, out_hidden)
-        self._cg_graphs[(m_tok, is_spec, is_rss)] = entry
+        self._cg_graphs[(m_tok, is_spec, draft_kind)] = entry
         if not hasattr(self, "_cg_dflash_caps"):
-            self._cg_dflash_caps: dict[tuple[int, bool, bool], list[Any]] = {}
-        self._cg_dflash_caps[(m_tok, is_spec, is_rss)] = cap_bufs
+            self._cg_dflash_caps: dict[tuple[int, bool, int], list[Any]] = {}
+        self._cg_dflash_caps[(m_tok, is_spec, draft_kind)] = cap_bufs
+        if not hasattr(self, "_cg_tree_bufs"):
+            self._cg_tree_bufs: dict[tuple[int, bool, int], dict[str, Any]] = {}
+        if tree_bufs is not None:
+            self._cg_tree_bufs[(m_tok, is_spec, draft_kind)] = tree_bufs
         return entry
 
-    def _try_replay_cuda_graph(self, ids_list: list[int]) -> tuple[Any, Any] | None:
+    def _try_replay_cuda_graph(self, ids_list: list[int], tree_plan: Any | None = None) -> tuple[Any, Any] | None:
         m_tok = len(ids_list)
         cur_seq = self.seq_len()  # type: ignore[attr-defined]
         if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= self._cg_max_seq_len):
             return None
         is_spec = self._spec_hist_len is not None
+        if (not is_spec) and m_tok > 1:
+            return None
         is_rss = bool(self.blocks and self.blocks[0].moe.router.draft_mask is not None)
-        if is_spec and not is_rss and m_tok > 1:
+        is_bp_hi = bool(
+            self.blocks
+            and self.blocks[0].moe.cuda_bank is not None
+            and self.blocks[0].moe.cuda_bank.skip_lo_plane
+        )
+        draft_kind = 1 if is_rss else (2 if is_bp_hi else 0)
+        if is_spec and draft_kind == 0 and m_tok > 1:
             m_bucket = next(
                 (b for b in (2, 3, 4, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
                 m_tok,
@@ -230,11 +300,36 @@ class CUDAGraphDecodeMixin:
                 m_bucket = m_tok
         else:
             m_bucket = m_tok
-        key = (m_bucket, is_spec, is_rss)
+        key = (m_bucket, is_spec, draft_kind)
         entry = self._cg_graphs.get(key)
         if entry is None:
-            entry = self._capture_cuda_graph(m_bucket, is_spec, is_rss)
+            entry = self._capture_cuda_graph(m_bucket, is_spec, draft_kind)
         g, in_h, out_logits, out_hidden = entry
+        tree_bufs = getattr(self, "_cg_tree_bufs", {}).get(key)
+        if tree_bufs is not None:
+            if tree_plan is not None:
+                p_list = list(tree_plan.parent_idx)
+                d_list = list(tree_plan.depth)
+                a_list = list(tree_plan.anc_mask)
+                c_list = [list(r) for r in tree_plan.conv_src]
+                while len(p_list) < m_bucket:
+                    ni = len(p_list)
+                    p_list.append(0)
+                    d_list.append(1)
+                    a_list.append(1 | (1 << ni))
+                    c_list.append([-2, -1, 0, ni])
+            else:
+                p_list = [-1] + list(range(m_bucket - 1))
+                d_list = list(range(m_bucket))
+                a_list = [(1 << (i + 1)) - 1 for i in range(m_bucket)]
+                c_list = [[i - 3 + k for k in range(4)] for i in range(m_bucket)]
+            topo_sig = tuple(p_list)
+            if tree_bufs.get("last_key") != topo_sig:
+                cpu_buf = tree_bufs["pinned_cpu"]
+                flat = p_list + d_list + a_list + [v for row in c_list for v in row]
+                cpu_buf.copy_(torch.tensor(flat, dtype=torch.int32))
+                tree_bufs["packed_dev"].copy_(cpu_buf, non_blocking=True)
+                tree_bufs["last_key"] = topo_sig
         run_ids = ids_list if m_bucket == m_tok else (ids_list + [ids_list[-1]] * (m_bucket - m_tok))
         h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
         in_h.copy_(h_in)

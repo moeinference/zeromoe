@@ -1,0 +1,41 @@
+{
+  "model": "OLMoE-1B-7B-0125-Instruct",
+  "slab": "/content/zmoe_cache/models/olmoe-1b-7b.zmoe",
+  "vram_profile_l_gib": 3.67,
+  "vram_profile_n_gib": 7.38,
+  "wikitext2_100k_ppl_L": {
+    "ppl": 11.7911,
+    "mean_nll": 2.467342,
+    "evaluated_tokens": 102300,
+    "seq_len": 1024,
+    "num_chunks": 100,
+    "eval_seconds": 15.49,
+    "eval_tok_per_sec": 6602.5
+  },
+  "wikitext2_100k_ppl_N": {
+    "ppl": 11.7916,
+    "mean_nll": 2.467388,
+    "evaluated_tokens": 102300,
+    "seq_len": 1024,
+    "num_chunks": 100,
+    "eval_seconds": 19.71,
+    "eval_tok_per_sec": 5191.4
+  },
+  "p4_routing_memoization": {
+    "span_tokens": 87,
+    "mean_token_jaccard_all_layers": 0.7641,
+    "mean_token_jaccard_shallow_half": 0.8137,
+    "mean_token_jaccard_deep_half": 0.7144,
+    "mean_window6_top4_union_recall": 0.5005
+  },
+  "decode_1tok_tok_s": 114.32,
+  "bitplane_hi_self_spec": {
+    "parity_vs_1tok": "128/128",
+    "tok_per_sec": 136.64,
+    "speedup_vs_1tok": 1.195,
+    "drafted": 104,
+    "accepted": 100,
+    "acceptance_rate": 0.9615,
+    "tpv": 4.704
+  }
+}

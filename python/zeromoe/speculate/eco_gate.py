@@ -9,13 +9,13 @@ from dataclasses import dataclass, field
 _DEFAULT_COST_CURVES: dict[str, dict[int, float]] = {
     "mix_hbm": {
         1: 1.00,
-        2: 1.25,
-        3: 1.40,
-        4: 1.55,
-        6: 1.85,
-        8: 2.15,
-        12: 2.65,
-        16: 3.15,
+        2: 1.45,
+        3: 1.75,
+        4: 2.00,
+        6: 2.36,
+        8: 2.74,
+        12: 3.55,
+        16: 4.35,
     },
     "hbm_device": {
         1: 1.00,

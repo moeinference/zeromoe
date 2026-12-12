@@ -25,15 +25,18 @@ from zeromoe.models import HybridMoEModel, resolve_model_spec
 from zeromoe.runtime.expert_pool import TieredExpertPool
 from zeromoe.speculate import (
     CascadedSpecEngine,
+    ExpertTreeBuilder,
     MoESpecEngine,
     ResidentSubnetSpecEngine,
     RooflineSurvivalPolicy,
+    RoutingMemoTable,
 )
 
-__version__ = "0.5.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "CascadedSpecEngine",
+    "ExpertTreeBuilder",
     "HybridMoEModel",
     "HybridStateCache",
     "MoESpecEngine",
@@ -45,6 +48,7 @@ __all__ = [
     "PySuffixAutomaton",
     "ResidentSubnetSpecEngine",
     "RooflineSurvivalPolicy",
+    "RoutingMemoTable",
     "TieredExpertPool",
     "ZMoeManifest",
     "__version__",

@@ -24,7 +24,16 @@ from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.speculate.dflash_runner import DFlashRunner
 from zeromoe.speculate.eco_gate import EcoTruncationGate
+from zeromoe.speculate.expert_tree import (
+    ExpertTreeBuilder,
+    Layer0ExpertOracle,
+    SpecTreePlan,
+    default_tier_costs,
+    make_linear_tree_plan,
+    verify_tree_greedy,
+)
 from zeromoe.speculate.mtp_dflash import NativeMTPRunner, StaircaseConfidenceGate
+from zeromoe.speculate.routing_memo import RoutingMemoTable
 
 if HAS_MLX:
     import mlx.core as mx
@@ -64,14 +73,15 @@ def derive_roofline_survival_policy(model: HybridMoEModel) -> RooflineSurvivalPo
         )
 
     is_1step_mtp = model.mtp_weights is not None and model.mtp_weights.kind == "qwen3_next"
+    is_nested = getattr(model, "is_nested_4bit", False)
     is_pcie_uva = model.backend == "torch" and any(
         bool(getattr(b.moe, "use_cuda_uva_for_warm", False)) for b in model.blocks
     )
     if is_pcie_uva:
         total_e = max(1, model.manifest.num_experts)
         hot_ratio = model.pool.hot_cap / float(total_e)
-        # Only enable RSS fallback when no native MTP is present and HBM resident subnet covers >= 35%
-        rss_k = (4 if hot_ratio >= 0.35 else 0) if model.mtp_weights is None else 0
+        # In Profile N (`is_nested`), ALL 256 experts' Hi-2.5b planes live in HBM (`0` dropped experts, `0` PCIe)!
+        rss_k = (4 if (is_nested or hot_ratio >= 0.35) else 0) if model.mtp_weights is None else 0
         return RooflineSurvivalPolicy(
             regime="pcie_uva",
             max_sa_draft=11,
@@ -92,7 +102,7 @@ def derive_roofline_survival_policy(model: HybridMoEModel) -> RooflineSurvivalPo
         max_sa_draft=11,
         sa_min_match_len=6,
         max_mtp_draft=2 if is_1step_mtp else 4,
-        max_rss_draft=0,
+        max_rss_draft=4 if (is_nested and model.mtp_weights is None) else 0,
         confidence_gate=(
             StaircaseConfidenceGate(base_threshold=0.38, step_slope=0.22, max_threshold=0.88)
             if is_1step_mtp
@@ -119,6 +129,9 @@ class SpecGenerationResult:
     rss_drafted: int = 0
     rss_accepted: int = 0
     spec_regime: str = "hbm_device"
+    tree_branches: int = 0
+    tree_rescues: int = 0
+    memo_hits: int = 0
 
 
 class MoESpecEngine:
@@ -140,6 +153,11 @@ class MoESpecEngine:
         external_drafter: Callable[[Any, int, list[int], int], list[int]] | None = None,
         confidence_gate: StaircaseConfidenceGate | None = None,
         eco_gate: EcoTruncationGate | None = None,
+        tree_mode: str = "expert",
+        rss_draft_mode: str = "drop",
+        force_rss_only: bool = False,
+        enable_ssd_prefetch: bool = True,
+        enable_routing_memo: bool | None = None,
     ) -> None:
         self.model = model
         self.survival_policy = derive_roofline_survival_policy(model)
@@ -191,6 +209,26 @@ class MoESpecEngine:
         if enable_native_mtp and self.dflash_runner is None and model.mtp_weights is not None:
             eff_gate = confidence_gate if confidence_gate is not None else self.survival_policy.confidence_gate
             self.mtp_runner = NativeMTPRunner(model, gate=eff_gate)
+        self.tree_mode: str = str(tree_mode).strip().lower()
+        self.tree_builder: ExpertTreeBuilder | None = None
+        if self.tree_mode in ("expert", "prob") and (self.dflash_runner is not None or self.mtp_runner is not None):
+            oracle = Layer0ExpertOracle(
+                model,
+                tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
+            )
+            self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
+        self.rss_draft_mode: str = rss_draft_mode
+        self.force_rss_only: bool = bool(force_rss_only)
+        self.enable_ssd_prefetch: bool = bool(enable_ssd_prefetch)
+        has_gdn = any("GatedDeltaNet" in type(b.mixer).__name__ for b in model.blocks)
+        eff_memo = (not has_gdn) if enable_routing_memo is None else bool(enable_routing_memo)
+        use_memo = bool(
+            eff_memo
+            and (self.survival_policy.regime in ("pcie_uva", "nvme_ssd") or getattr(model, "is_nested_4bit", False))
+        )
+        self.routing_memo: RoutingMemoTable | None = (
+            RoutingMemoTable(len(model.blocks)) if use_memo and model.blocks else None
+        )
         self._res_masks: list[Any] | None = None
 
     def _select_token(
@@ -227,30 +265,6 @@ class MoESpecEngine:
         probs = torch.softmax(lf / float(temperature), dim=-1)
         return int(torch.multinomial(probs, num_samples=1).item())
 
-    def _batch_greedy_argmax(
-        self,
-        logits_2d: Any,
-        *,
-        allowed_token_ids: list[int] | None = None,
-    ) -> list[int]:
-        if self.model.backend == "mlx":
-            lf = logits_2d.astype(mx.float32)
-            if allowed_token_ids is not None:
-                mask = np.full((1, self.model.vocab_size), -1e9, dtype=np.float32)
-                mask[0, allowed_token_ids] = 0.0
-                lf = lf + mx.array(mask)
-            ids = mx.argmax(lf, axis=-1)
-            mx.eval(ids)
-            return np.array(ids, dtype=np.int32).tolist()
-
-        lf = logits_2d.to(torch.float32)
-        if allowed_token_ids is not None:
-            masked = torch.full_like(lf, -1e9)
-            idx = torch.tensor(allowed_token_ids, device=lf.device, dtype=torch.int64)
-            masked[:, idx] = lf[:, idx]
-            lf = masked
-        return torch.argmax(lf, dim=-1).detach().cpu().tolist()
-
     def _draft_rss_resident(
         self,
         cur_tok: int,
@@ -262,13 +276,13 @@ class MoESpecEngine:
         """Draft up to `k_budget` tokens using ONLY fast-tier resident experts (`0` PCIe UVA / `0` NVMe reads)."""
         if self._res_masks is None:
             self._res_masks = self.model.resident_masks()
-        use_oracle_ssd = not self.model.is_mode_a
+        use_oracle_ssd = (not self.model.is_mode_a) and self.enable_ssd_prefetch
         use_cold_dma = self.model.has_selective_cold_cache
         if use_cold_dma:
             self.model.begin_cold_prefetch_window()
 
-        self.model.begin_speculative()
-        self.model.set_draft_resident(self._res_masks, "drop")
+        self.model.begin_speculative(save_base_state=True)
+        self.model.set_draft_resident(self._res_masks, self.rss_draft_mode)
         traces = self.model.set_router_record(use_oracle_ssd)
         draft_tokens: list[int] = []
         d_tok = cur_tok
@@ -296,6 +310,31 @@ class MoESpecEngine:
             if use_oracle_ssd:
                 self.model.set_router_record(False)
             self.model.set_draft_resident(None)
+            self.model.commit_speculative(0, len(draft_tokens))
+        return draft_tokens
+
+    def _draft_bitplane_hi(
+        self,
+        cur_tok: int,
+        k_budget: int,
+        *,
+        eos_token_ids: set[int] | None,
+        allowed_token_ids: list[int] | None,
+    ) -> list[int]:
+        """Nested `2+2` (`Profile N`) Self-Speculation: draft on HBM `Hi-2.5b` (`0` PCIe, `0` dropped experts)."""
+        self.model.begin_speculative(save_base_state=True)
+        self.model.set_draft_bitplane_hi(True)
+        draft_tokens: list[int] = []
+        d_tok = cur_tok
+        try:
+            for _ in range(k_budget):
+                lgd, _ = self.model.forward_with_hidden([d_tok], enable_nvme_lookahead=False)
+                d_tok = self._select_token(lgd[0], temperature=0.0, allowed_token_ids=allowed_token_ids)
+                draft_tokens.append(d_tok)
+                if eos_token_ids and d_tok in eos_token_ids:
+                    break
+        finally:
+            self.model.set_draft_bitplane_hi(False)
             self.model.commit_speculative(0, len(draft_tokens))
         return draft_tokens
 
@@ -330,14 +369,23 @@ class MoESpecEngine:
             self.mtp_runner.prepare_prompt(prompt_tokens)
 
         t0 = time.perf_counter()
-        if use_radix_cache:
-            last_logits, last_hidden, matched_len = self.state_cache.prefill(self.model, prompt_tokens)
-        else:
-            self.model.reset_cache()
-            logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
-            last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
-            if self.dflash_runner is not None:
-                self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
+        rec_memo = self.routing_memo is not None and len(prompt_tokens) >= 2
+        pf_traces = self.model.set_router_record(True) if rec_memo else []
+        try:
+            if use_radix_cache:
+                last_logits, last_hidden, matched_len = self.state_cache.prefill(self.model, prompt_tokens)
+            else:
+                self.model.reset_cache()
+                logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
+                last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
+                if self.dflash_runner is not None:
+                    self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
+            if rec_memo and self.routing_memo is not None and matched_len < len(prompt_tokens):
+                prev_p = int(prompt_tokens[matched_len - 1]) if matched_len > 0 else -1
+                self.routing_memo.record_trace_sequence(prev_p, prompt_tokens[matched_len:], pf_traces)
+        finally:
+            if rec_memo:
+                self.model.set_router_record(False)
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         # On MLX Mode B unified memory, slice-updating 48 warm banks per prompt triggers Copy-on-Write buffer growth;
         # rely on offline Zipf calibration / explicit warm_session_experts() calls instead of per-prompt churn.
@@ -373,15 +421,19 @@ class MoESpecEngine:
         mtp_accepted = 0
         rss_drafted = 0
         rss_accepted = 0
+        tree_branches = 0
+        tree_rescues = 0
+        memo_hits = 0
         # Online Roofline Survival EWMA: dynamically throttles neural draft depth if acceptance collapses
         neural_accept_ema = 0.70
-        pending_df_caps: tuple[list[Any], int] | None = None
+        pending_df_caps: tuple[list[Any], int, list[int] | None] | None = None
 
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
             k_budget = min(eff_max_draft, rem - 1) if rem > 1 else 0
 
             draft_tokens: list[int] = []
+            active_tree: SpecTreePlan | None = None
             draft_src = "none"
 
             if k_budget > 0:
@@ -415,133 +467,212 @@ class MoESpecEngine:
                         mtp_drafted += len(draft_tokens)
                 elif not draft_tokens and self.dflash_runner is not None:
                     df_cap_k = min(k_budget, 11) if self._use_mix_curve else min(k_budget, 7)
-                    if pending_df_caps is not None:
-                        p_caps, p_nv = pending_df_caps
-                        pending_df_caps = None
-                        df_toks, df_probs = self.dflash_runner.step_and_draft(p_caps, p_nv, cur_tok, max_k=df_cap_k)
-                    else:
-                        df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=df_cap_k)
                     cg_buckets = (
                         ((4, 6, 8, 12) if self._use_mix_curve else (4, 6, 8))
                         if getattr(self.model, "_cg_enabled", False)
                         else None
                     )
-                    k_opt = self.eco_gate.select_draft_len(
-                        df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets
-                    )
-                    if k_opt > 0:
-                        draft_tokens = df_toks[:k_opt]
-                        draft_src = "mtp"
-                        mtp_drafted += len(draft_tokens)
+                    if self.tree_builder is not None and temperature <= 1e-6:
+                        if pending_df_caps is not None:
+                            p_caps, p_nv, p_path = pending_df_caps
+                            pending_df_caps = None
+                            df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
+                                p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=4, path_indices=p_path
+                            )
+                        else:
+                            df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
+                                cur_tok, max_k=df_cap_k, top_b=4
+                            )
+                        active_tree = self.tree_builder.build_optimal_for_buckets(
+                            cur_tok,
+                            df_toks_2d,
+                            df_probs_2d,
+                            eco_gate=self.eco_gate,
+                            max_k=df_cap_k,
+                            allowed_m_buckets=cg_buckets,
+                        )
+                        if active_tree is not None:
+                            draft_src = "mtp"
+                            mtp_drafted += max(0, active_tree.num_nodes - 1)
+                    else:
+                        if pending_df_caps is not None:
+                            p_caps, p_nv, p_path = pending_df_caps
+                            pending_df_caps = None
+                            if p_path is not None:
+                                df_t2, df_p2 = self.dflash_runner.step_and_draft_topk(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=1, path_indices=p_path
+                                )
+                                df_toks, df_probs = [r[0] for r in df_t2], [r[0] for r in df_p2]
+                            else:
+                                df_toks, df_probs = self.dflash_runner.step_and_draft(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k
+                                )
+                        else:
+                            df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=df_cap_k)
+                        k_opt = self.eco_gate.select_draft_len(
+                            df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets
+                        )
+                        if k_opt > 0:
+                            draft_tokens = df_toks[:k_opt]
+                            draft_src = "mtp"
+                            mtp_drafted += len(draft_tokens)
                 elif not draft_tokens and self.mtp_runner is not None:
                     raw_mtp_k = min(k_budget, self.max_mtp_draft_tokens)
                     mtp_k = max(1, int(round(raw_mtp_k * neural_scale))) if raw_mtp_k > 0 else 0
                     if mtp_k > 0:
-                        draft_tokens = self.mtp_runner.draft(cur_hidden, cur_tok, max_k=mtp_k)
-                        draft_src = "mtp"
-                        mtp_drafted += len(draft_tokens)
-                # Stage 3: Resident-Subnet Self-Speculation (`RSS`) fallback on offloaded PCIe UVA / NVMe SSD models
+                        if self.tree_builder is not None and temperature <= 1e-6:
+                            mtp_t2, mtp_p2 = self.mtp_runner.draft_topk(cur_hidden, cur_tok, max_k=mtp_k, top_b=4)
+                            if mtp_t2 and (
+                                self.mtp_runner.gate.accepts(mtp_p2[0][0], 0) or sum(mtp_p2[0][:3]) >= 0.65
+                            ):
+                                active_tree = self.tree_builder.build(
+                                    cur_tok, mtp_t2, mtp_p2, target_m=min(k_budget + 1, mtp_k + 2)
+                                )
+                                draft_src = "mtp"
+                                mtp_drafted += max(0, active_tree.num_nodes - 1)
+                        else:
+                            draft_tokens = self.mtp_runner.draft(cur_hidden, cur_tok, max_k=mtp_k)
+                            draft_src = "mtp"
+                            mtp_drafted += len(draft_tokens)
+                # Stage 3: Nested `2+2` BitPlane-Hi Self-Speculation (`Profile N`) or Resident-Subnet (`RSS`)
                 elif (
                     not draft_tokens
                     and self.enable_rss_fallback
                     and self.max_rss_draft_tokens > 0
-                    and regime in ("pcie_uva", "nvme_ssd")
+                    and (
+                        self.force_rss_only
+                        or getattr(self.model, "is_nested_4bit", False)
+                        or regime in ("pcie_uva", "nvme_ssd")
+                    )
                 ):
                     raw_rss_k = min(k_budget, self.max_rss_draft_tokens)
                     rss_k = max(1, int(round(raw_rss_k * neural_scale))) if raw_rss_k > 0 else 0
                     if rss_k > 0:
-                        draft_tokens = self._draft_rss_resident(
-                            cur_tok,
-                            rss_k,
-                            eos_token_ids=eos_token_ids,
-                            allowed_token_ids=allowed_token_ids,
-                        )
+                        if getattr(self.model, "is_nested_4bit", False) and not self.force_rss_only:
+                            draft_tokens = self._draft_bitplane_hi(
+                                cur_tok,
+                                rss_k,
+                                eos_token_ids=eos_token_ids,
+                                allowed_token_ids=allowed_token_ids,
+                            )
+                        else:
+                            draft_tokens = self._draft_rss_resident(
+                                cur_tok,
+                                rss_k,
+                                eos_token_ids=eos_token_ids,
+                                allowed_token_ids=allowed_token_ids,
+                            )
                         draft_src = "rss"
                         rss_drafted += len(draft_tokens)
 
             if self.dflash_runner is not None and pending_df_caps is not None:
-                p_caps, p_nv = pending_df_caps
+                p_caps, p_nv, p_path = pending_df_caps
                 pending_df_caps = None
+                if p_path is not None and p_path != list(range(len(p_path))):
+                    if self.model.backend == "mlx":
+                        idx_m = mx.array(p_path, dtype=mx.int32)
+                        p_caps = [t[idx_m] for t in p_caps]
+                    else:
+                        idx_t = torch.tensor(p_path, device=p_caps[0].device, dtype=torch.int64)
+                        p_caps = [t.index_select(0, idx_t) for t in p_caps]
+                    p_nv = len(p_path)
                 self.dflash_runner.ingest_target_features(p_caps, n_valid=p_nv)
 
+            if active_tree is None and draft_tokens:
+                active_tree = make_linear_tree_plan([cur_tok, *draft_tokens])
+
             verify_steps += 1
-            if not draft_tokens:
+            if active_tree is not None:
+                n_draft_cand = max(1, active_tree.num_nodes - 1)
+                if self.routing_memo is not None and self.routing_memo.size > 0 and draft_src == "sa":
+                    prev_ctx_tok = int(full_seq[-2]) if len(full_seq) >= 2 else -1
+                    memo_cold, _mq, mh = self.routing_memo.lookup_tree_cold_experts(
+                        prev_ctx_tok, active_tree, self.model.pool.tier_map
+                    )
+                    memo_hits += mh
+                    if memo_cold:
+                        if self.model.has_selective_cold_cache:
+                            self.model.prefetch_cold_experts_by_layer(memo_cold)
+                        elif not self.model.is_mode_a and self.enable_ssd_prefetch:
+                            if 0 in memo_cold and self.model.pool.direct_prefetcher is not None:
+                                self.model.pool.submit_direct_prefetch(0, memo_cold[0])
+                            for l_m in range(min(4, len(self.model.blocks))):
+                                if l_m in memo_cold:
+                                    self.model.pool.prefetch_layer_hints(l_m, memo_cold[l_m])
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
-                logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok])
-                if self.dflash_runner is not None:
-                    pending_df_caps = (self.model._dflash_captured_layers, 1)
-                if self.model.has_selective_cold_cache:
+                self.model.begin_speculative(save_base_state=False)
+                v_logits, v_hidden = self.model.forward_with_hidden(active_tree.tokens, tree_plan=active_tree)
+                if self.model.has_selective_cold_cache and draft_src != "rss":
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
-                next_tok = self._select_token(
-                    logits_1[0],
-                    temperature=temperature,
+                acc_path, raw_emitted = verify_tree_greedy(
+                    active_tree,
+                    v_logits,
+                    backend=self.model.backend,
                     allowed_token_ids=allowed_token_ids,
                 )
-                generated.append(next_tok)
-                full_seq.append(next_tok)
-                sa.extend_tokens([next_tok])
-                if on_tokens is not None:
-                    on_tokens([next_tok])
-                cur_tok = next_tok
-                cur_hidden = hidden_1[-1:]
-                if eos_token_ids and next_tok in eos_token_ids:
+                hit_eos = False
+                emitted_tree: list[int] = []
+                for tok_v in raw_emitted:
+                    if len(generated) + len(emitted_tree) >= max_new_tokens:
+                        break
+                    emitted_tree.append(tok_v)
+                    if eos_token_ids and tok_v in eos_token_ids:
+                        hit_eos = True
+                        break
+                n_emit = max(1, len(emitted_tree))
+                commit_path = acc_path[:n_emit]
+                n_acc_draft = max(0, len(commit_path) - 1)
+                if not active_tree.is_linear:
+                    tree_branches += sum(max(0, len(ch) - 1) for ch in active_tree.children)
+                if any(
+                    active_tree.children[active_tree.parent_idx[nd]][0] != nd
+                    for nd in commit_path[1:]
+                ):
+                    tree_rescues += 1
+                self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
+                if self.dflash_runner is not None:
+                    pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
+                if draft_src == "sa":
+                    sa_accepted += n_acc_draft
+                elif draft_src == "rss":
+                    rss_accepted += n_acc_draft
+                    neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
+                else:
+                    mtp_accepted += n_acc_draft
+                    neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
+                generated.extend(emitted_tree)
+                full_seq.extend(emitted_tree)
+                sa.extend_tokens(emitted_tree)
+                if on_tokens is not None and emitted_tree:
+                    on_tokens(emitted_tree)
+                cur_tok = emitted_tree[-1]
+                win_node = commit_path[-1]
+                cur_hidden = v_hidden[win_node : win_node + 1]
+                if hit_eos:
                     break
                 continue
 
-            k_len = len(draft_tokens)
-            verify_window = [cur_tok, *draft_tokens]
             if self.model.has_selective_cold_cache:
                 self.model.sync_cold_prefetch()
-            self.model.begin_speculative(save_base_state=False)
-            v_logits, v_hidden = self.model.forward_with_hidden(verify_window)
-            if self.model.has_selective_cold_cache and draft_src != "rss":
-                self.model.maybe_warm_selective_cold_cache(verify_steps)
-            target_preds = self._batch_greedy_argmax(v_logits, allowed_token_ids=allowed_token_ids)
-
-            n_acc = 0
-            hit_eos = False
-            emitted: list[int] = []
-            for i in range(k_len):
-                gt_tok = int(target_preds[i])
-                if int(draft_tokens[i]) == gt_tok:
-                    n_acc += 1
-                    emitted.append(gt_tok)
-                    if eos_token_ids and gt_tok in eos_token_ids:
-                        hit_eos = True
-                        break
-                else:
-                    break
-
-            if not hit_eos and (len(generated) + len(emitted)) < max_new_tokens:
-                bonus_tok = int(target_preds[n_acc])
-                emitted.append(bonus_tok)
-                if eos_token_ids and bonus_tok in eos_token_ids:
-                    hit_eos = True
-
-            self.model.commit_speculative(n_accepted=1 + n_acc, total_verified=1 + k_len)
+            logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok])
             if self.dflash_runner is not None:
-                pending_df_caps = (self.model._dflash_captured_layers, 1 + n_acc)
-
-            if draft_src == "sa":
-                sa_accepted += n_acc
-            elif draft_src == "mtp":
-                mtp_accepted += n_acc
-                neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc / float(max(1, k_len)))
-            elif draft_src == "rss":
-                rss_accepted += n_acc
-                neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc / float(max(1, k_len)))
-
-            generated.extend(emitted)
-            full_seq.extend(emitted)
-            sa.extend_tokens(emitted)
-            if on_tokens is not None and emitted:
-                on_tokens(emitted)
-
-            cur_tok = emitted[-1]
-            cur_hidden = v_hidden[n_acc : n_acc + 1]
-
-            if hit_eos:
+                pending_df_caps = (self.model._dflash_captured_layers, 1, None)
+            if self.model.has_selective_cold_cache:
+                self.model.maybe_warm_selective_cold_cache(verify_steps)
+            next_tok = self._select_token(
+                logits_1[0],
+                temperature=temperature,
+                allowed_token_ids=allowed_token_ids,
+            )
+            generated.append(next_tok)
+            full_seq.append(next_tok)
+            sa.extend_tokens([next_tok])
+            if on_tokens is not None:
+                on_tokens([next_tok])
+            cur_tok = next_tok
+            cur_hidden = hidden_1[-1:]
+            if eos_token_ids and next_tok in eos_token_ids:
                 break
 
         decode_ms = max(1e-3, (time.perf_counter() - t_dec0) * 1000.0)
@@ -564,4 +695,86 @@ class MoESpecEngine:
             rss_drafted=rss_drafted,
             rss_accepted=rss_accepted,
             spec_regime=regime,
+            tree_branches=tree_branches,
+            tree_rescues=tree_rescues,
+            memo_hits=memo_hits,
+        )
+
+
+CascadedSpecEngine = MoESpecEngine
+
+
+@dataclass
+class RSSGenerationResult:
+    output_tokens: list[int]
+    prefill_ms: float
+    decode_ms: float
+    tok_per_sec: float
+    verify_steps: int
+    drafted: int
+    accepted: int
+    mean_tokens_per_verify: float
+    draft_ms_total: float = 0.0
+    verify_ms_total: float = 0.0
+
+
+class ResidentSubnetSpecEngine:
+    """Standalone Resident-Subnet Self-Speculation facade delegating directly to unified `MoESpecEngine`."""
+
+    def __init__(
+        self,
+        model: HybridMoEModel,
+        *,
+        draft_k: int = 5,
+        draft_mode: str = "drop",
+        enable_ssd_prefetch: bool = True,
+    ) -> None:
+        self.model = model
+        self.draft_k = max(1, min(11, int(draft_k)))
+        self.draft_mode = draft_mode
+        self.enable_ssd_prefetch = enable_ssd_prefetch
+        self._engine = MoESpecEngine(
+            model,
+            max_draft_tokens=self.draft_k,
+            max_rss_draft_tokens=self.draft_k,
+            enable_suffix_automaton=False,
+            enable_dflash=False,
+            enable_native_mtp=False,
+            enable_rss_fallback=True,
+            adaptive_survival_gate=False,
+            tree_mode="off",
+            rss_draft_mode=self.draft_mode,
+            force_rss_only=True,
+            enable_ssd_prefetch=self.enable_ssd_prefetch,
+        )
+
+    def refresh_resident_masks(self) -> None:
+        self._engine._res_masks = self.model.resident_masks()
+
+    def generate(
+        self,
+        prompt_tokens: list[int],
+        *,
+        max_new_tokens: int = 128,
+        eos_token_ids: set[int] | None = None,
+    ) -> RSSGenerationResult:
+        if max_new_tokens <= 0:
+            return RSSGenerationResult([], 0.0, 0.0, 0.0, 0, 0, 0, 0.0)
+        self.model.set_draft_resident(None)
+        res = self._engine.generate(
+            prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            eos_token_ids=eos_token_ids,
+            use_radix_cache=False,
+        )
+        return RSSGenerationResult(
+            output_tokens=res.output_tokens,
+            prefill_ms=res.prefill_ms,
+            decode_ms=res.decode_ms,
+            tok_per_sec=res.tok_per_sec,
+            verify_steps=res.verify_steps,
+            drafted=res.rss_drafted,
+            accepted=res.rss_accepted,
+            mean_tokens_per_verify=res.mean_tokens_per_verify,
         )

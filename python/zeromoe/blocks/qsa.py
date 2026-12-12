@@ -180,6 +180,18 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
         else:
             self._idx_k_cache = None
 
+    def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
+        base = self._spec_start_len
+        n_acc = len(accepted_path)
+        if base is not None and self._idx_k_cache is not None and n_acc > 0 and accepted_path != list(range(n_acc)):
+            if self.backend == "mlx":
+                idx_mx = mx.array([base + int(p) for p in accepted_path], dtype=mx.int32)
+                self._idx_k_cache[base : base + n_acc] = self._idx_k_cache[idx_mx]
+            else:
+                idx_th = torch.tensor([base + int(p) for p in accepted_path], device=self.device, dtype=torch.int64)
+                self._idx_k_cache[base : base + n_acc].copy_(self._idx_k_cache.index_select(0, idx_th).clone())
+        super().commit_speculative_tree(accepted_path, total_verified)
+
     def forward(self, x: Any) -> Any:
         t_len = int(x.shape[0])
         sparse_budget = self.max_selected_blocks * self.block_size + self.local_tail_tokens
@@ -283,13 +295,13 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
             pos = mx.arange(start, start + t_len, dtype=mx.int32)
             q = _apply_rope_1d_mlx(q, pos, self.head_dim, self.rope_theta, self.rotary_dim)
             k = _apply_rope_1d_mlx(k, pos, self.head_dim, self.rope_theta, self.rotary_dim)
-            k_all, v_all, _ = self._append_kv_mlx(k, v)
+            k_b_new = mx.transpose(k, (1, 0, 2))[None, ...]
+            v_b_new = mx.transpose(v, (1, 0, 2))[None, ...]
+            k_b_all, v_b_all, _ = self._append_kv_mlx(k_b_new, v_b_new)
 
-            k_sel = k_all[sel_idx]
-            v_sel = v_all[sel_idx]
             q_b = mx.transpose(q, (1, 0, 2))[None, ...]
-            k_b = mx.transpose(k_sel, (1, 0, 2))[None, ...]
-            v_b = mx.transpose(v_sel, (1, 0, 2))[None, ...]
+            k_b = mx.take(k_b_all, sel_idx, axis=2)
+            v_b = mx.take(v_b_all, sel_idx, axis=2)
             valid = sel_idx[None, :] <= pos[:, None]
             mask = mx.where(valid, mx.array(0.0, dtype=q.dtype), mx.array(-1e4, dtype=q.dtype))
             attn = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale, mask=mask[None, None])

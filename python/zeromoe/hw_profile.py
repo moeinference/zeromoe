@@ -94,6 +94,13 @@ def measure_nvme_bandwidth_gb_s(probe_dir: str | Path | None = None, probe_mb: i
     payload = os.urandom(record_bytes)
     try:
         with tmp_file.open("wb") as f:
+            if platform.system() == "Darwin":
+                try:
+                    import fcntl
+
+                    fcntl.fcntl(f.fileno(), 48, 1)  # F_NOCACHE on write so XNU UBC does not cache probe blocks
+                except Exception:
+                    pass
             for _ in range(num_blocks):
                 f.write(payload)
             f.flush()
@@ -177,6 +184,7 @@ def plan_tier_allocation(
     vram_budget_gb: float | None = None,
     kv_reserve_gb: float = 1.5,
     strict_int4: bool = False,
+    nested_4bit: bool = False,
     hi_only: bool = False,
     reclaimable_bytes: int | None = None,
     mix_hbm_hot_ratio: float | None = None,
@@ -226,12 +234,49 @@ def plan_tier_allocation(
     per_layer_vram = avail_vram_for_experts // max(1, num_layers)
     warm_unit_bytes = hot_4bit_expert_bytes if strict_int4 else warm_2bit_expert_bytes
 
-    if hw.is_unified_memory:
+    if nested_4bit and not hi_only:
+        # Nested 2+2 Exact-4bit (Profile N): keep ALL E experts' Hi-2.5b planes in fast device memory
+        # (`warm_2bit_expert_bytes` each), upgrade top Zipf experts to merged Hot-4b in device memory
+        # (default 25% when no explicit vram_budget_gb cap, else filling per_layer_vram), and place the
+        # remaining experts' Lo-2.0b planes (`0.75 MiB`/expert) in pinned host UVA / unified RAM!
+        if per_layer_vram >= num_experts * warm_2bit_expert_bytes:
+            extra_vram = per_layer_vram - num_experts * warm_2bit_expert_bytes
+            lo_upgrade_bytes = max(1, hot_4bit_expert_bytes - warm_2bit_expert_bytes)
+            max_hot = min(num_experts, extra_vram // lo_upgrade_bytes)
+            if mix_hbm_hot_ratio is not None:
+                target_hot = int(round(num_experts * max(0.0, min(1.0, float(mix_hbm_hot_ratio)))))
+                n_hot = min(max_hot, target_hot)
+            elif vram_budget_gb is not None and not hw.is_unified_memory:
+                n_hot = max_hot
+            else:
+                # Default 50% Hot-4b on discrete GPUs (~82% Zipf hit rate, ~6+ GiB VRAM saved for KV)
+                # and 25% on unified memory; ensures at least 1 cold nested slot even on tiny MoEs.
+                def_ratio = 0.25 if hw.is_unified_memory else 0.50
+                default_hot = min(max(1, int(round(num_experts * def_ratio))), max(0, num_experts - 1))
+                n_hot = min(max_hot, default_hot)
+            n_warm = num_experts - n_hot
+        else:
+            n_hot = 0
+            n_warm = min(num_experts, per_layer_vram // max(1, warm_2bit_expert_bytes))
+    elif hw.is_unified_memory:
         # On Apple Silicon Unified Memory, balance 4-bit Hot vs 2-bit Warm within `per_layer_vram`
         # so we maximize total resident experts first (avoiding SSD hits whenever 2-bit fits all E!)
         if hi_only:
             n_hot = 0
             n_warm = min(num_experts, per_layer_vram // max(1, warm_2bit_expert_bytes))
+        elif (
+            mix_hbm_hot_ratio is not None
+            and not strict_int4
+            and per_layer_vram >= num_experts * warm_2bit_expert_bytes
+        ):
+            r = max(0.0, min(1.0, float(mix_hbm_hot_ratio)))
+            max_hot = max(
+                0,
+                (per_layer_vram - num_experts * warm_2bit_expert_bytes)
+                // max(1, hot_4bit_expert_bytes - warm_2bit_expert_bytes),
+            )
+            n_hot = min(num_experts, max_hot, int(round(num_experts * r)))
+            n_warm = num_experts - n_hot
         elif per_layer_vram >= num_experts * hot_4bit_expert_bytes:
             n_hot = num_experts
             n_warm = 0
@@ -270,6 +315,19 @@ def plan_tier_allocation(
             )
             n_hot = min(num_experts, max_hot, int(round(num_experts * r)))
             n_warm = num_experts - n_hot
+        elif strict_int4:
+            if per_layer_vram >= num_experts * hot_4bit_expert_bytes:
+                n_hot = num_experts
+                n_warm = 0
+            elif per_layer_vram >= num_experts * warm_2bit_expert_bytes:
+                # Keep all E Hi-2.5b planes in HBM, upgrade max experts to Hot-4b in HBM, spill Lo-2.0b to UVA
+                extra_vram = per_layer_vram - num_experts * warm_2bit_expert_bytes
+                lo_upgrade = max(1, hot_4bit_expert_bytes - warm_2bit_expert_bytes)
+                n_hot = min(num_experts, extra_vram // lo_upgrade)
+                n_warm = num_experts - n_hot
+            else:
+                n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
+                n_warm = 0
         else:
             n_hot = min(num_experts, per_layer_vram // max(1, hot_4bit_expert_bytes))
             rem_vram = per_layer_vram - n_hot * hot_4bit_expert_bytes

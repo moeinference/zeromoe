@@ -1,0 +1,30 @@
+{
+  "device": "Apple M5 24GB (Cold NVMe SSD Mode B)",
+  "model": "Qwen3.8-Flash-Next (~200B, 48L x 512E top-10)",
+  "checkpoint_profile": "S (2.50 bits/weight Hi-only, experts_lo.bin = 0 B)",
+  "load_seconds": 22.68,
+  "mlx_active_memory_gib": 9.87,
+  "mlx_peak_memory_gib": 11.18,
+  "process_max_rss_gib": 5.91,
+  "warm_slots_per_layer": 27,
+  "hot_slots_per_layer": 0,
+  "parity_32tok": {
+    "off_vs_1tok": "32/32",
+    "expert_vs_1tok": "32/32",
+    "tok_s_1tok": 5.21,
+    "tok_s_off": 6.04
+  },
+  "multiturn_expert_tree": {
+    "turn1_prompt_tokens": 78,
+    "turn1_prefill_ms": 3105.2,
+    "turn1_decode_tok_s": 7.27,
+    "turn1_tpv": 3.917,
+    "turn2_prompt_tokens": 157,
+    "turn2_radix_matched_tokens": 64,
+    "turn2_prefill_ms": 3339.91,
+    "turn2_decode_tok_s": 5.73,
+    "turn2_tpv": 2.474,
+    "turn2_sa_accepted": 8,
+    "turn2_mtp_accepted": 20
+  }
+}

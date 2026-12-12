@@ -5,30 +5,51 @@ from __future__ import annotations
 from zeromoe.speculate.dflash_runner import DFlashRunner
 from zeromoe.speculate.eco_gate import EcoTruncationGate
 from zeromoe.speculate.engine import (
+    CascadedSpecEngine,
     MoESpecEngine,
+    ResidentSubnetSpecEngine,
     RooflineSurvivalPolicy,
+    RSSGenerationResult,
     SpecGenerationResult,
     derive_roofline_survival_policy,
 )
 from zeromoe.speculate.expert_budget import apply_expert_budget_torch, score_draft_overlap_torch
+from zeromoe.speculate.expert_tree import (
+    ExpertTreeBuilder,
+    Layer0ExpertOracle,
+    SpecTreePlan,
+    TierCostWeights,
+    compile_tree_metadata,
+    default_tier_costs,
+    make_linear_tree_plan,
+    verify_tree_greedy,
+)
 from zeromoe.speculate.mtp_dflash import FRVocabHead, NativeMTPRunner, StaircaseConfidenceGate
-from zeromoe.speculate.rss_engine import ResidentSubnetSpecEngine, RSSGenerationResult
-
-CascadedSpecEngine = MoESpecEngine
+from zeromoe.speculate.routing_memo import RoutingMemoTable, compute_routing_jaccard
 
 __all__ = [
     "CascadedSpecEngine",
     "DFlashRunner",
     "EcoTruncationGate",
+    "ExpertTreeBuilder",
     "FRVocabHead",
+    "Layer0ExpertOracle",
     "MoESpecEngine",
     "NativeMTPRunner",
     "RSSGenerationResult",
     "ResidentSubnetSpecEngine",
     "RooflineSurvivalPolicy",
+    "RoutingMemoTable",
     "SpecGenerationResult",
+    "SpecTreePlan",
     "StaircaseConfidenceGate",
+    "TierCostWeights",
     "apply_expert_budget_torch",
+    "compile_tree_metadata",
+    "compute_routing_jaccard",
+    "default_tier_costs",
     "derive_roofline_survival_policy",
+    "make_linear_tree_plan",
     "score_draft_overlap_torch",
+    "verify_tree_greedy",
 ]

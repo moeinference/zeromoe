@@ -53,8 +53,8 @@ class ColdPrefetchMixin:
             bank = blk.moe.cuda_bank
             if bank is not None and bank.enable_cold_cache(cap):
                 enabled_any = True
-                n_cold = int(bank.cold_w13.shape[0])
-                c_cap = int(bank.cache_w13.shape[0])
+                n_cold = int(bank.cold_lo_w13.shape[0] if bank.has_nested_lo else bank.cold_w13.shape[0])
+                c_cap = int(bank.cache_lo_w13.shape[0] if bank.has_nested_lo else bank.cache_w13.shape[0])
                 self._cold_cache_map_cpu.append(torch.full((n_cold,), -1, dtype=torch.int32, pin_memory=True))
                 self._cold_cache_owner.append([-1] * c_cap)
                 self._cold_cache_tick.append([0] * c_cap)
@@ -91,29 +91,31 @@ class ColdPrefetchMixin:
         self._cold_cache_step += 1
         self._cold_cache_win_start = self._cold_cache_step
 
-    def prefetch_predicted_cold_from_trace(self) -> int:
-        """Enqueue async PCIe bulk DMA copies on `_cold_prefetch_stream` for cold experts predicted by the draft."""
-        if not self._cold_cache_enabled or self._rss_trace_gpu is None:
+    def prefetch_cold_experts_by_layer(self, layer_to_eids: dict[int, list[int]]) -> int:
+        """Enqueue async PCIe bulk DMA copies on `_cold_prefetch_stream` for explicit per-layer expert lists."""
+        if not self._cold_cache_enabled or not layer_to_eids:
             return 0
-        trace_np = self._rss_trace_gpu.detach().cpu().numpy()
         self._cold_cache_step += 1
         cur_step = self._cold_cache_step
         win_start = self._cold_cache_win_start
         copied = 0
         stream = self._cold_prefetch_stream
+        stream.synchronize()
         with torch.cuda.stream(stream):
-            for l_idx, blk in enumerate(self.blocks):
+            for l_idx, eids in layer_to_eids.items():
+                if not (0 <= l_idx < len(self.blocks)):
+                    continue
                 cm_cpu = self._cold_cache_map_cpu[l_idx]
                 if cm_cpu is None:
                     continue
-                bank = blk.moe.cuda_bank
+                bank = self.blocks[l_idx].moe.cuda_bank
                 assert bank is not None
                 tmap = self.pool.tier_map[l_idx]
                 owners = self._cold_cache_owner[l_idx]
                 ticks = self._cold_cache_tick[l_idx]
                 c_cap = len(owners)
                 dirty = False
-                for eid in trace_np[l_idx]:
+                for eid in eids:
                     e = int(eid)
                     if e < 0 or e >= tmap.shape[0]:
                         continue
@@ -143,17 +145,30 @@ class ColdPrefetchMixin:
                     owners[best_s] = l_slot
                     ticks[best_s] = cur_step
                     cm_cpu[l_slot] = best_s
-                    bank.cache_w13[best_s].copy_(bank.cold_w13._zmoe_host[l_slot], non_blocking=True)
-                    bank.cache_s13[best_s].copy_(bank.cold_s13._zmoe_host[l_slot], non_blocking=True)
-                    bank.cache_z13[best_s].copy_(bank.cold_z13._zmoe_host[l_slot], non_blocking=True)
-                    bank.cache_w2[best_s].copy_(bank.cold_w2._zmoe_host[l_slot], non_blocking=True)
-                    bank.cache_s2[best_s].copy_(bank.cold_s2._zmoe_host[l_slot], non_blocking=True)
-                    bank.cache_z2[best_s].copy_(bank.cold_z2._zmoe_host[l_slot], non_blocking=True)
+                    if bank.has_nested_lo and bank.cache_lo_w13 is not None:
+                        bank.cache_lo_w13[best_s].copy_(bank.cold_lo_w13._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_lo_w2[best_s].copy_(bank.cold_lo_w2._zmoe_host[l_slot], non_blocking=True)
+                    else:
+                        bank.cache_w13[best_s].copy_(bank.cold_w13._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_s13[best_s].copy_(bank.cold_s13._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_z13[best_s].copy_(bank.cold_z13._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_w2[best_s].copy_(bank.cold_w2._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_s2[best_s].copy_(bank.cold_s2._zmoe_host[l_slot], non_blocking=True)
+                        bank.cache_z2[best_s].copy_(bank.cold_z2._zmoe_host[l_slot], non_blocking=True)
                     dirty = True
                     copied += 1
                 if dirty:
                     bank.cache_map.copy_(cm_cpu, non_blocking=True)
         return copied
+
+    def prefetch_predicted_cold_from_trace(self) -> int:
+        """Enqueue async PCIe bulk DMA copies on `_cold_prefetch_stream` for cold experts predicted by the draft."""
+        if not self._cold_cache_enabled or self._rss_trace_gpu is None:
+            return 0
+        trace_np = self._rss_trace_gpu.detach().cpu().numpy()
+        return self.prefetch_cold_experts_by_layer(
+            {l_idx: [int(x) for x in trace_np[l_idx]] for l_idx in range(len(self.blocks))}
+        )
 
     def maybe_warm_selective_cold_cache(self, step_idx: int) -> int:
         """Session-adaptive LRU warming of HBM `SelectiveColdCache` during 1-tok and NativeMTP decode."""

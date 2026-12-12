@@ -66,10 +66,13 @@ def render_top_frame(
     hw_info: dict[str, Any] | None = None,
 ) -> str:
     """Render a single zero-dependency ANSI frame for `zmoe top`."""
+    from zeromoe import __version__
+
     cols = max(68, min(110, width or shutil.get_terminal_size((88, 28)).columns))
     rule = f"{_GRAY}{'─' * cols}{_RESET}"
     lines: list[str] = [
-        f"{_ORANGE}{_BOLD}■ MoE Inference Lab{_RESET} {_WHITE}{_BOLD}ZeroMoE Top{_RESET}  {_DIM}({url}){_RESET}",
+        f"{_ORANGE}{_BOLD}■ MoE Inference Lab{_RESET} {_WHITE}{_BOLD}ZeroMoE v{__version__} Top{_RESET}  "
+        f"{_DIM}({url}){_RESET}",
         rule,
     ]
 
@@ -110,6 +113,7 @@ def render_top_frame(
 
     # Online live server telemetry
     mid = metrics.get("model_id", "unknown")
+    prof = metrics.get("profile", "M")
     mode = metrics.get("execution_mode", "-")
     regime = metrics.get("spec_regime", "-")
     backend = metrics.get("backend", "-")
@@ -137,7 +141,7 @@ def render_top_frame(
 
     lines.extend(
         [
-            f"{_ORANGE}● LIVE{_RESET}  {_BOLD}{mid}{_RESET}  [{backend} · {mode} · {regime}]",
+            f"{_ORANGE}● LIVE{_RESET}  {_BOLD}{mid}{_RESET}  [Profile {prof} · {backend} · {mode} · {regime}]",
             f"{_GRAY}Uptime:{_RESET} {uptime:6.1f}s   {_GRAY}Requests:{_RESET} {reqs:<5d}   "
             f"{_GRAY}Tokens:{_RESET} {tot_tok:<8d}   "
             f"{_GRAY}Slots/L:{_RESET} {metrics.get('hot_4bit_slots_per_layer', 0)} Hot / "

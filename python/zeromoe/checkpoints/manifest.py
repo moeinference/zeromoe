@@ -19,11 +19,11 @@ from zeromoe._rs import (
 
 PAGE_ALIGN = 4096
 GROUP_SIZE = 64
-VALID_PROFILES = ("L", "M", "S")
+VALID_PROFILES = ("L", "N", "M", "S")
 
 
 def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) -> str:
-    """Normalize user checkpoint tier (`L` lossless INT4, `M` progressive 2+2, `S` compact 2-bit)."""
+    """Normalize user checkpoint tier (`L` full 4-bit, `N` nested 2+2 exact-4bit, `M` mixed 4/2-bit, `S` 2.5-bit)."""
     if hi_only:
         return "S"
     if not profile:
@@ -31,6 +31,8 @@ def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) 
     p = profile.strip().upper()
     if p in ("L", "LOSSLESS", "STRICT-INT4", "INT4"):
         return "L"
+    if p in ("N", "NESTED", "NESTED-4BIT", "BITPLANE"):
+        return "N"
     if p in ("M", "MEDIUM", "2+2", "AUTO"):
         return "M"
     if p in ("S", "SMALL", "HI-ONLY", "2BIT"):
@@ -39,9 +41,13 @@ def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) 
 
 
 def profile_to_runtime_policy(profile: str | None, *, fallback_manifest_profile: str = "M") -> str:
-    """Map `L` / `M` / `S` profile onto `TieredExpertPool` execution policy (`strict-int4` vs `auto`)."""
+    """Map `L` / `N` / `M` / `S` profile onto `TieredExpertPool` execution policy."""
     eff = normalize_checkpoint_profile(profile or fallback_manifest_profile)
-    return "strict-int4" if eff == "L" else "auto"
+    if eff == "L":
+        return "strict-int4"
+    if eff == "N":
+        return "nested-4bit"
+    return "auto"
 
 
 @dataclass(frozen=True)
@@ -274,6 +280,12 @@ class UnpackedHiExpert:
 
 
 @dataclass
+class UnpackedLoExpert:
+    w13_q_lo: np.ndarray  # uint32 [2*N, K // 16]
+    w2_q_lo: np.ndarray  # uint32 [K, N // 16]
+
+
+@dataclass
 class UnpackedHot4Expert:
     w13_q4: np.ndarray  # uint32 [2*N, K // 8]
     w13_scale: np.ndarray  # float16 [2*N, K // 64]
@@ -336,6 +348,18 @@ def parse_hi_record(raw_hi: bytes, layout: ExpertRecordLayout, *, copy: bool = T
         w2_scale=_arr(b_w2_sc, np.float16, (k, n // GROUP_SIZE)),
         w2_zero=_arr(b_w2_zr, np.float16, (k, n // GROUP_SIZE)),
     )
+
+
+def parse_lo_record(raw_lo: bytes, layout: ExpertRecordLayout, *, copy: bool = True) -> UnpackedLoExpert:
+    """Slice a raw `lo_record` (`2.00 b/w`) byte buffer into `(w13_q_lo, w2_q_lo)` `uint32` arrays."""
+    k, n = layout.hidden_dim, layout.inter_dim
+    b_w13_lo = raw_lo[: layout.w13_lo_bytes]
+    b_w2_lo = raw_lo[layout.w13_lo_bytes : layout.w13_lo_bytes + layout.w2_lo_bytes]
+    v13 = np.frombuffer(b_w13_lo, dtype=np.uint32).reshape(2 * n, k // 16)
+    v2 = np.frombuffer(b_w2_lo, dtype=np.uint32).reshape(k, n // 16)
+    if copy:
+        return UnpackedLoExpert(w13_q_lo=v13.copy(), w2_q_lo=v2.copy())
+    return UnpackedLoExpert(w13_q_lo=v13, w2_q_lo=v2)
 
 
 def promote_hi_and_lo_to_hot4(

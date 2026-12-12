@@ -24,6 +24,7 @@ class ModelAliasSpec:
     hf_repo: str
     mtp_repo: str | None = None
     dflash_repo: str | None = None
+    prebuilt_zmoe_repo: str | None = None
     default_profile: str = "M"
     hi_only: bool = False
     description: str = ""
@@ -35,6 +36,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
         dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
+        prebuilt_zmoe_repo="moeinference/Qwen3.6-35B-A3B-zmoe",
         default_profile="M",
         description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
     ),
@@ -43,6 +45,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         hf_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
         mtp_repo="Qwen/Qwen3.6-35B-A3B",
         dflash_repo="z-lab/Qwen3.6-35B-A3B-DFlash",
+        prebuilt_zmoe_repo="moeinference/Qwen3.6-35B-A3B-zmoe",
         default_profile="M",
         description="Qwen3.6 35B-A3B coding/agent MoE (40L x 256E top-8, Eco-DFlash + NativeMTP)",
     ),
@@ -97,6 +100,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         slug="olmoe-1b-7b",
         hf_repo="mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
         mtp_repo=None,
+        prebuilt_zmoe_repo="moeinference/OLMoE-1B-7B-zmoe",
         default_profile="L",
         description="OLMoE 1B-7B compact test MoE (16L x 64E top-8)",
     ),
@@ -104,6 +108,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         slug="olmoe-1b-7b",
         hf_repo="mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
         mtp_repo=None,
+        prebuilt_zmoe_repo="moeinference/OLMoE-1B-7B-zmoe",
         default_profile="L",
         description="OLMoE 1B-7B compact test MoE (16L x 64E top-8)",
     ),
@@ -152,6 +157,35 @@ def resolve_model_target(
     )
 
 
+def _try_download_prebuilt_zmoe(
+    repo_id: str,
+    slab_path: Path,
+    *,
+    hi_only: bool = False,
+    status_cb: Any | None = None,
+) -> bool:
+    """Download a pre-built, calibrated `.zmoe` repository directly into `slab_path` if `repo_id` hosts one."""
+    try:
+        from huggingface_hub import HfApi, snapshot_download
+
+        info = HfApi().repo_info(repo_id=repo_id, repo_type="model")
+        files = {s.rfilename for s in (info.siblings or [])}
+        if not {"manifest.json", "experts_hi.bin", "dense.safetensors"}.issubset(files):
+            return False
+        allow = None
+        if hi_only:
+            # Skip downloading experts_lo.bin when user explicitly requests compact 2.5-bit Hi-only Profile S
+            allow = [f for f in files if f != "experts_lo.bin"]
+        if status_cb is not None:
+            status_cb(f"Downloading pre-calibrated .zmoe slab {repo_id} -> {slab_path}...")
+        snapshot_download(repo_id=repo_id, repo_type="model", local_dir=str(slab_path), allow_patterns=allow)
+        if hi_only and not (slab_path / "experts_lo.bin").exists():
+            (slab_path / "experts_lo.bin").touch()
+        return (slab_path / "manifest.json").exists()
+    except Exception:
+        return False
+
+
 def ensure_model_ready(
     target: str,
     *,
@@ -162,7 +196,7 @@ def ensure_model_ready(
     models_dir: Path | None = None,
     status_cb: Any | None = None,
 ) -> Path:
-    """Ensure a model slab exists locally (auto-pulling, packing DFlash, and Zipf-calibrating if missing)."""
+    """Ensure a model slab exists locally (downloading pre-built `.zmoe` if available, else building & calibrating)."""
     slab_path, alias, hf_repo = resolve_model_target(target, models_dir=models_dir)
     if not (slab_path / "manifest.json").exists():
         if hf_repo is None:
@@ -172,17 +206,27 @@ def ensure_model_ready(
             profile or (alias.default_profile if alias else "M"),
             hi_only=bool(alias.hi_only) if alias else False,
         )
-        eff_mtp = mtp_repo if mtp_repo is not None else (alias.mtp_repo if alias else None)
-        if status_cb is not None:
-            status_cb(f"Pulling {hf_repo} -> {slab_path} (profile={eff_prof})...")
-        pull_and_build_hf_slab(
-            hf_repo,
-            slab_path,
-            delete_shards_after_pack=True,
-            hi_only=bool(alias.hi_only) if alias else False,
-            profile=eff_prof,
-            mtp_repo_id=eff_mtp,
-        )
+        want_hi_only = (eff_prof == "S") or (bool(alias.hi_only) if alias else False)
+        prebuilt_candidates = [
+            c for c in ((alias.prebuilt_zmoe_repo if alias else None), hf_repo) if c is not None
+        ]
+        downloaded_prebuilt = False
+        for cand_repo in dict.fromkeys(prebuilt_candidates):
+            if _try_download_prebuilt_zmoe(cand_repo, slab_path, hi_only=want_hi_only, status_cb=status_cb):
+                downloaded_prebuilt = True
+                break
+        if not downloaded_prebuilt:
+            eff_mtp = mtp_repo if mtp_repo is not None else (alias.mtp_repo if alias else None)
+            if status_cb is not None:
+                status_cb(f"Pulling {hf_repo} -> {slab_path} (profile={eff_prof})...")
+            pull_and_build_hf_slab(
+                hf_repo,
+                slab_path,
+                delete_shards_after_pack=True,
+                hi_only=want_hi_only,
+                profile=eff_prof,
+                mtp_repo_id=eff_mtp,
+            )
 
     eff_dflash = dflash_repo if dflash_repo is not None else (alias.dflash_repo if alias else None)
     if eff_dflash and not (slab_path / "dflash.safetensors").exists():

@@ -181,8 +181,23 @@ class Qwen38PLELayer:
     def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
         if not self._spec_active:
             return
-        if n_accepted < total_verified and n_accepted < len(self._spec_snaps):
+        if n_accepted < len(self._spec_snaps):
             hist, rg = self._spec_snaps[n_accepted]
+            self._history = list(hist)
+            if self.backend == "mlx":
+                self._ring = rg
+            else:
+                self._ring.copy_(rg)
+        self._spec_snaps.clear()
+        self._spec_active = False
+
+    def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
+        """O(1) lossless PLE N-gram + conv-ring commit along a winning speculative tree path."""
+        if not self._spec_active:
+            return
+        slot = (int(accepted_path[-1]) + 1) if accepted_path else 0
+        if 0 <= slot < len(self._spec_snaps):
+            hist, rg = self._spec_snaps[slot]
             self._history = list(hist)
             if self.backend == "mlx":
                 self._ring = rg
@@ -217,24 +232,48 @@ class Qwen38PLELayer:
             snaps.append(list(cur))
         return snaps
 
-    def forward(self, token_ids: list[int], hyper: Any) -> Any:
-        """Compute `ple_out [S, 4, H]` and advance N-gram history + stride-3 conv ring."""
+    def forward(self, token_ids: list[int], hyper: Any, *, tree_plan: Any | None = None) -> Any:
+        """Compute `ple_out [S, 4, H]` and advance N-gram history + stride-3 conv ring (linear or tree)."""
         s_len = len(token_ids)
         ids_i64 = [int(t) for t in token_ids]
         init_h = list(self._history)
-        raw_f16, new_hist = self.table.gather_qwen38_q4_g32_f16(
-            ids_i64,
-            init_h,
-            self.eos_id,
-            self.heads_per_ngram,
-            self.head_dim,
-            self.multipliers_list,
-            self.head_vocab_list,
-            self.head_offset_list,
-        )
-        embs_np = np.frombuffer(raw_f16, dtype=np.float16).reshape(s_len, self.ple_dim)
-        hist_snaps = self._step_history_list(init_h, ids_i64) if self._spec_active else []
-        self._history = [int(x) for x in new_hist]
+        is_tree = tree_plan is not None and s_len >= 2 and self._spec_active
+
+        if is_tree:
+            parent_list: list[int] = list(tree_plan.parent_idx)
+            node_hists: list[list[int]] = []
+            emb_rows: list[np.ndarray] = []
+            for i in range(s_len):
+                p = parent_list[i]
+                p_hist = init_h if p < 0 else node_hists[p]
+                raw_i, nh_i = self.table.gather_qwen38_q4_g32_f16(
+                    [ids_i64[i]],
+                    p_hist,
+                    self.eos_id,
+                    self.heads_per_ngram,
+                    self.head_dim,
+                    self.multipliers_list,
+                    self.head_vocab_list,
+                    self.head_offset_list,
+                )
+                emb_rows.append(np.frombuffer(raw_i, dtype=np.float16).reshape(1, self.ple_dim))
+                node_hists.append([int(x) for x in nh_i])
+            embs_np = np.concatenate(emb_rows, axis=0)
+            hist_snaps = node_hists
+        else:
+            raw_f16, new_hist = self.table.gather_qwen38_q4_g32_f16(
+                ids_i64,
+                init_h,
+                self.eos_id,
+                self.heads_per_ngram,
+                self.head_dim,
+                self.multipliers_list,
+                self.head_vocab_list,
+                self.head_offset_list,
+            )
+            embs_np = np.frombuffer(raw_f16, dtype=np.float16).reshape(s_len, self.ple_dim)
+            hist_snaps = self._step_history_list(init_h, ids_i64) if self._spec_active else []
+            self._history = [int(x) for x in new_hist]
 
         c, h = self.num_streams, self.hidden_dim
         if self.backend == "mlx":
@@ -262,6 +301,25 @@ class Qwen38PLELayer:
                 (gf * mx.rsqrt(mx.mean(gf * gf, axis=-1, keepdims=True) + self.eps)).astype(hyper.dtype)
                 * self.norm_conv_w[None, :, :]
             ).reshape(s_len, self.width)
+
+            if is_tree:
+                parent_list = list(tree_plan.parent_idx)
+                node_rings: list[Any] = []
+                conv_rows: list[Any] = []
+                for s_i in range(s_len):
+                    p = parent_list[s_i]
+                    prev_r = self._ring if p < 0 else node_rings[p]
+                    pad_i = mx.concatenate([prev_r, norm_c[s_i : s_i + 1]], axis=0)
+                    acc_i = pad_i[0] * self.conv_wt[0]
+                    for k_tap in range(1, self.conv_kernel):
+                        acc_i = acc_i + pad_i[k_tap * self.ngram_size] * self.conv_wt[k_tap]
+                    conv_rows.append(acc_i)
+                    next_r = pad_i[1 : 1 + self.ring_len]
+                    node_rings.append(next_r)
+                    self._spec_snaps.append((hist_snaps[s_i], next_r))
+                conv_acc = mx.stack(conv_rows, axis=0)
+                conv_silu = (conv_acc * mx.sigmoid(conv_acc)).reshape(s_len, c, h)
+                return gated + conv_silu
 
             padded = mx.concatenate([self._ring, norm_c], axis=0)  # [9 + S, W]
             conv_acc = padded[0:s_len] * self.conv_wt[0]
@@ -299,6 +357,25 @@ class Qwen38PLELayer:
             (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
             * self.norm_conv_w.unsqueeze(0)
         ).reshape(s_len, self.width)
+
+        if is_tree:
+            parent_list = list(tree_plan.parent_idx)
+            node_rings_t: list[Any] = []
+            conv_rows_t: list[Any] = []
+            for s_i in range(s_len):
+                p = parent_list[s_i]
+                prev_r = self._ring if p < 0 else node_rings_t[p]
+                pad_i = torch.cat([prev_r, norm_c[s_i : s_i + 1]], dim=0)
+                acc_i = pad_i[0] * self.conv_wt[0]
+                for k_tap in range(1, self.conv_kernel):
+                    acc_i = acc_i + pad_i[k_tap * self.ngram_size] * self.conv_wt[k_tap]
+                conv_rows_t.append(acc_i)
+                next_r = pad_i[1 : 1 + self.ring_len].clone()
+                node_rings_t.append(next_r)
+                self._spec_snaps.append((hist_snaps[s_i], next_r))
+            conv_acc = torch.stack(conv_rows_t, dim=0)
+            conv_silu = F.silu(conv_acc).reshape(s_len, c, h)
+            return gated + conv_silu
 
         padded = torch.cat([self._ring, norm_c], dim=0)
         conv_acc = padded[0:s_len] * self.conv_wt[0]

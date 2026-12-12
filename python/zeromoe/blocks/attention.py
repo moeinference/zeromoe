@@ -201,6 +201,7 @@ class StandardGQAMixer(SequenceMixer):
         self._k_idx_static: Any = None
         self._dec_ws: Any = None
         self._spec_start_len: int | None = None
+        self._tree_meta: dict[str, Any] | None = None
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -249,11 +250,45 @@ class StandardGQAMixer(SequenceMixer):
     def begin_speculative(self) -> None:
         self._spec_start_len = self._kv_len
 
+    def set_tree_metadata(self, meta: dict[str, Any] | None) -> None:
+        self._tree_meta = meta
+
     def commit_speculative(self, n_accepted: int, total_verified: int) -> None:
         _ = total_verified
         if self._spec_start_len is None:
             return
         self._kv_len = self._spec_start_len + n_accepted
+        if self._kv_pos_gpu is not None:
+            self._kv_pos_gpu.fill_(self._kv_len)
+        self._spec_start_len = None
+
+    def commit_speculative_tree(
+        self, accepted_path: list[int], total_verified: int, *, shared_idx_th: Any | None = None
+    ) -> None:
+        """Compact KV cache entries along the winning speculative tree path `[0, c_1, ..., win_node]`."""
+        _ = total_verified
+        if self._spec_start_len is None:
+            return
+        base = self._spec_start_len
+        n_acc = len(accepted_path)
+        if n_acc > 0 and accepted_path != list(range(n_acc)):
+            if self.backend == "mlx":
+                idx_mx = mx.array([base + int(p) for p in accepted_path], dtype=mx.int32)
+                k_sel = mx.take(self._k_cache, idx_mx, axis=2)
+                v_sel = mx.take(self._v_cache, idx_mx, axis=2)
+                self._k_cache[:, :, base : base + n_acc, :] = k_sel
+                self._v_cache[:, :, base : base + n_acc, :] = v_sel
+            else:
+                idx_th = (
+                    shared_idx_th
+                    if shared_idx_th is not None
+                    else torch.tensor([base + int(p) for p in accepted_path], device=self.device, dtype=torch.int64)
+                )
+                k_sel = self._k_cache.index_select(0, idx_th).clone()
+                v_sel = self._v_cache.index_select(0, idx_th).clone()
+                self._k_cache[base : base + n_acc].copy_(k_sel)
+                self._v_cache[base : base + n_acc].copy_(v_sel)
+        self._kv_len = base + n_acc
         if self._kv_pos_gpu is not None:
             self._kv_pos_gpu.fill_(self._kv_len)
         self._spec_start_len = None
@@ -264,13 +299,22 @@ class StandardGQAMixer(SequenceMixer):
         if cursor_only:
             return ("cursor", None, self._kv_len)
         if self.backend == "mlx":
-            return (self._k_cache[: self._kv_len] * 1, self._v_cache[: self._kv_len] * 1, self._kv_len)
+            return (
+                self._k_cache[:, :, : self._kv_len, :] * 1,
+                self._v_cache[:, :, : self._kv_len, :] * 1,
+                self._kv_len,
+            )
         return (self._k_cache[: self._kv_len].clone(), self._v_cache[: self._kv_len].clone(), self._kv_len)
 
     def import_state(self, state: Any) -> None:
         k_c, v_c, kv_len = state
         if isinstance(k_c, str) and k_c == "cursor":
-            if self._k_cache is None or int(self._k_cache.shape[0]) < int(kv_len):
+            cap_cur = (
+                0
+                if self._k_cache is None
+                else (int(self._k_cache.shape[2]) if self.backend == "mlx" else int(self._k_cache.shape[0]))
+            )
+            if self._k_cache is None or cap_cur < int(kv_len):
                 raise RuntimeError("cursor KV snapshot is no longer backed by the cache buffer")
             self._kv_len = int(kv_len)
             if self._kv_pos_gpu is not None:
@@ -281,11 +325,11 @@ class StandardGQAMixer(SequenceMixer):
             self.reset_state()
             return
         if self.backend == "mlx":
-            cap = max(int(kv_len) + 64, 256)
-            nk = mx.zeros((cap, self.num_kv_heads, self.head_dim), dtype=k_c.dtype)
-            nv = mx.zeros((cap, self.num_kv_heads, self.head_dim), dtype=v_c.dtype)
-            nk[: int(kv_len)] = k_c
-            nv[: int(kv_len)] = v_c
+            cap = max(256, ((int(kv_len) + 255) // 256) * 256)
+            nk = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=k_c.dtype)
+            nv = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=v_c.dtype)
+            nk[:, :, : int(kv_len), :] = k_c
+            nv[:, :, : int(kv_len), :] = v_c
             self._k_cache = nk
             self._v_cache = nv
         else:
@@ -303,23 +347,23 @@ class StandardGQAMixer(SequenceMixer):
         self._kv_len = int(kv_len)
         self._spec_start_len = None
 
-    def _append_kv_mlx(self, k_new: Any, v_new: Any) -> tuple[Any, Any, int]:
+    def _append_kv_mlx(self, k_b_new: Any, v_b_new: Any) -> tuple[Any, Any, int]:
         start = self._kv_len
-        t_len = int(k_new.shape[0])
+        t_len = int(k_b_new.shape[2])
         need = start + t_len
-        if self._k_cache is None or int(self._k_cache.shape[0]) < need:
-            cur_cap = 0 if self._k_cache is None else int(self._k_cache.shape[0])
-            cap = max(need + 64, 256 if cur_cap == 0 else cur_cap * 2)
-            nk = mx.zeros((cap, self.num_kv_heads, self.head_dim), dtype=k_new.dtype)
-            nv = mx.zeros((cap, self.num_kv_heads, self.head_dim), dtype=v_new.dtype)
+        if self._k_cache is None or int(self._k_cache.shape[2]) < need:
+            step = 256
+            cap = max(step, ((need + step - 1) // step) * step)
+            nk = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=k_b_new.dtype)
+            nv = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=v_b_new.dtype)
             if self._k_cache is not None and start > 0:
-                nk[:start] = self._k_cache[:start]
-                nv[:start] = self._v_cache[:start]
+                nk[:, :, :start, :] = self._k_cache[:, :, :start, :]
+                nv[:, :, :start, :] = self._v_cache[:, :, :start, :]
             self._k_cache, self._v_cache = nk, nv
-        self._k_cache[start:need] = k_new
-        self._v_cache[start:need] = v_new
+        self._k_cache[:, :, start:need, :] = k_b_new
+        self._v_cache[:, :, start:need, :] = v_b_new
         self._kv_len = need
-        return self._k_cache[:need], self._v_cache[:need], start
+        return self._k_cache[:, :, :need, :], self._v_cache[:, :, :need, :], start
 
     def _append_kv_torch(self, k_new: Any, v_new: Any) -> tuple[Any, Any, int]:
         start = self._kv_len
@@ -362,38 +406,73 @@ class StandardGQAMixer(SequenceMixer):
                 k = self.k_norm(k)
 
             r_dim = self.head_dim if self.rotary_dim is None else int(self.rotary_dim)
-            q_b = mx.fast.rope(
-                mx.transpose(q, (1, 0, 2))[None, ...],
-                dims=r_dim,
-                traditional=False,
-                base=self.rope_theta,
-                scale=1.0,
-                offset=self._kv_len,
-            )
-            k_rot = mx.fast.rope(
-                mx.transpose(k, (1, 0, 2))[None, ...],
-                dims=r_dim,
-                traditional=False,
-                base=self.rope_theta,
-                scale=1.0,
-                offset=self._kv_len,
-            )
-            k = mx.transpose(k_rot[0], (1, 0, 2))
-            k_all, v_all, start = self._append_kv_mlx(k, v)
+            t_meta_mx = self._tree_meta if (self._spec_start_len is not None and t_len >= 2) else None
+            if t_meta_mx is not None and "depth_list" in t_meta_mx:
+                depths = np.asarray(t_meta_mx["depth_list"], dtype=np.float32)
+                pos_np = float(self._kv_len) + depths
+                half = r_dim // 2
+                inv_f = 1.0 / (self.rope_theta ** (np.arange(0, half, dtype=np.float32) * 2.0 / float(r_dim)))
+                ang = np.outer(pos_np, inv_f)
+                cos_m = mx.array(np.cos(ang), dtype=mx.float32)[:, None, :]
+                sin_m = mx.array(np.sin(ang), dtype=mx.float32)[:, None, :]
+                qf = q.astype(mx.float32)
+                kf = k.astype(mx.float32)
+                q1, q2 = qf[..., :half], qf[..., half : 2 * half]
+                k1, k2 = kf[..., :half], kf[..., half : 2 * half]
+                qr = mx.concatenate([q1 * cos_m - q2 * sin_m, q2 * cos_m + q1 * sin_m], axis=-1)
+                kr = mx.concatenate([k1 * cos_m - k2 * sin_m, k2 * cos_m + k1 * sin_m], axis=-1)
+                if 2 * half < self.head_dim:
+                    qr = mx.concatenate([qr, qf[..., 2 * half :]], axis=-1)
+                    kr = mx.concatenate([kr, kf[..., 2 * half :]], axis=-1)
+                q_b = mx.transpose(qr.astype(q.dtype), (1, 0, 2))[None, ...]
+                k_b_new = mx.transpose(kr.astype(k.dtype), (1, 0, 2))[None, ...]
+            else:
+                q_b = mx.fast.rope(
+                    mx.transpose(q, (1, 0, 2))[None, ...],
+                    dims=r_dim,
+                    traditional=False,
+                    base=self.rope_theta,
+                    scale=1.0,
+                    offset=self._kv_len,
+                )
+                k_b_new = mx.fast.rope(
+                    mx.transpose(k, (1, 0, 2))[None, ...],
+                    dims=r_dim,
+                    traditional=False,
+                    base=self.rope_theta,
+                    scale=1.0,
+                    offset=self._kv_len,
+                )
+            v_b_new = mx.transpose(v, (1, 0, 2))[None, ...]
+            k_b, v_b, start = self._append_kv_mlx(k_b_new, v_b_new)
             total_s = self._kv_len
 
             if self.sliding_window is not None and total_s > self.sliding_window + t_len:
                 win_start = max(0, start - self.sliding_window + 1)
-                k_all = k_all[win_start:]
-                v_all = v_all[win_start:]
+                k_b = k_b[:, :, win_start:, :]
+                v_b = v_b[:, :, win_start:, :]
             else:
                 win_start = 0
 
-            k_b = mx.transpose(k_all, (1, 0, 2))[None, ...]
-            v_b = mx.transpose(v_all, (1, 0, 2))[None, ...]
-
             if t_len == 1 and self.sliding_window is None:
                 attn = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale)
+            elif t_meta_mx is not None and "anc_mask_list" in t_meta_mx:
+                s_len = total_s - win_start
+                valid_np = np.zeros((t_len, s_len), dtype=np.bool_)
+                pref_end = start - win_start
+                if pref_end > 0:
+                    valid_np[:, :pref_end] = True
+                anc_list: list[int] = t_meta_mx["anc_mask_list"]
+                for qi in range(t_len):
+                    am = anc_list[qi]
+                    for kj in range(t_len):
+                        if (am >> kj) & 1:
+                            valid_np[qi, pref_end + kj] = True
+                valid = mx.array(valid_np)
+                mask = mx.where(valid, mx.array(0.0, dtype=q.dtype), mx.array(-1e4, dtype=q.dtype))
+                attn = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale, mask=mask[None, None])
+            elif start == 0 and self.sliding_window is None:
+                attn = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale, mask="causal")
             else:
                 q_idx = mx.arange(start, start + t_len)[:, None]
                 k_idx = mx.arange(win_start, total_s)[None, :]
@@ -422,6 +501,9 @@ class StandardGQAMixer(SequenceMixer):
             and not self.k_norm_flat
         )
         if use_fused_gqa:
+            t_meta_th = self._tree_meta if (self._spec_start_len is not None and t_len >= 2) else None
+            t_depth_dev = t_meta_th.get("depth_dev") if t_meta_th is not None else None
+            t_anc_dev = t_meta_th.get("anc_mask_dev") if t_meta_th is not None else None
             q, gate = triton_gqa_qk_norm_rope_kv_write(
                 q_raw,
                 k_raw,
@@ -437,6 +519,7 @@ class StandardGQAMixer(SequenceMixer):
                 head_dim=self.head_dim,
                 has_gate=self.has_output_gate,
                 eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+                tree_depth=t_depth_dev,
             )
             self._kv_pos_gpu.add_(t_len)
             self._kv_len += t_len
@@ -449,6 +532,7 @@ class StandardGQAMixer(SequenceMixer):
                     self._dec_ws,
                     scale=self.scale,
                     window=int(self.sliding_window or 0),
+                    tree_anc_mask=t_anc_dev,
                 )
             elif t_len > 16:
                 total_s = self._kv_len
@@ -536,7 +620,11 @@ class StandardGQAMixer(SequenceMixer):
                 out = out * torch.sigmoid(gate)
             return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))
 
-        pos = torch.arange(self._kv_len, self._kv_len + t_len, device=self.device, dtype=torch.int64)
+        t_meta_e = self._tree_meta if (self._spec_start_len is not None and t_len >= 2) else None
+        if t_meta_e is not None and "depth_list" in t_meta_e:
+            pos = self._kv_len + torch.tensor(t_meta_e["depth_list"], device=self.device, dtype=torch.int64)
+        else:
+            pos = torch.arange(self._kv_len, self._kv_len + t_len, device=self.device, dtype=torch.int64)
         q = _apply_rope_1d_torch(q, pos, self.head_dim, self.rope_theta, self.rotary_dim)
         k = _apply_rope_1d_torch(k, pos, self.head_dim, self.rope_theta, self.rotary_dim)
         k_all, v_all, start = self._append_kv_torch(k, v)
@@ -548,11 +636,19 @@ class StandardGQAMixer(SequenceMixer):
                 out = out * torch.sigmoid(gate)
             return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))
 
-        q_idx = torch.arange(start, start + t_len, device=self.device)[:, None]
-        k_idx = torch.arange(0, total_s, device=self.device)[None, :]
-        valid = k_idx <= q_idx
-        if self.sliding_window is not None:
-            valid = valid & ((q_idx - k_idx) < self.sliding_window)
+        if t_meta_e is not None and "anc_mask_list" in t_meta_e:
+            anc_t = torch.tensor(t_meta_e["anc_mask_list"], device=self.device, dtype=torch.int64)
+            k_idx = torch.arange(0, total_s, device=self.device, dtype=torch.int64)[None, :]
+            is_pref = k_idx < start
+            k_loc = torch.clamp(k_idx - start, min=0)
+            tree_ok = (((anc_t[:, None] >> k_loc) & 1) != 0) & (k_idx >= start)
+            valid = is_pref | tree_ok
+        else:
+            q_idx = torch.arange(start, start + t_len, device=self.device)[:, None]
+            k_idx = torch.arange(0, total_s, device=self.device)[None, :]
+            valid = k_idx <= q_idx
+            if self.sliding_window is not None:
+                valid = valid & ((q_idx - k_idx) < self.sliding_window)
         out = _sdpa_gqa(q, k_all, v_all, valid, self.scale)
         if gate is not None:
             out = out * torch.sigmoid(gate)
