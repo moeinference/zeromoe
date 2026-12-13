@@ -3460,16 +3460,19 @@ class CudaTwoStreamMoERunner:
         )
         is_mix_hbm = run_hot and run_cold and is_hbm_resident
         has_v2_features = is_v2_bank
-        can_smem_monomoe = (
+        smem_dims_ok = (
             _CUDA_USE_MONOMOE
             and _CUDA_USE_SMEM_MONOMOE
-            and is_hbm_resident
-            and (not deterministic)
+            and (run_hot or run_cold)
+            and (not use_nested)
             and 1 <= m_tok <= 16
             and 64 <= inter <= 1024
             and (inter % 64) == 0
             and k_dim >= 64
             and (k_dim % 64) == 0
+        )
+        can_smem_monomoe = smem_dims_ok and (
+            has_v2_features or (is_hbm_resident and (not deterministic))
         )
         use_smem_monomoe = can_smem_monomoe and (
             bool(force_smem)
@@ -3480,7 +3483,8 @@ class CudaTwoStreamMoERunner:
             self.last_kernel_kind = "v2_pytorch_ref"
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
         if use_smem_monomoe:
-            if return_slots:
+            write_slots = bool(return_slots or deterministic)
+            if write_slots:
                 if (
                     self._scratch_slot_out is None
                     or self._scratch_slot_out.shape[0] < num_slots
@@ -3609,7 +3613,7 @@ class CudaTwoStreamMoERunner:
                 HAS_COLD_OUT_13=has_cold_out_13,
                 HAS_HOT_OUT_2=has_hot_out_2,
                 HAS_COLD_OUT_2=has_cold_out_2,
-                WRITE_SLOTS=return_slots,
+                WRITE_SLOTS=write_slots,
                 USE_BF16=use_bf16,
                 num_warps=8,
                 num_stages=2,
@@ -3617,6 +3621,8 @@ class CudaTwoStreamMoERunner:
             self.last_kernel_kind = "monomoe_smem"
             if return_slots:
                 return smem_out
+            if write_slots:
+                return smem_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
             return smem_out.to(x.dtype)
 
         can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and inter >= 64 and k_dim >= 64

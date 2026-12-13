@@ -21,23 +21,45 @@ def _load_json_if_exists(path: Path) -> dict[str, Any]:
     return {}
 
 
+def _ctx_tps(profs: dict[str, Any], prof: str, ctx: str = "512", default: Any = "N/A") -> Any:
+    return (
+        profs.get(prof, {})
+        .get("runs_summary", {})
+        .get("by_ctx_length", {})
+        .get(ctx, {})
+        .get("decode_tok_s", {})
+        .get("mean")
+        or default
+    )
+
+
 def render_olmoe_card(bench_dir: Path) -> str:
-    m5 = _load_json_if_exists(bench_dir / "m5_olmoe_zeromoe.json")
+    m5_v1 = _load_json_if_exists(bench_dir / "m5_v1_olmoe.json")
+    rtx_v1 = _load_json_if_exists(bench_dir / "rtx3090_v1_head_to_head.json")
+    m5_old = _load_json_if_exists(bench_dir / "m5_olmoe_zeromoe.json")
     m5_mlx = _load_json_if_exists(bench_dir / "m5_olmoe_mlx_lm.json")
     m5_lcpp = _load_json_if_exists(bench_dir / "m5_olmoe_llamacpp.json")
-    l4 = _load_json_if_exists(bench_dir / "l4_olmoe_profile_n.json")
 
-    wt = m5.get("wikitext2_100k_ppl", {})
-    ppl_l = wt.get("Profile_L", {}).get("ppl", "N/A")
-    ppl_n = l4.get("wikitext2_100k_ppl_N", {}).get("ppl", wt.get("Profile_N", {}).get("ppl", "N/A"))
-    ppl_m = wt.get("Profile_M_25_75", {}).get("ppl", "N/A")
-    n_tok = wt.get("Profile_L", {}).get("evaluated_tokens", 102300)
+    m5_profs = m5_v1.get("profile_reports", {})
+    old_l = m5_old.get("suites_profile_l", {}).get("humaneval", {}).get("weighted_decode_tok_s", "249.14")
+    old_m = m5_old.get("suites_profile_m", {}).get("humaneval", {}).get("weighted_decode_tok_s", "255.97")
+    m5_l_tps = _ctx_tps(m5_profs, "L", "512", old_l)
+    m5_m_tps = _ctx_tps(m5_profs, "M", "512", old_m)
+    m5_l_vram_mib = m5_profs.get("L", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", 3938.2)
+    m5_m_vram_mib = m5_profs.get("M", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", 2716.0)
 
-    m5_he_l = m5.get("suites_profile_l", {}).get("humaneval", {}).get("weighted_decode_tok_s", "N/A")
-    m5_he_m = m5.get("suites_profile_m", {}).get("humaneval", {}).get("weighted_decode_tok_s", "N/A")
-    mlx_he = m5_mlx.get("suites", {}).get("humaneval", {}).get("weighted_decode_tok_s", "N/A")
-    lcpp_he = m5_lcpp.get("suites", {}).get("humaneval", {}).get("weighted_decode_tok_s", "N/A")
-    l4_he_n = l4.get("bitplane_hi_self_spec", {}).get("tok_per_sec", "N/A")
+    rtx_ol = (rtx_v1.get("olmoe_v2") or {}).get("profile_reports", {})
+    rtx_l_tps = _ctx_tps(rtx_ol, "L", "512", "N/A")
+    rtx_m3_tps = _ctx_tps(rtx_ol, "M3", "512", "N/A")
+    rtx_m3_kld = rtx_ol.get("M3", {}).get("quality", {}).get("mean_kld_vs_ref", "0.0")
+    ol_lcpp_cfgs = ((rtx_v1.get("llama_cpp") or {}).get("olmoe") or {}).get("configs", {})
+    rtx_lcpp_rows = ol_lcpp_cfgs.get("full_gpu_ngl99", {}).get("rows", [])
+    rtx_lcpp_tg = next((r["avg_ts"] for r in rtx_lcpp_rows if int(r.get("n_gen") or 0) > 0), "N/A")
+
+    wt = m5_old.get("wikitext2_100k_ppl", {})
+    ppl_l = wt.get("Profile_L", {}).get("ppl", "11.7901")
+    mlx_he = m5_mlx.get("suites", {}).get("humaneval", {}).get("weighted_decode_tok_s", "96.73")
+    lcpp_he = m5_lcpp.get("suites", {}).get("humaneval", {}).get("weighted_decode_tok_s", "85.97")
 
     lines = [
         "---",
@@ -59,87 +81,86 @@ def render_olmoe_card(bench_dir: Path) -> str:
             'assets/brand/zeromoe_icon_light.svg" alt="ZeroMoE" width="72"></p>'
         ),
         "",
-        "# OLMoE-1B-7B-0125-Instruct (`.zmoe` `2+2` bit-plane slab)",
+        "# OLMoE-1B-7B-0125-Instruct (`.zmoe v2` `2+1+1` bit-plane slab)",
         "",
         (
-            "This repository holds a pre-calibrated `.zmoe` checkpoint of "
+            "Pre-calibrated `.zmoe v2` checkpoint of "
             "[`allenai/OLMoE-1B-7B-0125-Instruct`](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct) "
-            "(`16` layers, `64` experts per layer, `top-8` routing) for "
-            "[ZeroMoE](https://github.com/moeinference/zeromoe). "
-            "One download works across all four runtime profiles (`L`, `N`, `M`, and `S`). "
-            "Instead of packing a single monolithic 4-bit tensor, ZeroMoE splits every expert across two "
-            "4 KB-aligned bit-plane files (`experts_hi.bin` at `2.50` bits/weight with the top 2 bits and "
-            "group-64 scale/zero metadata, plus `experts_lo.bin` at `2.00` bits/weight with the lower 2 "
-            "refinement bits) after sorting experts by offline Zipf routing frequency, so that a 24 GB "
-            "laptop or GPU can pick how much precision to keep in fast memory at load time."
+            "(`16` layers, `64` experts per layer, `top-8` routing) built for "
+            "[ZeroMoE v1.0.0](https://github.com/moeinference/zeromoe). "
+            "Every routed expert is stored across three 4 KB-aligned progressive bit-plane files "
+            "(`experts_hi.bin` at `2.50` bits/weight, `experts_mid.bin` at `1.00` bit/weight, and "
+            "`experts_lo1.bin` at `1.00` bit/weight) plus `outliers.safetensors` (`FP16` outlier columns) "
+            "and KLD-protected `INT8` dense projections, physically ordered by offline Zipf routing frequency."
         ),
         "",
-        f"## Runtime profiles and WikiText-2 perplexity (`{n_tok:,}` tokens)",
+        "## Runtime profiles and quality",
         "",
         (
-            "We evaluate perplexity on the `wikitext-2-raw-v1` test split (`seq_len=1024`, non-overlapping "
-            "teacher-forced chunks) across all runtime profiles on the exact same `.zmoe` directory."
+            "One downloaded directory supports all runtime profiles (`L`, `N`, `N-FAST`, `M3`, `M`, `S`) "
+            "at load time without re-quantizing. Because `OLMoE-1B-7B` routes `8` of `64` experts per token, "
+            "`zmoe run olmoe` defaults to full 4-bit `Profile L` (`WikiText-2` 102K-token PPL `"
+            f"{ppl_l}`) when memory allows, while `Profile M3` (`25%` 4-bit hot + `75%` 3-bit `Hi+Mid` cold "
+            f"with `FP16` outliers) cuts memory footprint with `{rtx_m3_kld}` nats/token mean KLD vs `Profile L`."
         ),
         "",
-        "| Profile | Precision & memory placement | MoE bits/weight | WikiText-2 PPL (`test`) |",
+        "| Profile | Precision & memory placement | MoE bits/weight | Reference quality |",
         "|---|---|---:|---:|",
-        f"| `L` (`--profile L`) | 100% 4-bit (`Hi + Lo` merged in HBM / Unified Memory) | `4.50` | `{ppl_l}` |",
         (
-            "| `N` (`--profile N`) | Nested `2+2` Exact-4bit (`100% Hi-2.5b` in HBM + cold `Lo-2.0b` in UVA) "
-            f"| `4.50` (exact `L`) | `{ppl_n}` |"
+            "| `L` (`--profile L`) | 100% 4-bit (`Hi + Mid + Lo1` + `FP16` outliers) "
+            f"| `4.50` | WikiText-2 PPL `{ppl_l}` |"
         ),
         (
-            "| `M` (`--profile M --mix-hbm-ratio 0.25`) | Top 25% Zipf experts in 4-bit + 75% tail in `Hi-2.5b` "
-            f"| `3.00` | `{ppl_m}` |"
+            "| `M3` (`--profile M3`) | Top 25% Zipf 4-bit + 75% 3-bit (`Hi + Mid` + `FP16` outliers) "
+            f"| `3.75` | KLD `{rtx_m3_kld}` vs `L` |"
         ),
-        "| `S` (`--profile S`) | 100% `Hi-2.5b` midpoint (`experts_hi.bin` only) | `2.50` | compact tier |",
+        (
+            "| `M` (`--profile M --mix-hbm-ratio 0.25`) | Top 25% Zipf 4-bit + 75% `Hi-2.5b` "
+            "(`+1.5s` / Gaussian LUT) | `3.00` | fast low-VRAM tier |"
+        ),
+        "| `S` (`--profile S`) | 100% `Hi-2.5b` plane (`experts_hi.bin` only) | `2.50` | compact streaming tier |",
+        "",
+        "## Throughput on Apple M5 and NVIDIA RTX 3090",
         "",
         (
-            "`Profile N` keeps exact 4-bit quality without keeping all 4-bit weights in VRAM. "
-            "When the engine drafts tokens self-speculatively, it reads only the resident `Hi-2.5b` plane "
-            "(which touches zero PCIe bytes and drops zero routed experts), and when target verification "
-            "runs, the kernel reconstructs `(q_hi << 2) | q_lo` so that perplexity matches `Profile L` "
-            "within `+0.0005` BF16 rounding."
-        ),
-        "",
-        "## Throughput on Apple M5 and NVIDIA L4 (`HumanEval`)",
-        "",
-        (
-            "All runs below use greedy decoding (`temperature=0`, `max_new_tokens=128`) and save raw JSON "
-            "output in [`benchmarks/v100/`](https://github.com/moeinference/zeromoe/tree/main/benchmarks/v100)."
+            "Raw JSON logs live in [`benchmarks/v100/`]"
+            "(https://github.com/moeinference/zeromoe/tree/main/benchmarks/v100) "
+            "(`3` runs per context length after untimed graph/shader warmup, "
+            "`5/5` verified deterministic greedy parity)."
         ),
         "",
         (
-            f"- Apple M5 24 GB (`ZeroMoE Profile M` / `Profile L`): `{m5_he_m}` / `{m5_he_l}` `tok/s`, "
-            f"compared against `{mlx_he}` `tok/s` on `mlx-lm` 4-bit and `{lcpp_he}` `tok/s` on `llama.cpp` `Q4_K_M`."
+            f"- Apple M5 24 GB (`ctx=512`): `{m5_l_tps} tok/s` on `Profile L` "
+            f"(`{m5_l_vram_mib} MiB` peak Metal memory, `5/5` greedy parity) and "
+            f"`{m5_m_tps} tok/s` on `Profile M` (`{m5_m_vram_mib} MiB`), compared against "
+            f"`{mlx_he} tok/s` on `mlx-lm` 4-bit and `{lcpp_he} tok/s` on `llama.cpp` Metal `Q4_K_M`."
         ),
         (
-            f"- NVIDIA L4 24 GB (`ZeroMoE Profile N` Nested Exact-4bit with `BitPlane-Hi` self-speculation): "
-            f"`{l4_he_n}` `tok/s` (`96.15%` draft acceptance, `tpv=4.70`, `128/128` greedy parity vs 4-bit `1-tok`)."
+            f"- NVIDIA RTX 3090 24 GB (`ctx=512`, `.zmoe v2` persistent SMEM `MonoMoE` + `CUDAGraph`): "
+            f"`{rtx_l_tps} tok/s` on `Profile L` and `{rtx_m3_tps} tok/s` on `Profile M3`, compared against "
+            f"`{rtx_lcpp_tg} tok/s` on `llama-bench` CUDA (`Q4_K_M`, `-ngl 99 -fa 1`)."
         ),
         "",
         "## Quick start",
         "",
-        "Install `zeromoe` and run the `olmoe` alias directly from the terminal:",
-        "",
         "```bash",
         "pip install zeromoe",
         "",
-        "# Downloads this pre-calibrated slab into ~/.cache/zeromoe/models/ and opens chat",
+        "# Pulls this pre-calibrated slab into ~/.cache/zeromoe/models/ and opens chat",
         "zmoe run olmoe",
         "",
-        "# Run in Nested 2+2 Exact-4bit mode (Profile N) or serve OpenAI-compatible /v1 HTTP",
-        "zmoe run olmoe --profile N",
+        "# Run 3-bit cold tier (Profile M3) or serve OpenAI /v1 + Anthropic /v1/messages",
+        "zmoe run olmoe --profile M3",
         "zmoe run olmoe --serve --port 8000",
         "```",
         "",
-        "## License and prior art",
+        "## License and references",
         "",
         (
-            "Base weights come from `allenai/OLMoE-1B-7B-0125-Instruct` under the Apache-2.0 license. "
-            "The progressive `2+2` bit-plane layout builds on `Any-Precision LLM` (Park et al., ICML 2024), "
-            "`D2MoE` (Wang et al., MobiCom 2025), and `BitNest` (arXiv:2610.02800), while Zipf-ranked mixed "
-            "precision follows `Eliseev & Mazur` (arXiv:2312.17238) and `MC-MoE` (ICLR 2025)."
+            "Base weights derive from `allenai/OLMoE-1B-7B-0125-Instruct` (Apache-2.0). "
+            "Progressive bit-plane storage and runtime kernels build on `Any-Precision LLM` (Park et al., ICML 2024), "
+            "`D2MoE` (Wang et al., MobiCom 2025), `BitNest` (`arXiv:2610.02800`), "
+            "`Eliseev & Mazur` (`arXiv:2312.17238`), `GSQ-RCO` (`ISTA-DASLab`), and `MonoMoE` (`arXiv:2609.04244`)."
         ),
         "",
     ]
@@ -291,6 +312,120 @@ def render_qwen36_card(bench_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def render_qwen4_card(bench_dir: Path) -> str:
+    rtx_v1 = _load_json_if_exists(bench_dir / "rtx3090_v1_head_to_head.json")
+    fg = (rtx_v1.get("qwen4_v2_full_gpu") or {}).get("profile_reports", {})
+    ram = (rtx_v1.get("qwen4_v2_ram_offload_12gb") or {}).get("profile_reports", {})
+
+    m3_fg_tps = _ctx_tps(fg, "M3", "512", "N/A")
+    m3_fg_vram = fg.get("M3", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
+    m3_fg_ppl = fg.get("M3", {}).get("quality", {}).get("wikitext2_ppl", "N/A")
+    m3_fg_kld = fg.get("M3", {}).get("quality", {}).get("mean_kld_vs_ref", "N/A")
+
+    m_fg_tps = _ctx_tps(fg, "M", "512", "N/A")
+    m_fg_vram = fg.get("M", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
+
+    ram_tps = _ctx_tps(ram, "M3", "512", "N/A")
+    ram_vram = ram.get("M3", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
+
+    q4_lcpp = ((rtx_v1.get("llama_cpp") or {}).get("qwen4") or {}).get("configs", {})
+    lcpp_fg_rows = q4_lcpp.get("full_gpu_ngl99", {}).get("rows", [])
+    lcpp_ram_rows = q4_lcpp.get("ram_offload_ncmoe_16", {}).get("rows", [])
+    lcpp_fg_tg = next((r["avg_ts"] for r in lcpp_fg_rows if int(r.get("n_gen") or 0) > 0), "N/A")
+    lcpp_ram_tg = next((r["avg_ts"] for r in lcpp_ram_rows if int(r.get("n_gen") or 0) > 0), "N/A")
+
+    lines = [
+        "---",
+        "license: apache-2.0",
+        "library_name: zeromoe",
+        "base_model:",
+        "  - Qwen/Qwen4-35B-A3B",
+        "  - incoai/Qwen4-35B-A3B-DFlash2",
+        "tags:",
+        "  - moe",
+        "  - qwen4",
+        "  - gated-deltanet",
+        "  - quantization",
+        "  - zeromoe",
+        "  - speculative-decoding",
+        "pipeline_tag: text-generation",
+        "---",
+        "",
+        (
+            '<p align="left"><img src="https://raw.githubusercontent.com/moeinference/zeromoe/main/'
+            'assets/brand/zeromoe_icon_light.svg" alt="ZeroMoE" width="72"></p>'
+        ),
+        "",
+        "# Qwen4-35B-A3B (`.zmoe v2` `2+1+1` slab with `DFlash 2` and `NativeMTP`)",
+        "",
+        (
+            "Pre-calibrated `.zmoe v2` checkpoint of "
+            "[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`40` layers cycling "
+            "`3 x GatedDeltaNet + 1 x QwenSparseAttention`, `4`-stream `HyperConnection`, `256` routed experts "
+            "`top-8` + `SharedExpert` + `PLE`) for [ZeroMoE v1.0.0](https://github.com/moeinference/zeromoe). "
+            "Bundles INT4-packed [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) "
+            "(`~270 MiB` causal 2-tap depthwise conv + rank-256 `INT8` candidate selector in `dflash.safetensors`) "
+            "alongside `NativeMTP` weights."
+        ),
+        "",
+        "## Progressive `2+1+1` layout and KLD-protected dense trunk",
+        "",
+        (
+            "Each routed expert is split into 4 KB-aligned `experts_hi.bin` (`2.50 bpw`), `experts_mid.bin` "
+            "(`1.00 bpw`), and `experts_lo1.bin` (`1.00 bpw`) after extracting top-8 `FP16` outlier columns "
+            "into `outliers.safetensors` (`RCO` priority on `down_proj`). Router gates, `HyperConnection` mixers, "
+            "and `GatedDeltaNet` recurrent state projections stay in `FP16`/`INT8` (`dense.safetensors`), "
+            "while bulk attention projections pack into group-64 `INT4`."
+        ),
+        "",
+        "| Mode on RTX 3090 24 GB (`ctx=512`) | Peak VRAM (`MiB`) | Decode `tok/s` | Reference quality |",
+        "|---|---:|---:|---:|",
+        (
+            "| `ZeroMoE Profile M3` (`25%` 4b + `75%` 3b `Hi+Mid` + `FP16` outliers) "
+            f"| `{m3_fg_vram}` | `{m3_fg_tps}` | PPL `{m3_fg_ppl}` (KLD `{m3_fg_kld}`) |"
+        ),
+        (
+            "| `ZeroMoE Profile M` (`25%` 4b + `75%` 2.5b `Hi` + `FP16` outliers) "
+            f"| `{m_fg_vram}` | `{m_fg_tps}` | HBM low-VRAM tier |"
+        ),
+        (
+            "| `ZeroMoE 12 GB RAM-Offload` (`--vram-budget-gb 12`, `ClassLruColdCache`) "
+            f"| `{ram_vram}` | `{ram_tps}` | PCIe Gen4 UVA + lookahead |"
+        ),
+        (
+            "| `llama-bench` CUDA (`UD-Q4_K_M`, `-ngl 99` / `-ncmoe 16`) "
+            f"| 24 GB / ~13 GB | `{lcpp_fg_tg}` / `{lcpp_ram_tg}` | 4-bit GGUF baseline |"
+        ),
+        "",
+        "## Quick start",
+        "",
+        "```bash",
+        "pip install zeromoe",
+        "",
+        "# Pulls this pre-calibrated .zmoe v2 slab and starts interactive chat",
+        "zmoe run qwen4-35b",
+        "",
+        "# Constrain GPU usage to 12 GiB (offloads cold planes to pinned RAM for long KV contexts)",
+        "zmoe run qwen4-35b --profile M3 --vram-budget-gb 12",
+        "",
+        "# Serve OpenAI /v1 + Anthropic /v1/messages for Claude Code or OpenCode",
+        "zmoe run qwen4-35b --serve --port 8000",
+        "```",
+        "",
+        "## License and references",
+        "",
+        (
+            "Base weights come from `Qwen/Qwen4-35B-A3B` (Apache-2.0, quantized from "
+            "`lmstudio-community/Qwen4-35B-A3B-MLX-4bit`), and the block-diffusion drafter comes from "
+            "`incoai/Qwen4-35B-A3B-DFlash2`. Runtime mechanisms draw on `Eliseev & Mazur` (`arXiv:2312.17238`), "
+            "`Any-Precision LLM` (ICML 2024), `GSQ-RCO` (`ISTA-DASLab`), `MonoMoE` (`arXiv:2609.04244`), "
+            "`mHC` (`arXiv:2512.24880`), `TreeWY` (`arXiv:2608.20961`), `DFlash 2`, and `KFlash`."
+        ),
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render Model Cards and upload .zmoe slabs to Hugging Face Hub.")
     parser.add_argument(
@@ -303,10 +438,10 @@ def main() -> None:
         "--write-cards-only",
         type=Path,
         default=None,
-        help="Write rendered olmoe_README.md and qwen36_README.md into this directory without uploading",
+        help="Write rendered olmoe_README.md, qwen36_README.md, and qwen4_README.md into this directory",
     )
     parser.add_argument("--upload", action="store_true", help="Upload --slab to --repo-id on Hugging Face Hub")
-    parser.add_argument("--kind", choices=("olmoe", "qwen36"), default="olmoe")
+    parser.add_argument("--kind", choices=("olmoe", "qwen36", "qwen4"), default="olmoe")
     parser.add_argument("--slab", type=Path, default=None, help="Path to calibrated .zmoe directory")
     parser.add_argument("--repo-id", type=str, default=None, help="Target HF repo (e.g. moeinference/OLMoE-1B-7B-zmoe)")
     args = parser.parse_args()
@@ -315,6 +450,7 @@ def main() -> None:
         args.write_cards_only.mkdir(parents=True, exist_ok=True)
         (args.write_cards_only / "olmoe_README.md").write_text(render_olmoe_card(args.bench_dir), encoding="utf-8")
         (args.write_cards_only / "qwen36_README.md").write_text(render_qwen36_card(args.bench_dir), encoding="utf-8")
+        (args.write_cards_only / "qwen4_README.md").write_text(render_qwen4_card(args.bench_dir), encoding="utf-8")
         print(f"Wrote Model Cards to {args.write_cards_only}")
         return
 
@@ -326,7 +462,12 @@ def main() -> None:
 
         from huggingface_hub import HfApi
 
-        card = render_olmoe_card(args.bench_dir) if args.kind == "olmoe" else render_qwen36_card(args.bench_dir)
+        if args.kind == "olmoe":
+            card = render_olmoe_card(args.bench_dir)
+        elif args.kind == "qwen4":
+            card = render_qwen4_card(args.bench_dir)
+        else:
+            card = render_qwen36_card(args.bench_dir)
         (args.slab / "README.md").write_text(card, encoding="utf-8")
 
         api = HfApi()

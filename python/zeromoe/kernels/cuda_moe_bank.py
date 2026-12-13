@@ -310,20 +310,17 @@ def reference_2plus2_moe_pytorch(
     shifts4 = (torch.arange(8, device=dev, dtype=torch.int32) * 4).view(1, 1, 8)
     shifts2 = (torch.arange(16, device=dev, dtype=torch.int32) * 2).view(1, 1, 16)
     shifts1 = torch.arange(32, device=dev, dtype=torch.int32).view(1, 1, 32)
-    gauss_lut = (
-        torch.tensor(GAUSSIAN_2B_LUT, device=dev, dtype=torch.float32)
-        if (getattr(bank, "use_gaussian_lut", False) or getattr(bank, "is_v2", False))
-        else None
-    )
+    use_gauss = bool(getattr(bank, "use_gaussian_lut", False) or getattr(bank, "is_v2", False))
 
     def _apply_outliers(w: Any, out_idx: Any, out_w: Any) -> Any:
         if out_idx is None or out_w is None:
             return w
         idx_d = out_idx.to(dev)
         valid = idx_d >= 0
-        if bool(valid.any().item()):
-            w = w.clone()
-            w.index_add_(1, idx_d[valid].to(torch.int64), out_w.to(dev, torch.float32)[:, valid])
+        safe_idx = torch.where(valid, idx_d.to(torch.int64), 0)
+        masked_w = torch.where(valid.unsqueeze(0), out_w.to(dev, torch.float32), 0.0)
+        w = w.clone()
+        w.index_add_(1, safe_idx, masked_w)
         return w
 
     def _deq_hot(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
@@ -339,8 +336,9 @@ def reference_2plus2_moe_pytorch(
             qm = ((q_mid_w.to(dev).unsqueeze(-1) >> shifts1) & 0x1).reshape(out_r, in_c // 64, 64)
             code = 2.0 * ((q << 1) | qm).to(torch.float32) + 0.5
             w = z4 + s4 * code
-        elif gauss_lut is not None:
-            w = z4 + s4 * gauss_lut[q.to(torch.int64)]
+        elif use_gauss:
+            lut_v = torch.where(q == 0, 2.45, torch.where(q == 1, 5.85, torch.where(q == 2, 9.15, 12.55)))
+            w = z4 + s4 * lut_v
         else:
             w = (z4 + 1.5 * s4) + (4.0 * s4) * q.to(torch.float32)
         return w.reshape(out_r, in_c)
