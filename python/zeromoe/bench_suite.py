@@ -152,6 +152,15 @@ def _normalize_bench_profile_tag(tag: str) -> str:
     return normalize_checkpoint_profile(t)
 
 
+def _to_checkpoint_profile(profile_tag: str) -> str:
+    ptag = _normalize_bench_profile_tag(profile_tag)
+    if ptag == "N-FAST":
+        return "N"
+    if ptag == "M3":
+        return "M"
+    return ptag
+
+
 def compute_effective_bpw(model: HybridMoEModel, profile_tag: str) -> float:
     """Compute physical bits-per-weight (`bpw`) for `model`'s loaded expert tier placement."""
     n_e = max(1, int(model.manifest.num_experts))
@@ -188,7 +197,7 @@ def _load_model_for_profile(
 ) -> HybridMoEModel:
     manifest = ZMoeManifest.load(slab_dir)
     ptag = _normalize_bench_profile_tag(profile_tag)
-    base_prof = "N" if ptag == "N-FAST" else ("M" if ptag == "M3" else ptag)
+    base_prof = _to_checkpoint_profile(ptag)
     policy = profile_to_runtime_policy(base_prof, fallback_manifest_profile=manifest.profile)
 
     eff_mix = mix_hbm_ratio
@@ -401,9 +410,10 @@ def run_standardized_benchmark(
     norm_ctxs = [max(4, int(c)) for c in ctx_lengths] or [512]
     max_new = max(2, int(max_new_tokens))
 
+    ensure_prof = "L" if "L" in norm_profiles else _to_checkpoint_profile(norm_profiles[0])
     slab_path = ensure_model_ready(
         str(model_or_slab),
-        profile="L" if "L" in norm_profiles else norm_profiles[0],
+        profile=ensure_prof,
         auto_calibrate=False,
     )
     hw = probe_hardware(probe_dir=slab_path)

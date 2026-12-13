@@ -623,7 +623,7 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
 
             if sent == 0 and clean_c:
                 _emit_text_delta(clean_c)
-            elif not tcs and not reas_c and len(raw_final) > sent:
+            elif not tcs and (sent > 0 or not reas_c) and len(raw_final) > sent:
                 _emit_text_delta(raw_final[sent:])
             elif not tcs and open_text_idx is None and not thinking_emitted:
                 open_text_idx = next_block_idx
@@ -690,7 +690,7 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
         }
         if stop_check is not None:
             gen_kwargs["stop_check"] = stop_check
-        with srv.lock:
+        with srv.lock, _backend_stream_ctx(srv.engine):
             res = srv.engine.generate(p_ids, **gen_kwargs)
         srv.record(res)
 

@@ -306,6 +306,33 @@ def test_anthropic_messages_non_stream_stream_sse_tool_calls_and_count_tokens(tm
             )
             assert st_mm == 400
             assert "error" in json.loads(b_mm)
+
+            # 6. Streaming SSE `/v1/messages` with `<think>plan</think>answer <` must flush trailing `<`
+            scripted_reply["text"] = "<think>plan</think>answer <"
+            st_th, raw_th = _http_json(
+                port,
+                "POST",
+                "/v1/messages",
+                {
+                    "model": "qwen4-35b",
+                    "messages": [{"role": "user", "content": "Think and answer"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                },
+            )
+            assert st_th == 200
+            th_events = _parse_anthropic_sse(raw_th)
+            th_thinking = ""
+            th_text = ""
+            for ename, payload in th_events:
+                if ename == "content_block_delta":
+                    delta = payload["delta"]
+                    if delta["type"] == "thinking_delta":
+                        th_thinking += delta["thinking"]
+                    elif delta["type"] == "text_delta":
+                        th_text += delta["text"]
+            assert th_thinking == "plan"
+            assert th_text == "answer <"
         except BaseException as exc:
             err_box.append(exc)
         finally:
@@ -662,3 +689,43 @@ def test_zmoe_bench_run_emits_verified_schema(tmp_path: Path) -> None:
     assert prof_map["S"]["model"]["effective_bpw"] == 2.5
     assert prof_map["L"]["quality"]["mean_kld_vs_ref"] == pytest.approx(0.0, abs=1e-5)
     assert prof_map["S"]["quality"]["mean_kld_vs_ref"] >= 0.0
+
+
+def test_bench_run_maps_nfast_and_m3_before_ensure_model_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 20 fix: `N-FAST`/`M3` map to `N`/`M` before calling `ensure_model_ready`."""
+    from zeromoe import bench_suite
+    from zeromoe.checkpoints import normalize_checkpoint_profile
+
+    slab_dir = tmp_path / "qwen4_profile_map.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+
+    seen_profiles: list[str | None] = []
+    orig_ensure = bench_suite.ensure_model_ready
+
+    def _wrapped_ensure(target: str, *, profile: str | None = None, **kwargs: Any) -> Path:
+        seen_profiles.append(profile)
+        if profile is not None:
+            normalize_checkpoint_profile(profile)
+        return orig_ensure(str(slab_dir), profile=profile, **kwargs)
+
+    monkeypatch.setattr(bench_suite, "ensure_model_ready", _wrapped_ensure)
+
+    rep_m3 = bench_suite.run_standardized_benchmark(
+        "qwen4-35b",
+        profiles=["M3"],
+        runs=1,
+        ctx_lengths=[16],
+        max_new_tokens=4,
+    )
+    rep_nf = bench_suite.run_standardized_benchmark(
+        "qwen4-35b",
+        profiles=["N-FAST"],
+        runs=1,
+        ctx_lengths=[16],
+        max_new_tokens=4,
+    )
+    assert seen_profiles == ["M", "N"]
+    assert rep_m3["model"]["profile"] == "M3"
+    assert rep_nf["model"]["profile"] == "N-FAST"
