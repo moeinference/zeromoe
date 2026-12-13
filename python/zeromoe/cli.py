@@ -140,6 +140,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use deterministic MoE slot-summation instead of atomic_add for strict batch-invariance",
     )
+    p.add_argument(
+        "--defer-cold-tail",
+        type=int,
+        default=0,
+        help="Opt-in max cold-miss tail experts per token to defer (0=lossless; preserves weights)",
+    )
     p.add_argument("--cold-ssd", action="store_true", help="Force 0 resident experts (100% cold NVMe SSD benchmark)")
     p.add_argument("--backend", choices=["mlx", "torch"], default=None, help="Override compute backend")
     # Hidden backwards-compatible advanced policy flags
@@ -364,12 +370,14 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     tree_mode = str(getattr(args, "tree_mode", "expert") or "expert")
     mg_tau = float(getattr(args, "margin_gate_tau", 0.0) or 0.0)
     rss_skip = float(getattr(args, "rss_skip_ratio", 0.0) or 0.0)
+    defer_cold_tail = max(0, int(getattr(args, "defer_cold_tail", 0) or 0))
     engine = MoESpecEngine(
         model,
         max_draft_tokens=max_draft,
         tree_mode=tree_mode,
         margin_gate_tau=mg_tau,
         rss_skip_ratio=rss_skip,
+        defer_cold_tail=defer_cold_tail,
     )
     return engine, tok
 

@@ -172,6 +172,7 @@ class MoESpecEngine:
         rebalance_interval: int = 256,
         autotune_kernels: bool = False,
         use_q1_shadow: bool | None = None,
+        defer_cold_tail: int = 0,
     ) -> None:
         self.model = model
         self.use_q1_shadow: bool = True if use_q1_shadow is None else bool(use_q1_shadow)
@@ -310,6 +311,7 @@ class MoESpecEngine:
         eff_skip_ratio = float(rss_skip_layer_ratio if rss_skip_ratio is None else rss_skip_ratio)
         self.rss_skip_ratio: float = max(0.0, min(0.5, eff_skip_ratio))
         self.rss_skip_layer_ratio: float = self.rss_skip_ratio
+        self.defer_cold_tail: int = max(0, int(defer_cold_tail))
         self.rebalance_interval: int = max(0, int(rebalance_interval))
         if self.rebalance_interval > 0:
             model._rebalance_interval = self.rebalance_interval

@@ -1,6 +1,7 @@
 //! PyO3 Python Bindings for `zeromoe._rs` (`ZeroMoE` Rust Systems Core).
 
 pub mod bitplane_simd;
+pub mod cpu_doorbell;
 pub mod kv_spill;
 pub mod lfu_radix;
 pub mod nvme_pool;
@@ -21,6 +22,7 @@ use kv_spill::{
     compress_f32_to_bf16, decompress_bf16_to_f32, dequantize_int8_rowwise_f32, hash_token_prefix,
     quantize_int8_rowwise_f32, PagedStateSpillStore, DEFAULT_MAX_DISK_BYTES,
 };
+use cpu_doorbell::{pack_hi_mid_g64_f32, DoorbellCpuMoePool as RustDoorbellCpuMoePool};
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
 use nvme_pool::{
     AlignedArena, ArenaMetadataRing, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker,
@@ -1081,6 +1083,86 @@ fn py_quantize_int8_rowwise_f32<'py>(
     Ok((PyBytes::new(py, &q_bytes), slice_to_pybytes(py, &scales)))
 }
 
+fn extract_typed_vec<T: Copy + Default>(obj: &Bound<'_, PyAny>, label: &str) -> PyResult<Vec<T>> {
+    let elem_sz = std::mem::size_of::<T>();
+    let owned_py_bytes: Option<Bound<'_, PyBytes>> = if obj.is_instance_of::<PyBytes>() {
+        None
+    } else {
+        let b_obj = obj.call_method0("tobytes")?;
+        Some(b_obj.downcast_into::<PyBytes>().map_err(|_| {
+            PyValueError::new_err(format!("{label}.tobytes() did not return bytes"))
+        })?)
+    };
+    let raw: &[u8] = if let Some(ref b) = owned_py_bytes {
+        b.as_bytes()
+    } else {
+        obj.downcast::<PyBytes>()?.as_bytes()
+    };
+    if raw.len() % elem_sz != 0 {
+        return Err(PyValueError::new_err(format!(
+            "{label} byte length {} is not a multiple of {elem_sz}",
+            raw.len()
+        )));
+    }
+    let count = raw.len() / elem_sz;
+    let mut out = vec![T::default(); count];
+    if count > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, raw.len());
+        }
+    }
+    Ok(out)
+}
+
+fn f32_vec_to_numpy<'py>(py: Python<'py>, data: &[f32], rows: usize, cols: usize) -> PyResult<Bound<'py, PyAny>> {
+    let np = py.import("numpy")?;
+    let raw = slice_to_pybytes(py, data);
+    let arr = np.call_method1("frombuffer", (raw, "float32"))?;
+    let reshaped = arr.call_method1("reshape", ((rows, cols),))?;
+    reshaped.call_method0("copy")
+}
+
+/// Pack `[num_rows, in_dim]` contiguous `f32` bytes into `(hi_u32_bytes, mid_u32_bytes, scale_f16_bytes, zero_f16_bytes)`.
+#[pyfunction]
+fn py_pack_hi_mid_g64<'py>(
+    py: Python<'py>,
+    weights_f32_bytes: &[u8],
+    num_rows: usize,
+    in_dim: usize,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    if in_dim == 0 || in_dim % 64 != 0 {
+        return Err(PyValueError::new_err("in_dim must be a positive multiple of 64"));
+    }
+    if weights_f32_bytes.len() != num_rows * in_dim * 4 {
+        return Err(PyValueError::new_err("weights_f32_bytes size mismatch"));
+    }
+    let (hi, mid, sc, zr) = if (weights_f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let slice = bytes_as_f32(weights_f32_bytes)?;
+        py.allow_threads(|| pack_hi_mid_g64_f32(slice, num_rows, in_dim))
+    } else {
+        let mut owned = vec![0.0f32; num_rows * in_dim];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_f32_bytes.as_ptr(),
+                owned.as_mut_ptr() as *mut u8,
+                weights_f32_bytes.len(),
+            );
+        }
+        py.allow_threads(|| pack_hi_mid_g64_f32(&owned, num_rows, in_dim))
+    };
+    Ok((
+        slice_to_pybytes(py, &hi),
+        slice_to_pybytes(py, &mid),
+        slice_to_pybytes(py, &sc),
+        slice_to_pybytes(py, &zr),
+    ))
+}
+
 #[pyfunction]
 fn py_dequantize_int8_rowwise_f32<'py>(
     py: Python<'py>,
@@ -1249,10 +1331,186 @@ impl PyPagedStateSpillStore {
     }
 }
 
+#[pyclass(name = "DoorbellCpuMoePool")]
+pub struct PyDoorbellCpuMoePool {
+    inner: RustDoorbellCpuMoePool,
+}
+
+#[pymethods]
+impl PyDoorbellCpuMoePool {
+    #[new]
+    #[pyo3(signature = (num_threads=0))]
+    fn new(num_threads: usize) -> Self {
+        Self {
+            inner: RustDoorbellCpuMoePool::new(num_threads),
+        }
+    }
+
+    fn num_threads(&self) -> usize {
+        self.inner.num_threads()
+    }
+
+    fn active_epoch(&self) -> u64 {
+        self.inner.active_epoch()
+    }
+
+    fn is_dma_paused(&self) -> bool {
+        self.inner.is_dma_paused()
+    }
+
+    fn dma_pause_count(&self) -> u64 {
+        self.inner.dma_pause_count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (x_f32, token_indices, expert_indices, router_weights, hidden_dim, inter_dim, num_experts, bits, w13_q, w13_s, w13_z, w2_q, w2_s, w2_z, w13_mid=None, w2_mid=None))]
+    fn run_cold_experts<'py>(
+        &self,
+        py: Python<'py>,
+        x_f32: &Bound<'py, PyAny>,
+        token_indices: Vec<usize>,
+        expert_indices: Vec<usize>,
+        router_weights: Vec<f32>,
+        hidden_dim: usize,
+        inter_dim: usize,
+        num_experts: usize,
+        bits: u8,
+        w13_q: &Bound<'py, PyAny>,
+        w13_s: &Bound<'py, PyAny>,
+        w13_z: &Bound<'py, PyAny>,
+        w2_q: &Bound<'py, PyAny>,
+        w2_s: &Bound<'py, PyAny>,
+        w2_z: &Bound<'py, PyAny>,
+        w13_mid: Option<&Bound<'py, PyAny>>,
+        w2_mid: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if hidden_dim == 0 {
+            return Err(PyValueError::new_err("hidden_dim must be > 0"));
+        }
+        let x_v: Vec<f32> = extract_typed_vec(x_f32, "x_f32")?;
+        if x_v.len() % hidden_dim != 0 {
+            return Err(PyValueError::new_err("x_f32 length not divisible by hidden_dim"));
+        }
+        let num_tokens = x_v.len() / hidden_dim;
+        let w13_qv: Vec<u32> = extract_typed_vec(w13_q, "w13_q")?;
+        let w13_sv: Vec<u16> = extract_typed_vec(w13_s, "w13_s")?;
+        let w13_zv: Vec<u16> = extract_typed_vec(w13_z, "w13_z")?;
+        let w2_qv: Vec<u32> = extract_typed_vec(w2_q, "w2_q")?;
+        let w2_sv: Vec<u16> = extract_typed_vec(w2_s, "w2_s")?;
+        let w2_zv: Vec<u16> = extract_typed_vec(w2_z, "w2_z")?;
+        let w13_mv: Option<Vec<u32>> = match w13_mid {
+            Some(obj) => Some(extract_typed_vec(obj, "w13_mid")?),
+            None => None,
+        };
+        let w2_mv: Option<Vec<u32>> = match w2_mid {
+            Some(obj) => Some(extract_typed_vec(obj, "w2_mid")?),
+            None => None,
+        };
+
+        let out = py
+            .allow_threads(|| {
+                self.inner.run_cold_experts(
+                    &x_v,
+                    num_tokens,
+                    &token_indices,
+                    &expert_indices,
+                    &router_weights,
+                    hidden_dim,
+                    inter_dim,
+                    num_experts,
+                    bits,
+                    &w13_qv,
+                    &w13_sv,
+                    &w13_zv,
+                    &w2_qv,
+                    &w2_sv,
+                    &w2_zv,
+                    w13_mv.as_deref(),
+                    w2_mv.as_deref(),
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        f32_vec_to_numpy(py, &out, num_tokens, hidden_dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (x_f32, token_indices, expert_indices, router_weights, hidden_dim, inter_dim, num_experts, bits, w13_q, w13_s, w13_z, w2_q, w2_s, w2_z, w13_mid=None, w2_mid=None))]
+    fn run_cold_experts_with_dma_probe<'py>(
+        &self,
+        py: Python<'py>,
+        x_f32: &Bound<'py, PyAny>,
+        token_indices: Vec<usize>,
+        expert_indices: Vec<usize>,
+        router_weights: Vec<f32>,
+        hidden_dim: usize,
+        inter_dim: usize,
+        num_experts: usize,
+        bits: u8,
+        w13_q: &Bound<'py, PyAny>,
+        w13_s: &Bound<'py, PyAny>,
+        w13_z: &Bound<'py, PyAny>,
+        w2_q: &Bound<'py, PyAny>,
+        w2_s: &Bound<'py, PyAny>,
+        w2_z: &Bound<'py, PyAny>,
+        w13_mid: Option<&Bound<'py, PyAny>>,
+        w2_mid: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyAny>, bool)> {
+        if hidden_dim == 0 {
+            return Err(PyValueError::new_err("hidden_dim must be > 0"));
+        }
+        let x_v: Vec<f32> = extract_typed_vec(x_f32, "x_f32")?;
+        if x_v.len() % hidden_dim != 0 {
+            return Err(PyValueError::new_err("x_f32 length not divisible by hidden_dim"));
+        }
+        let num_tokens = x_v.len() / hidden_dim;
+        let w13_qv: Vec<u32> = extract_typed_vec(w13_q, "w13_q")?;
+        let w13_sv: Vec<u16> = extract_typed_vec(w13_s, "w13_s")?;
+        let w13_zv: Vec<u16> = extract_typed_vec(w13_z, "w13_z")?;
+        let w2_qv: Vec<u32> = extract_typed_vec(w2_q, "w2_q")?;
+        let w2_sv: Vec<u16> = extract_typed_vec(w2_s, "w2_s")?;
+        let w2_zv: Vec<u16> = extract_typed_vec(w2_z, "w2_z")?;
+        let w13_mv: Option<Vec<u32>> = match w13_mid {
+            Some(obj) => Some(extract_typed_vec(obj, "w13_mid")?),
+            None => None,
+        };
+        let w2_mv: Option<Vec<u32>> = match w2_mid {
+            Some(obj) => Some(extract_typed_vec(obj, "w2_mid")?),
+            None => None,
+        };
+
+        let (out, dma_paused_throughout) = py
+            .allow_threads(|| {
+                self.inner.run_cold_experts_with_dma_probe(
+                    &x_v,
+                    num_tokens,
+                    &token_indices,
+                    &expert_indices,
+                    &router_weights,
+                    hidden_dim,
+                    inter_dim,
+                    num_experts,
+                    bits,
+                    &w13_qv,
+                    &w13_sv,
+                    &w13_zv,
+                    &w2_qv,
+                    &w2_sv,
+                    &w2_zv,
+                    w13_mv.as_deref(),
+                    w2_mv.as_deref(),
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        let arr = f32_vec_to_numpy(py, &out, num_tokens, hidden_dim)?;
+        Ok((arr, dma_paused_throughout))
+    }
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = (bytes_as_u32, bytes_as_u16);
     m.add_function(wrap_pyfunction!(py_pack_2plus2_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_hi_mid_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_pack_int4_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_pack_moe_octa_units, m)?)?;
     m.add_function(wrap_pyfunction!(py_repack_mlx_q4_switch_layer, m)?)?;
@@ -1278,5 +1536,6 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHybridRadixIndex>()?;
     m.add_class::<PyPagedStateSpillStore>()?;
     m.add("PyPagedStateSpillStore", m.getattr("PagedStateSpillStore")?)?;
+    m.add_class::<PyDoorbellCpuMoePool>()?;
     Ok(())
 }
