@@ -555,6 +555,9 @@ def test_spec_engine_generate_greedy_uses_q1_shadow_and_matches_exact(backend: s
 
     vocab_size, hidden_dim = 65536, 512
     model_q1 = _make_minimal_model_for_lm_head(vocab_size=vocab_size, hidden_dim=hidden_dim, backend=backend)
+    if backend == "mlx":
+        assert model_q1.q1_shadow_max_m == 1  # MLX default caps Q1_0 at M=1 (+43% vs quantized_matmul)
+    model_q1.q1_shadow_max_m = 4
     model_ref = _make_minimal_model_for_lm_head(vocab_size=vocab_size, hidden_dim=hidden_dim, backend=backend)
 
     # Synthetic drafter proposing 3 tokens so speculative verify (`M=4`) and 1-tok (`M=1`) both execute

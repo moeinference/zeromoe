@@ -228,6 +228,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self.lm_head_wt = self.lm_head_lin
 
         self.use_q1_shadow: bool = bool(use_q1_shadow)
+        self.q1_shadow_max_m: int = 1 if backend == "mlx" else 4
+        self.q1_shadow_bound_sigma: float | None = 6.0
         self.q1_shadow_lm_head: Any = None
         self._token_history: list[int] = []
         self._spec_hist_len: int | None = None
@@ -713,10 +715,11 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
     def _should_use_q1_shadow(self, m_tok: int, subset_wt: Any | None = None) -> bool:
         return (
             self.use_q1_shadow
+            and not bool(getattr(self, "_deterministic", False))
             and subset_wt is None
             and self.vocab_size >= 65536
             and (self.hidden_dim % 128) == 0
-            and 1 <= int(m_tok) <= 12
+            and 1 <= int(m_tok) <= int(self.q1_shadow_max_m)
         )
 
     def _ensure_q1_shadow_lm_head(self) -> Any:
@@ -727,6 +730,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self.lm_head_lin,
                 backend=self.backend,
                 device=self.device,
+                bound_sigma=self.q1_shadow_bound_sigma,
             )
         return self.q1_shadow_lm_head
 

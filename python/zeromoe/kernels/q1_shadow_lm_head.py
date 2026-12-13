@@ -1062,6 +1062,7 @@ class Q1ShadowLmHead:
         backend: str,
         device: Any = None,
         default_shortlist_k: int = 1024,
+        bound_sigma: float | None = None,
     ) -> Q1ShadowLmHead:
         """Lazily build `Q1ShadowLmHead` from `MLXDenseLinear` or `TorchDenseLinear` without duplicating INT4."""
         if getattr(dense_linear, "is_quant", False):
@@ -1083,13 +1084,17 @@ class Q1ShadowLmHead:
                 vocab_size,
                 hidden_dim,
             )
+            res_np = np.frombuffer(r_b, dtype=np.float16).reshape(vocab_size).copy()
+            if bound_sigma is not None and bound_sigma > 0.0:
+                scale_sig = min(1.0, float(bound_sigma) / float(np.sqrt(max(1, hidden_dim))))
+                res_np = (res_np.astype(np.float32) * scale_sig).astype(np.float16)
             return cls(
                 vocab_size=vocab_size,
                 hidden_dim=hidden_dim,
                 sign_u32_np=np.frombuffer(s_b, dtype=np.uint32).reshape(vocab_size, hidden_dim // 32).copy(),
                 means_f16_np=np.frombuffer(m_b, dtype=np.float16).reshape(vocab_size, hidden_dim // 128).copy(),
                 scales_f16_np=np.frombuffer(a_b, dtype=np.float16).reshape(vocab_size, hidden_dim // 128).copy(),
-                row_res_l2_f16_np=np.frombuffer(r_b, dtype=np.float16).reshape(vocab_size).copy(),
+                row_res_l2_f16_np=res_np,
                 backend=backend,
                 device=device,
                 default_shortlist_k=default_shortlist_k,
@@ -1098,22 +1103,32 @@ class Q1ShadowLmHead:
 
         if backend == "mlx":
             w_np = np.asarray(dense_linear.wt.T, dtype=np.float32)
-            return cls.from_float_weights(
+            sh = cls.from_float_weights(
                 w_np,
                 backend=backend,
                 device=device,
                 default_shortlist_k=default_shortlist_k,
                 default_exact_head=dense_linear,
             )
-
-        w_np = dense_linear.wt.detach().cpu().float().t().contiguous().numpy()
-        return cls.from_float_weights(
-            w_np,
-            backend=backend,
-            device=device,
-            default_shortlist_k=default_shortlist_k,
-            default_exact_head=dense_linear,
-        )
+        else:
+            w_np = dense_linear.wt.detach().cpu().float().t().contiguous().numpy()
+            sh = cls.from_float_weights(
+                w_np,
+                backend=backend,
+                device=device,
+                default_shortlist_k=default_shortlist_k,
+                default_exact_head=dense_linear,
+            )
+        if bound_sigma is not None and bound_sigma > 0.0:
+            scale_sig = min(1.0, float(bound_sigma) / float(np.sqrt(max(1, sh.hidden_dim))))
+            if sh.backend == "mlx":
+                sh.row_res_l2_f16 = (sh.row_res_l2_f16.astype(mx.float32) * scale_sig).astype(mx.float16)
+                mx.eval(sh.row_res_l2_f16)
+            elif sh.backend == "torch":
+                sh.row_res_l2_f16 = (sh.row_res_l2_f16.to(torch.float32) * scale_sig).to(torch.float16)
+                if sh.row_res_l2_f32 is not None:
+                    sh.row_res_l2_f32 = sh.row_res_l2_f16.to(torch.float32)
+        return sh
 
     @property
     def shadow_nbytes(self) -> int:
