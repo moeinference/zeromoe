@@ -22,7 +22,7 @@ from zeromoe.speculate.engine import MoESpecEngine
 def test_cmd_plan_profile_m_enables_mixmoe_25_75_by_default(capsys: pytest.CaptureFixture[str]) -> None:
     args = argparse.Namespace(
         slab=None,
-        profile="M",
+        profile=None,
         strict_int4=False,
         memory_budget_gb=None,
         vram_budget_gb=None,

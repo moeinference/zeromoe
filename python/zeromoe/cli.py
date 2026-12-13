@@ -128,7 +128,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     eff_mix_ratio = getattr(args, "mix_hbm_ratio", None)
     if args.slab and Path(args.slab).exists() and (Path(args.slab) / "manifest.json").exists():
         m = ZMoeManifest.load(Path(args.slab))
-        eff_prof = normalize_checkpoint_profile(args.profile or m.profile, hi_only=m.hi_only)
+        eff_prof = normalize_checkpoint_profile(args.profile or "M", hi_only=m.hi_only)
         full_4b_bytes = m.num_layers * m.num_experts * m.layout["hot_4bit_expert_bytes"]
         if (
             eff_mix_ratio is None
@@ -151,7 +151,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             warm_2bit_expert_bytes=m.layout["hi_record_bytes"],
             memory_budget_gb=args.memory_budget_gb,
             vram_budget_gb=args.vram_budget_gb,
-            strict_int4=strict or (m.profile == "L" and args.profile is None),
+            strict_int4=strict,
             hi_only=m.hi_only,
         )
         n_exp = m.num_experts

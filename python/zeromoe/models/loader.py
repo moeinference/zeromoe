@@ -63,7 +63,9 @@ def load_hybrid_moe_from_zmoe(
     """Load dense trunk, plan 3-tier allocation (`L`/`M`/`S` profile), and construct `HybridMoEModel`."""
     sdir = Path(slab_dir)
     manifest = ZMoeManifest.load(sdir)
-    eff_prof = normalize_checkpoint_profile(profile or manifest.profile, hi_only=manifest.hi_only)
+    # Default runtime profile is `M` (`MixMoE 25/75`) even when the on-disk `.zmoe` manifest stores full `2+2` planes
+    # (`manifest.profile == "L"`), unless the caller explicitly requested `profile="L"` or `policy="strict-int4"`.
+    eff_prof = normalize_checkpoint_profile(profile or "M", hi_only=manifest.hi_only)
     eff_policy = (
         profile_to_runtime_policy(profile, fallback_manifest_profile=manifest.profile)
         if (policy == "auto" and profile is not None)
