@@ -140,9 +140,12 @@ class ColdBankStager:
         return self.bufs[i]
 
 
+GAUSSIAN_2B_LUT: tuple[float, float, float, float] = (2.45, 5.85, 9.15, 12.55)
+
+
 @dataclass
 class Cuda2Plus2LayerBank:
-    """Dual-tier CUDA bank: `Hot 4-bit` in HBM + `Cold Hi-2bit` in HBM or Zero-Copy Pinned UVA."""
+    """Dual-tier CUDA bank: `Hot 4-bit` in HBM + `Cold Hi-2bit / Mid-1bit` in HBM or Zero-Copy Pinned UVA."""
 
     tier_map: Any
     hot_w13: Any
@@ -166,6 +169,20 @@ class Cuda2Plus2LayerBank:
     top_lo_k: int | None = None
     cold_lo_w13: Any = None
     cold_lo_w2: Any = None
+    has_cold_mid: bool = False
+    cold_mid_w13: Any = None
+    cold_mid_w2: Any = None
+    use_gaussian_lut: bool = False
+    has_outliers: bool = False
+    max_outliers: int = 0
+    hot_w13_out_idx: Any = None
+    hot_w13_out_w: Any = None
+    hot_w2_out_idx: Any = None
+    hot_w2_out_w: Any = None
+    cold_w13_out_idx: Any = None
+    cold_w13_out_w: Any = None
+    cold_w2_out_idx: Any = None
+    cold_w2_out_w: Any = None
     _pinned_refs: tuple[Any, ...] = field(default=(), repr=False)
     cache_map: Any = None
     cache_w13: Any = None
@@ -179,14 +196,72 @@ class Cuda2Plus2LayerBank:
     # `.zmoe v2` progressive `2+1+1` (`M3` `Mid`-plane + `Gaussian LUT` + `FP16` outlier columns)
     is_v2: bool = False
     v2_profile: str = "M"
-    cold_mid_w13: Any = None
-    cold_mid_w2: Any = None
     out13_idx: Any = None
     out13_w: Any = None
     out13_cnt: Any = None
     out2_idx: Any = None
     out2_w: Any = None
     out2_cnt: Any = None
+
+    def __post_init__(self) -> None:
+        if self.cold_mid_w13 is not None and self.cold_mid_w2 is not None:
+            self.has_cold_mid = True
+        if self.is_v2 and not self.use_gaussian_lut:
+            self.use_gaussian_lut = True
+        if not HAS_TORCH or self.has_outliers or (self.out13_idx is None and self.out2_idx is None):
+            return
+        k13 = int(self.out13_idx.shape[1]) if (self.out13_idx is not None and self.out13_idx.ndim == 2) else 0
+        k2 = int(self.out2_idx.shape[1]) if (self.out2_idx is not None and self.out2_idx.ndim == 2) else 0
+        k_out = max(k13, k2)
+        if k_out <= 0:
+            return
+        dev = self.tier_map.device
+        n_hot = int(self.hot_w13.shape[0]) if self.hot_w13 is not None else 0
+        n_cold = int(self.cold_w13.shape[0]) if self.cold_w13 is not None else 0
+        n_exp_out = int(self.out13_idx.shape[0]) if self.out13_idx is not None else int(self.out2_idx.shape[0])
+        tmap_cpu = self.tier_map[:n_exp_out].detach().cpu().tolist()
+
+        def _split_tier_outliers(
+            idx_e: Any, w_e: Any, cnt_e: Any, out_rows: int
+        ) -> tuple[Any, Any, Any, Any]:
+            h_idx = torch.full((max(1, n_hot), k_out), -1, device=dev, dtype=torch.int32)
+            h_w = torch.zeros((max(1, n_hot), out_rows, k_out), device=dev, dtype=torch.float16)
+            c_idx = torch.full((max(1, n_cold), k_out), -1, device=dev, dtype=torch.int32)
+            c_w = torch.zeros((max(1, n_cold), out_rows, k_out), device=dev, dtype=torch.float16)
+            if idx_e is None or w_e is None:
+                return h_idx, h_w, c_idx, c_w
+            ke = int(idx_e.shape[1])
+            cnt_list = cnt_e.detach().cpu().tolist() if cnt_e is not None else [ke] * n_exp_out
+            idx_d = idx_e.to(dev, torch.int32)
+            w_d = w_e.to(dev, torch.float16)
+            for eid, code in enumerate(tmap_cpu):
+                c_n = max(0, min(ke, int(cnt_list[eid])))
+                if c_n <= 0:
+                    continue
+                if code >= 0 and code < n_hot:
+                    h_idx[code, :c_n] = idx_d[eid, :c_n]
+                    h_w[code, :, :c_n] = w_d[eid, :, :c_n]
+                elif code <= -2:
+                    cs = -(code + 2)
+                    if cs < n_cold:
+                        c_idx[cs, :c_n] = idx_d[eid, :c_n]
+                        c_w[cs, :, :c_n] = w_d[eid, :, :c_n]
+            return h_idx, h_w, c_idx, c_w
+
+        (
+            self.hot_w13_out_idx,
+            self.hot_w13_out_w,
+            self.cold_w13_out_idx,
+            self.cold_w13_out_w,
+        ) = _split_tier_outliers(self.out13_idx, self.out13_w, self.out13_cnt, 2 * self.inter_dim)
+        (
+            self.hot_w2_out_idx,
+            self.hot_w2_out_w,
+            self.cold_w2_out_idx,
+            self.cold_w2_out_w,
+        ) = _split_tier_outliers(self.out2_idx, self.out2_w, self.out2_cnt, self.hidden_dim)
+        self.max_outliers = k_out
+        self.has_outliers = True
 
     def enable_cold_cache(self, cache_cap: int = 24) -> bool:
         """Allocate a static HBM cold-expert cache (`cache_cap` slots) for draft-overlapped PCIe bulk DMA."""
@@ -225,7 +300,7 @@ def reference_2plus2_moe_pytorch(
     *,
     return_slots: bool = False,
 ) -> Any:
-    """Exact FP32 PyTorch reference for `2+2` Bit-Plane MoE (`Hot 4-bit` + `Cold Hi-2bit` unbiased midpoint)."""
+    """Exact FP32 reference for `2+2` / `.zmoe v2` `2+1+1` MoE (`Hot 4b`, `Cold 2b/3b`, Gaussian LUT, outliers)."""
     dev = x.device
     m_tok, k_dim = x.shape
     inter = bank.inter_dim
@@ -235,18 +310,36 @@ def reference_2plus2_moe_pytorch(
     shifts4 = (torch.arange(8, device=dev, dtype=torch.int32) * 4).view(1, 1, 8)
     shifts2 = (torch.arange(16, device=dev, dtype=torch.int32) * 2).view(1, 1, 16)
     shifts1 = torch.arange(32, device=dev, dtype=torch.int32).view(1, 1, 32)
-    gauss_lut = torch.tensor([2.45, 5.85, 9.15, 12.55], device=dev, dtype=torch.float32)
+    gauss_lut = (
+        torch.tensor(GAUSSIAN_2B_LUT, device=dev, dtype=torch.float32)
+        if (getattr(bank, "use_gaussian_lut", False) or getattr(bank, "is_v2", False))
+        else None
+    )
+
+    def _apply_outliers(w: Any, out_idx: Any, out_w: Any) -> Any:
+        if out_idx is None or out_w is None:
+            return w
+        idx_d = out_idx.to(dev)
+        valid = idx_d >= 0
+        if bool(valid.any().item()):
+            w = w.clone()
+            w.index_add_(1, idx_d[valid].to(torch.int64), out_w.to(dev, torch.float32)[:, valid])
+        return w
 
     def _deq_hot(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
         q = ((qw.to(dev).unsqueeze(-1) >> shifts4) & 0xF).reshape(out_r, in_c // 64, 64).to(torch.float32)
         w = zr.to(dev, torch.float32).unsqueeze(-1) + sc.to(dev, torch.float32).unsqueeze(-1) * q
         return w.reshape(out_r, in_c)
 
-    def _deq_cold(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
+    def _deq_cold(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int, *, q_mid_w: Any = None) -> Any:
         q = ((qw.to(dev).unsqueeze(-1) >> shifts2) & 0x3).reshape(out_r, in_c // 64, 64)
         s4 = sc.to(dev, torch.float32).unsqueeze(-1)
         z4 = zr.to(dev, torch.float32).unsqueeze(-1)
-        if bank.is_v2:
+        if q_mid_w is not None:
+            qm = ((q_mid_w.to(dev).unsqueeze(-1) >> shifts1) & 0x1).reshape(out_r, in_c // 64, 64)
+            code = 2.0 * ((q << 1) | qm).to(torch.float32) + 0.5
+            w = z4 + s4 * code
+        elif gauss_lut is not None:
             w = z4 + s4 * gauss_lut[q.to(torch.int64)]
         else:
             w = (z4 + 1.5 * s4) + (4.0 * s4) * q.to(torch.float32)
@@ -272,9 +365,19 @@ def reference_2plus2_moe_pytorch(
     use_nested = bool(
         bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
     )
-    use_m3 = bool(bank.cold_mid_w13 is not None and bank.cold_mid_w2 is not None)
-    has_out13 = bank.out13_cnt is not None and bank.out13_idx is not None and bank.out13_w is not None
-    has_out2 = bank.out2_cnt is not None and bank.out2_idx is not None and bank.out2_w is not None
+    use_mid = bool(
+        (getattr(bank, "has_cold_mid", False) or getattr(bank, "is_v2", False))
+        and getattr(bank, "cold_mid_w13", None) is not None
+        and getattr(bank, "cold_mid_w2", None) is not None
+    )
+    use_m3 = use_mid
+    use_outliers = bool(getattr(bank, "has_outliers", False))
+    has_out13 = (not use_outliers) and (
+        bank.out13_cnt is not None and bank.out13_idx is not None and bank.out13_w is not None
+    )
+    has_out2 = (not use_outliers) and (
+        bank.out2_cnt is not None and bank.out2_idx is not None and bank.out2_w is not None
+    )
 
     for m in range(m_tok):
         xm = x[m].to(torch.float32)
@@ -292,6 +395,11 @@ def reference_2plus2_moe_pytorch(
             if code >= 0:
                 w13 = _deq_hot(bank.hot_w13[code], bank.hot_s13[code], bank.hot_z13[code], 2 * inter, k_dim)
                 w2 = _deq_hot(bank.hot_w2[code], bank.hot_s2[code], bank.hot_z2[code], k_dim, inter)
+                if use_outliers:
+                    if bank.hot_w13_out_idx is not None and bank.hot_w13_out_w is not None:
+                        w13 = _apply_outliers(w13, bank.hot_w13_out_idx[code], bank.hot_w13_out_w[code])
+                    if bank.hot_w2_out_idx is not None and bank.hot_w2_out_w is not None:
+                        w2 = _apply_outliers(w2, bank.hot_w2_out_idx[code], bank.hot_w2_out_w[code])
             elif code <= -2:
                 c_slot = -(code + 2)
                 if use_nested and (top_j_slots is None or s in top_j_slots):
@@ -330,9 +438,26 @@ def reference_2plus2_moe_pytorch(
                     )
                 else:
                     w13 = _deq_cold(
-                        bank.cold_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot], 2 * inter, k_dim
+                        bank.cold_w13[c_slot],
+                        bank.cold_s13[c_slot],
+                        bank.cold_z13[c_slot],
+                        2 * inter,
+                        k_dim,
+                        q_mid_w=bank.cold_mid_w13[c_slot] if use_mid else None,
                     )
-                    w2 = _deq_cold(bank.cold_w2[c_slot], bank.cold_s2[c_slot], bank.cold_z2[c_slot], k_dim, inter)
+                    w2 = _deq_cold(
+                        bank.cold_w2[c_slot],
+                        bank.cold_s2[c_slot],
+                        bank.cold_z2[c_slot],
+                        k_dim,
+                        inter,
+                        q_mid_w=bank.cold_mid_w2[c_slot] if use_mid else None,
+                    )
+                if use_outliers:
+                    if bank.cold_w13_out_idx is not None and bank.cold_w13_out_w is not None:
+                        w13 = _apply_outliers(w13, bank.cold_w13_out_idx[c_slot], bank.cold_w13_out_w[c_slot])
+                    if bank.cold_w2_out_idx is not None and bank.cold_w2_out_w is not None:
+                        w2 = _apply_outliers(w2, bank.cold_w2_out_idx[c_slot], bank.cold_w2_out_w[c_slot])
             else:
                 continue
             gu = torch.matmul(w13, xm)

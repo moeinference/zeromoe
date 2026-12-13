@@ -309,6 +309,7 @@ class CUDAGraphDecodeMixin:
                             precomputed_shared_out=y_shared,
                             return_gate_logit=True,
                         )
+                        eff_top_k = int(slot_out.shape[0]) // m_tok
                         if nxt_gr is not None and self.hidden_dim <= 4096:
                             h4, nxt_norm = triton_slot_sum_hc_apply_and_rmsnorm(
                                 h_mid,
@@ -317,7 +318,7 @@ class CUDAGraphDecodeMixin:
                                 mlp_inj,
                                 nxt_gr.hc_norm_w,
                                 nxt_gr.eps,
-                                top_k=blk.moe.router.top_k,
+                                top_k=eff_top_k,
                                 shared_gate_logit=sh_gate,
                             )
                             next_attn_read = nxt_gr.read_from_normed(nxt_norm)
@@ -327,7 +328,7 @@ class CUDAGraphDecodeMixin:
                                 slot_out,
                                 sh_out,
                                 mlp_inj,
-                                top_k=blk.moe.router.top_k,
+                                top_k=eff_top_k,
                                 shared_gate_logit=sh_gate,
                             )
                     else:
@@ -415,6 +416,7 @@ class CUDAGraphDecodeMixin:
                             precomputed_shared_out=y_shared,
                             return_gate_logit=True,
                         )
+                        eff_top_k = int(slot_out.shape[0]) // m_tok
                         if idx + 1 < n_blk:
                             nxt_norm = self.blocks[idx + 1].input_norm
                             assert nxt_norm is not None
@@ -424,7 +426,7 @@ class CUDAGraphDecodeMixin:
                                 sh_out,
                                 nxt_norm.weight,
                                 nxt_norm.eps,
-                                top_k=blk.moe.router.top_k,
+                                top_k=eff_top_k,
                                 shared_gate_logit=sh_gate,
                             )
                         else:
@@ -435,7 +437,7 @@ class CUDAGraphDecodeMixin:
                                 sh_out,
                                 self.final_norm.weight,
                                 self.final_norm.eps,
-                                top_k=blk.moe.router.top_k,
+                                top_k=eff_top_k,
                                 shared_gate_logit=sh_gate,
                             )
                     else:

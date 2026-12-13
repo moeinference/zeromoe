@@ -132,8 +132,91 @@ class TieredMoELayer:
         self.cuda_runner = cuda_runner
         if backend == "torch" and self.cuda_runner is None:
             self.cuda_runner = CudaTwoStreamMoERunner(device=device)
+        self.has_folded_shared: bool = False
+        self.folded_shared_expert_id: int = -1
+        self.folded_shared_hot_slot: int = -1
+        self._folded_eid_buf: Any = None
+        self._folded_one_buf: Any = None
 
         self.sync_resident_device_bank()
+
+    def can_fold_shared_expert(self) -> bool:
+        """Return True when `shared_expert` matches `inter_dim` and is Group-64 INT4 quantized."""
+        if self.backend != "torch" or self.shared_expert is None:
+            return False
+        if int(self.shared_expert.inter_dim) != int(self.inter_dim):
+            return False
+        if self.hidden_dim < 64 or (self.hidden_dim % 64) != 0 or self.inter_dim < 64 or (self.inter_dim % 64) != 0:
+            return False
+        w13_lin = getattr(self.shared_expert, "w13_lin", None)
+        w2_lin = getattr(self.shared_expert, "w2_lin", None)
+        if w13_lin is None or w2_lin is None:
+            return False
+        both_dev_q = bool(getattr(w13_lin, "is_quant", False) and getattr(w2_lin, "is_quant", False))
+        both_pre_q = bool(
+            getattr(w13_lin, "prepacked_int4", None) is not None
+            and getattr(w2_lin, "prepacked_int4", None) is not None
+        )
+        return both_dev_q or both_pre_q
+
+    def _extract_shared_int4_tensors(self, dev: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
+        assert self.shared_expert is not None
+        w13_lin = self.shared_expert.w13_lin
+        w2_lin = self.shared_expert.w2_lin
+        if w13_lin.is_quant and w2_lin.is_quant:
+            return (
+                w13_lin.qw,
+                w13_lin.scales,
+                w13_lin.biases,
+                w2_lin.qw,
+                w2_lin.scales,
+                w2_lin.biases,
+            )
+        p13 = w13_lin.prepacked_int4
+        p2 = w2_lin.prepacked_int4
+        assert p13 is not None and p2 is not None
+        return (
+            torch.as_tensor(p13.qweight.view(np.int32), device=dev, dtype=torch.int32).contiguous(),
+            torch.as_tensor(p13.scales, device=dev, dtype=torch.float16).contiguous(),
+            torch.as_tensor(p13.biases, device=dev, dtype=torch.float16).contiguous(),
+            torch.as_tensor(p2.qweight.view(np.int32), device=dev, dtype=torch.int32).contiguous(),
+            torch.as_tensor(p2.scales, device=dev, dtype=torch.float16).contiguous(),
+            torch.as_tensor(p2.biases, device=dev, dtype=torch.float16).contiguous(),
+        )
+
+    def _append_folded_shared_slot(self, x: Any, topk_ids: Any, topk_weights: Any) -> tuple[Any, Any]:
+        """Append virtual expert `num_experts` at `slot = top_k` with weight `sigmoid(gate_logit)` or `1.0`."""
+        assert self.shared_expert is not None
+        m_tok = int(x.shape[0])
+        if (
+            self._folded_eid_buf is None
+            or self._folded_eid_buf.device != topk_ids.device
+            or self._folded_eid_buf.dtype != topk_ids.dtype
+        ):
+            self._folded_eid_buf = torch.full(
+                (16, 1), self.folded_shared_expert_id, device=topk_ids.device, dtype=topk_ids.dtype
+            )
+        eid_col = (
+            self._folded_eid_buf[:m_tok]
+            if m_tok <= 16
+            else torch.full((m_tok, 1), self.folded_shared_expert_id, device=topk_ids.device, dtype=topk_ids.dtype)
+        )
+        sh_w = self.shared_expert.compute_gate_weight_torch(x)
+        if sh_w is None:
+            if (
+                self._folded_one_buf is None
+                or self._folded_one_buf.device != topk_weights.device
+                or self._folded_one_buf.dtype != topk_weights.dtype
+            ):
+                self._folded_one_buf = torch.ones((16, 1), device=topk_weights.device, dtype=topk_weights.dtype)
+            w_col = (
+                self._folded_one_buf[:m_tok]
+                if m_tok <= 16
+                else torch.ones((m_tok, 1), device=topk_weights.device, dtype=topk_weights.dtype)
+            )
+        else:
+            w_col = sh_w.to(topk_weights.dtype)
+        return torch.cat([topk_ids, eid_col], dim=1), torch.cat([topk_weights, w_col], dim=1)
 
     def sync_resident_device_bank(self) -> None:
         """Upload or refresh resident `Tier 0 (4-bit)` + `Tier 1 (2-bit)` layer banks from `TieredExpertPool`."""
@@ -257,34 +340,74 @@ class TieredMoELayer:
                 return get_uva_tensor_view(cpu_t, device=dev)
             return torch.as_tensor(arr, device=dev, dtype=dt).contiguous()
 
+        fold_shared = self.can_fold_shared_expert()
+        if fold_shared:
+            v_hot_slot = len(hot_items)
+            eff_tmap_np = np.empty((self.num_experts + 1,), dtype=np.int32)
+            eff_tmap_np[: self.num_experts] = tmap_np
+            eff_tmap_np[self.num_experts] = v_hot_slot
+            expected_hot_count = len(hot_items) + 1
+            self.has_folded_shared = True
+            self.folded_shared_expert_id = self.num_experts
+            self.folded_shared_hot_slot = v_hot_slot
+        else:
+            eff_tmap_np = tmap_np
+            expected_hot_count = max(1, len(hot_items))
+            self.has_folded_shared = False
+            self.folded_shared_expert_id = -1
+            self.folded_shared_hot_slot = -1
+
         if (
             self.cuda_bank is not None
-            and self.cuda_bank.tier_map.shape == tmap_np.shape
-            and self.cuda_bank.hot_w13.shape[0] == max(1, len(hot_items))
+            and self.cuda_bank.tier_map.shape == eff_tmap_np.shape
+            and self.cuda_bank.hot_w13.shape[0] == expected_hot_count
             and self.cuda_bank.cold_w13.shape[0] == max(1, len(cold_items))
             and self.cuda_bank.has_nested_lo == bool(lo_items)
         ):
-            self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, dtype=torch.int32))
+            self.cuda_bank.tier_map.copy_(torch.as_tensor(eff_tmap_np, dtype=torch.int32))
             if hot_items:
-                self.cuda_bank.hot_w13.copy_(_th_stk(hot_items, 0, (2 * n, k // 8), torch.int32))
-                self.cuda_bank.hot_s13.copy_(_th_stk(hot_items, 1, (2 * n, k // 64), torch.float16))
-                self.cuda_bank.hot_z13.copy_(_th_stk(hot_items, 2, (2 * n, k // 64), torch.float16))
-                self.cuda_bank.hot_w2.copy_(_th_stk(hot_items, 3, (k, n // 8), torch.int32))
-                self.cuda_bank.hot_s2.copy_(_th_stk(hot_items, 4, (k, n // 64), torch.float16))
-                self.cuda_bank.hot_z2.copy_(_th_stk(hot_items, 5, (k, n // 64), torch.float16))
+                n_h = len(hot_items)
+                self.cuda_bank.hot_w13[:n_h].copy_(_th_stk(hot_items, 0, (2 * n, k // 8), torch.int32))
+                self.cuda_bank.hot_s13[:n_h].copy_(_th_stk(hot_items, 1, (2 * n, k // 64), torch.float16))
+                self.cuda_bank.hot_z13[:n_h].copy_(_th_stk(hot_items, 2, (2 * n, k // 64), torch.float16))
+                self.cuda_bank.hot_w2[:n_h].copy_(_th_stk(hot_items, 3, (k, n // 8), torch.int32))
+                self.cuda_bank.hot_s2[:n_h].copy_(_th_stk(hot_items, 4, (k, n // 64), torch.float16))
+                self.cuda_bank.hot_z2[:n_h].copy_(_th_stk(hot_items, 5, (k, n // 64), torch.float16))
         else:
             # In Profile N (`is_nested`), ALL Hi-2.5b planes stay in fast HBM (`uva=False`) while ONLY Lo-2.0b
             # refinement planes (`0.75 MiB`/expert) live in pinned host UVA (`uva=self.use_cuda_uva_for_warm`)!
             hi_uva = self.use_cuda_uva_for_warm and (not is_nested)
             lo_uva = self.use_cuda_uva_for_warm
+            hw13 = _th_stk(hot_items, 0, (2 * n, k // 8), torch.int32)
+            hs13 = _th_stk(hot_items, 1, (2 * n, k // 64), torch.float16)
+            hz13 = _th_stk(hot_items, 2, (2 * n, k // 64), torch.float16)
+            hw2 = _th_stk(hot_items, 3, (k, n // 8), torch.int32)
+            hs2 = _th_stk(hot_items, 4, (k, n // 64), torch.float16)
+            hz2 = _th_stk(hot_items, 5, (k, n // 64), torch.float16)
+            if fold_shared:
+                sw13_q, sw13_s, sw13_z, sw2_q, sw2_s, sw2_z = self._extract_shared_int4_tensors(dev)
+                if hot_items:
+                    hw13 = torch.cat([hw13, sw13_q.unsqueeze(0)], dim=0).contiguous()
+                    hs13 = torch.cat([hs13, sw13_s.unsqueeze(0)], dim=0).contiguous()
+                    hz13 = torch.cat([hz13, sw13_z.unsqueeze(0)], dim=0).contiguous()
+                    hw2 = torch.cat([hw2, sw2_q.unsqueeze(0)], dim=0).contiguous()
+                    hs2 = torch.cat([hs2, sw2_s.unsqueeze(0)], dim=0).contiguous()
+                    hz2 = torch.cat([hz2, sw2_z.unsqueeze(0)], dim=0).contiguous()
+                else:
+                    hw13 = sw13_q.unsqueeze(0).contiguous()
+                    hs13 = sw13_s.unsqueeze(0).contiguous()
+                    hz13 = sw13_z.unsqueeze(0).contiguous()
+                    hw2 = sw2_q.unsqueeze(0).contiguous()
+                    hs2 = sw2_s.unsqueeze(0).contiguous()
+                    hz2 = sw2_z.unsqueeze(0).contiguous()
             self.cuda_bank = Cuda2Plus2LayerBank(
-                tier_map=torch.as_tensor(tmap_np, device=dev, dtype=torch.int32),
-                hot_w13=_th_stk(hot_items, 0, (2 * n, k // 8), torch.int32),
-                hot_s13=_th_stk(hot_items, 1, (2 * n, k // 64), torch.float16),
-                hot_z13=_th_stk(hot_items, 2, (2 * n, k // 64), torch.float16),
-                hot_w2=_th_stk(hot_items, 3, (k, n // 8), torch.int32),
-                hot_s2=_th_stk(hot_items, 4, (k, n // 64), torch.float16),
-                hot_z2=_th_stk(hot_items, 5, (k, n // 64), torch.float16),
+                tier_map=torch.as_tensor(eff_tmap_np, device=dev, dtype=torch.int32),
+                hot_w13=hw13,
+                hot_s13=hs13,
+                hot_z13=hz13,
+                hot_w2=hw2,
+                hot_s2=hs2,
+                hot_z2=hz2,
                 cold_w13=_th_stk(cold_items, 0, (2 * n, k // 16), torch.int32, uva=hi_uva),
                 cold_s13=_th_stk(cold_items, 1, (2 * n, k // 64), torch.float16, uva=hi_uva),
                 cold_z13=_th_stk(cold_items, 2, (2 * n, k // 64), torch.float16, uva=hi_uva),
@@ -293,7 +416,7 @@ class TieredMoELayer:
                 cold_z2=_th_stk(cold_items, 5, (k, n // 64), torch.float16, uva=hi_uva),
                 hidden_dim=k,
                 inter_dim=n,
-                has_hot=bool(hot_items),
+                has_hot=bool(hot_items) or fold_shared,
                 has_cold=bool(cold_items),
                 has_nested_lo=bool(lo_items),
                 cold_lo_w13=_th_stk(lo_items, 0, (2 * n, k // 16), torch.int32, uva=lo_uva) if lo_items else None,
@@ -365,7 +488,7 @@ class TieredMoELayer:
             self.cuda_bank.cold_w2[w_slot].copy_(torch.from_numpy(ce.w2_q_hi.view(np.int32)))
             self.cuda_bank.cold_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
             self.cuda_bank.cold_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
-        self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
+        self.cuda_bank.tier_map[: self.num_experts].copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
         new_mask = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
         if self._resident_mask_dev is not None and self._resident_mask_dev.shape == new_mask.shape:
             self._resident_mask_dev.copy_(new_mask)
@@ -454,7 +577,7 @@ class TieredMoELayer:
                 c_w2[w_slot].copy_(torch.from_numpy(ce.w2_q_hi.view(np.int32)))
                 c_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
                 c_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
-        self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
+        self.cuda_bank.tier_map[: self.num_experts].copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
         if self.cuda_bank.cache_map is not None:
             self.cuda_bank.cache_map.fill_(-1)
         new_mask = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
@@ -497,7 +620,7 @@ class TieredMoELayer:
         ):
             from zeromoe.speculate.expert_budget import apply_expert_budget_torch
 
-            res_mask = (self.cuda_bank.tier_map >= 0) if self.cuda_bank is not None else None
+            res_mask = (self.cuda_bank.tier_map[: self.num_experts] >= 0) if self.cuda_bank is not None else None
             topk_ids, topk_weights = apply_expert_budget_torch(
                 topk_ids,
                 topk_weights,
@@ -522,6 +645,7 @@ class TieredMoELayer:
             elif self.backend == "mlx":
                 self._prev_mlx_topk_ids = self._last_mlx_topk_ids
                 self._last_mlx_topk_ids = topk_ids
+        folded_active = False
         if self.is_mode_a or is_rss_draft:
             if self.backend == "mlx":
                 assert self.metal_bank is not None
@@ -542,10 +666,14 @@ class TieredMoELayer:
             else:
                 assert self.cuda_bank is not None and self.cuda_runner is not None
                 skip_cold = is_rss_draft and self.use_cuda_uva_for_warm
+                eff_ids, eff_weights = topk_ids, topk_weights
+                if self.has_folded_shared and precomputed_shared_out is None:
+                    eff_ids, eff_weights = self._append_folded_shared_slot(x, topk_ids, topk_weights)
+                    folded_active = True
                 routed_out = self.cuda_runner.forward(
                     x,
-                    topk_ids,
-                    topk_weights,
+                    eff_ids,
+                    eff_weights,
                     self.cuda_bank,
                     skip_cold=skip_cold,
                     stage_override=stage_override,
@@ -570,7 +698,7 @@ class TieredMoELayer:
 
         if precomputed_shared_out is not None:
             routed_out = routed_out + precomputed_shared_out
-        elif self.shared_expert is not None:
+        elif (not folded_active) and self.shared_expert is not None:
             if HAS_FUSED_TRITON and self.backend == "torch" and x.is_cuda:
                 routed_out = self.shared_expert.forward_and_add_cuda(x, routed_out)
             else:
@@ -585,9 +713,9 @@ class TieredMoELayer:
         precomputed_shared_out: Any | None = None,
         return_gate_logit: bool = False,
     ) -> Any:
-        """Mode A PyTorch/CUDA fast path returning unreduced `slot_out [M * top_k, H]` + shared expert output.
+        """Mode A PyTorch/CUDA fast path returning unreduced `slot_out [M * eff_top_k, H]` + shared expert output.
 
-        Lets `cuda_graph.py` fuse fixed-order `top_k` slot summation + gated SharedExpert directly into
+        Lets `cuda_graph.py` fuse fixed-order `eff_top_k` slot summation + gated SharedExpert directly into
         `triton_slot_sum_hc_apply` (4-stream) or `triton_slot_sum_residual_add_rmsnorm` (1-stream) with `0` atomics.
         """
         assert self.backend == "torch" and self.cuda_bank is not None and self.cuda_runner is not None
@@ -601,7 +729,7 @@ class TieredMoELayer:
         ):
             from zeromoe.speculate.expert_budget import apply_expert_budget_torch
 
-            res_mask = self.cuda_bank.tier_map >= 0
+            res_mask = self.cuda_bank.tier_map[: self.num_experts] >= 0
             topk_ids, topk_weights = apply_expert_budget_torch(
                 topk_ids,
                 topk_weights,
@@ -611,10 +739,15 @@ class TieredMoELayer:
                 resident_bonus=self.resident_bonus,
             )
         skip_cold = is_rss_draft and self.use_cuda_uva_for_warm
+        eff_ids, eff_weights = topk_ids, topk_weights
+        folded_active = False
+        if self.has_folded_shared and precomputed_shared_out is None:
+            eff_ids, eff_weights = self._append_folded_shared_slot(x, topk_ids, topk_weights)
+            folded_active = True
         slot_out = self.cuda_runner.forward(
             x,
-            topk_ids,
-            topk_weights,
+            eff_ids,
+            eff_weights,
             self.cuda_bank,
             skip_cold=skip_cold,
             stage_override=stage_override,
@@ -622,7 +755,7 @@ class TieredMoELayer:
         )
         if precomputed_shared_out is not None:
             return (slot_out, precomputed_shared_out, None) if return_gate_logit else (slot_out, precomputed_shared_out)
-        if self.shared_expert is None:
+        if folded_active or self.shared_expert is None:
             return (slot_out, None, None) if return_gate_logit else (slot_out, None)
         if return_gate_logit:
             sh_raw, sh_gate = self.shared_expert.forward_ungated_with_logit(x)
