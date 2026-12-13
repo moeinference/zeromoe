@@ -367,6 +367,9 @@ def pull_and_build_hf_slab(
     hi_only: bool = False,
     profile: str | None = None,
     mtp_repo_id: str | None = None,
+    format_version: int = 1,
+    kld_dense: bool | None = None,
+    max_outliers: int = 8,
 ) -> ZMoeManifest:
     """True shard-by-shard streaming downloader & `.zmoe` converter (`<= 1` shard temp disk overhead!)."""
     from huggingface_hub import HfApi, hf_hub_download
@@ -445,6 +448,9 @@ def pull_and_build_hf_slab(
         profile=norm_prof,
         shard_iterator=_stream_shards(),
         mtp_repo_id=mtp_repo_id,
+        format_version=format_version,
+        kld_dense=kld_dense,
+        max_outliers=max_outliers,
     )
     if delete_shards_after_pack:
         shutil.rmtree(stage_dir, ignore_errors=True)
