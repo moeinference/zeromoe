@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from zeromoe.blocks import linear_norm
 from zeromoe.blocks.linear_norm import MLXDenseLinear, TorchDenseLinear, preferred_torch_dtype
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 
@@ -170,7 +171,12 @@ class MoERouter:
     def __call__(self, x: Any, *, resident_mask: Any | None = None) -> tuple[Any, Any]:
         """Return `(topk_ids [M, top_k] int32, topk_weights [M, top_k] fp16)`."""
         if self.backend == "mlx":
-            logits = mx.matmul(x, self.wt).astype(mx.float32)
+            m_x = int(x.shape[0])
+            if linear_norm._MLX_DENSE_DETERMINISTIC and 1 < m_x <= 16:
+                raw_mm = mx.concatenate([mx.matmul(x[i : i + 1], self.wt) for i in range(m_x)], axis=0)
+            else:
+                raw_mm = mx.matmul(x, self.wt)
+            logits = raw_mm.astype(mx.float32)
             probs = mx.softmax(logits, axis=-1) if self.scoring == "softmax" else mx.sigmoid(logits)
             sel_scores = probs + self.bias[None, :] if self.bias is not None else probs
 
@@ -553,6 +559,12 @@ class FourStreamGatedResidual:
     def read_reference(self, hyper: Any) -> tuple[Any, Any | None]:
         """Exact unfused reference for `read()` (`[S, 4, H] -> (mixed [S, H], inject [S, 4] | None)`)."""
         if self.backend == "mlx":
+            s_m = int(hyper.shape[0])
+            if linear_norm._MLX_DENSE_DETERMINISTIC and 1 < s_m <= 16:
+                parts = [self.read_reference(hyper[i : i + 1]) for i in range(s_m)]
+                mx_cat = mx.concatenate([p[0] for p in parts], axis=0)
+                inj_cat = mx.concatenate([p[1] for p in parts], axis=0) if parts[0][1] is not None else None
+                return mx_cat, inj_cat
             if self._down_inj_wt is not None:
                 return _mlx_hc_read_inj(hyper, self.hc_norm_w, self._down_inj_wt, self.up_wt, self._eps_mlx)
             mixed = _mlx_hc_read_no_inj(hyper, self.hc_norm_w, self.down_wt, self.up_wt, self._eps_mlx)
@@ -701,6 +713,16 @@ class FourStreamGatedResidual:
             mixed, nxt_inj = next_gr.read(h_next)
             return h_next, mixed, nxt_inj
         if self.backend == "mlx":
+            s_m = int(hyper.shape[0])
+            if linear_norm._MLX_DENSE_DETERMINISTIC and 1 < s_m <= 16:
+                parts = [
+                    self.apply_and_read_next(hyper[i : i + 1], block_out[i : i + 1], inject[i : i + 1], next_gr)
+                    for i in range(s_m)
+                ]
+                h_cat = mx.concatenate([p[0] for p in parts], axis=0)
+                m_cat = mx.concatenate([p[1] for p in parts], axis=0)
+                i_cat = mx.concatenate([p[2] for p in parts], axis=0) if parts[0][2] is not None else None
+                return h_cat, m_cat, i_cat
             if next_gr._down_inj_wt is not None:
                 return _mlx_hc_apply_and_read_inj(
                     hyper,

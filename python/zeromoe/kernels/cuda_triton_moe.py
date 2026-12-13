@@ -1762,7 +1762,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (n2 * k_words2)
         s_base = eff_slot * (n2 * n_groups)
@@ -1916,7 +1916,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (N * k_words2)
         s_base = eff_slot * (N * n_groups)
@@ -2052,7 +2052,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (n2 * k_words2)
         s_base = eff_slot * (n2 * n_groups)
@@ -2266,7 +2266,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (N * k_words2)
         s_base = eff_slot * (N * n_groups)
@@ -2603,7 +2603,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (n2 * k_words2)
         s_base = eff_slot * (n2 * n_groups)
@@ -2833,7 +2833,7 @@ if HAS_TRITON:
         c_slot = tl.load(cache_map_ptr + local_slot) if HAS_CACHE else -1
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
-        use_stage = HAS_STAGE and (not use_cache) and (s_slot >= 0)
+        use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
         eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
         w_base = eff_slot * (N * k_words2)
         s_base = eff_slot * (N * n_groups)
