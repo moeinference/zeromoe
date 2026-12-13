@@ -82,6 +82,7 @@ class TieredExpertPool:
         layer_hot_masks: list[list[bool]] | None = None,
         use_entropy_budgets: bool = False,
         profile: str | None = None,
+        ssd_stripe_dirs: list[str | Path] | None = None,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
@@ -219,12 +220,21 @@ class TieredExpertPool:
 
             self.outliers = {k: v for k, v in load_file(str(outliers_path)).items() if not k.startswith("_")}
 
+        self.ssd_stripe_dirs: list[Path] = [Path(d) for d in ssd_stripe_dirs] if ssd_stripe_dirs else []
+        hi_stripe_paths: list[str] | None = None
+        if self.ssd_stripe_dirs:
+            hi_stripe_paths = [
+                str(d if d.is_file() else (d / "experts_hi.bin"))
+                for d in self.ssd_stripe_dirs
+            ]
+        self._hi_stripe_paths = hi_stripe_paths
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
             self.num_layers,
             self.num_experts,
             self.layout.hi_record_bytes,
             nocache=nocache_ssd,
+            stripe_paths=hi_stripe_paths,
         )
         min_ar = max(1, max(self.layer_hot_caps, default=0), max(self.layer_warm_caps, default=0))
         hi_slots = (
@@ -302,6 +312,9 @@ class TieredExpertPool:
         self._direct_free_slots: list[int] = list(range(n_ar - 1, -1, -1))
         self._direct_active_slots: set[int] = set()
         self._direct_prefetched_keys: set[tuple[int, int]] = set()
+        self._pending_direct_wave: list[tuple[tuple[int, int], int]] = []
+        self._pending_direct_epoch: int = 0
+        self._cancelled_pending_epoch: int = 0
         self._direct_layer_ver: list[int] = [0] * self.num_layers
         self._lfu_np: np.ndarray = np.zeros((self.num_layers, self.num_experts), dtype=np.uint32)
         self.direct_prefetcher: PyDirectArenaPrefetcher | None = (
@@ -311,9 +324,13 @@ class TieredExpertPool:
                 self.num_experts,
                 self.layout.hi_record_bytes,
                 nocache=nocache_ssd,
+                stripe_paths=self._hi_stripe_paths,
             )
             if self.use_direct_arena
             else None
+        )
+        self._w13_hi_bytes = (
+            self.layout.w13_hi_bytes + self.layout.w13_scale_bytes + self.layout.w13_zero_bytes
         )
         ring_max_units = max(4096, 512 * max(8, getattr(self.manifest, "top_k", 8)))
         self.arena_meta_ring: PyArenaMetadataRing | None = (
@@ -429,14 +446,84 @@ class TieredExpertPool:
     def layer_warm_cap(self, l_idx: int) -> int:
         return int(self.layer_warm_caps[l_idx])
 
+    def _commit_pending_direct_wave(self) -> None:
+        """Promote completed, uncancelled prefetch slots into the DirectArena SLRU cache."""
+        if not self._pending_direct_wave:
+            self._pending_direct_epoch = 0
+            return
+        for key, ar_slot in self._pending_direct_wave:
+            if not self._has_direct_cached(key):
+                self._admit_direct_slot(key, ar_slot, is_prefill=False)
+            self._direct_prefetched_keys.add(key)
+        self._pending_direct_wave.clear()
+        self._pending_direct_epoch = 0
+
+    def _rollback_pending_direct_wave(self) -> None:
+        """Evict uncommitted/cancelled prefetch slots, return them to `_direct_free_slots`, and bump layer versions."""
+        if not self._pending_direct_wave:
+            self._pending_direct_epoch = 0
+            return
+        free_set = set(self._direct_free_slots)
+        for key, ar_slot in self._pending_direct_wave:
+            if self._direct_protected.get(key) == ar_slot:
+                del self._direct_protected[key]
+            if self._direct_probation.get(key) == ar_slot:
+                del self._direct_probation[key]
+            self._direct_prefetched_keys.discard(key)
+            if ar_slot not in free_set:
+                self._direct_free_slots.append(ar_slot)
+                free_set.add(ar_slot)
+            self._direct_layer_ver[key[0]] += 1
+        self._pending_direct_wave.clear()
+        self._pending_direct_epoch = 0
+
     def wait_direct_prefetch(self) -> None:
         """Synchronize any in-flight zero-copy background `PyDirectArenaPrefetcher` job."""
         if self.direct_prefetcher is not None:
+            try:
+                n_bytes = self.direct_prefetcher.wait()
+            except Exception:
+                self._rollback_pending_direct_wave()
+                raise
+            self.telemetry.nvme_bytes_read += n_bytes
+            wave_cancelled = self.direct_prefetcher.was_cancelled() or (
+                self._pending_direct_epoch > 0 and self._cancelled_pending_epoch >= self._pending_direct_epoch
+            )
+            if wave_cancelled:
+                self._rollback_pending_direct_wave()
+            else:
+                self._commit_pending_direct_wave()
+
+    def wait_direct_prefetch_phase_a(self) -> tuple[int, bool]:
+        """Wait for Phase A (`w13`) and return `(bytes_read, was_cancelled)`, rolling back SLRU on cancel."""
+        if self.direct_prefetcher is None:
+            return 0, False
+        try:
+            n_bytes, was_canc = self.direct_prefetcher.wait_phase_a()
+        except Exception:
+            self._rollback_pending_direct_wave()
+            raise
+        wave_cancelled = bool(was_canc) or (
+            self._pending_direct_epoch > 0 and self._cancelled_pending_epoch >= self._pending_direct_epoch
+        )
+        if wave_cancelled:
             self.telemetry.nvme_bytes_read += self.direct_prefetcher.wait()
+            self._rollback_pending_direct_wave()
+        return int(n_bytes), wave_cancelled
+
+    def cancel_stale_prefetch(self, epoch: int | None = None) -> None:
+        """Abort remaining `512 KiB` chunks of a stale speculative lookahead wave via atomic epoch."""
+        if self.direct_prefetcher is not None:
+            target = int(self.direct_prefetcher.submitted_epoch() if epoch is None else epoch)
+            self._cancelled_pending_epoch = max(self._cancelled_pending_epoch, target)
+            self.direct_prefetcher.cancel_stale_prefetch(target)
 
     def invalidate_direct_arena_cache(self) -> None:
         """Reset direct-arena SLRU slot mappings after `hi_arena` is used as scratch during tier population/swaps."""
         self.wait_direct_prefetch()
+        self._pending_direct_wave.clear()
+        self._pending_direct_epoch = 0
+        self._cancelled_pending_epoch = 0
         self._direct_protected.clear()
         self._direct_probation.clear()
         self._direct_active_slots.clear()
@@ -519,7 +606,7 @@ class TieredExpertPool:
             self._lfu_np >>= 1
         return decayed
 
-    def _alloc_direct_slot(self, key: tuple[int, int], forbidden: set[int], *, is_prefill: bool = False) -> int:
+    def _pop_free_or_evict_direct_slot(self, forbidden: set[int]) -> int:
         ar_slot: int | None = None
         if self._direct_free_slots:
             ar_slot = self._direct_free_slots.pop()
@@ -557,7 +644,9 @@ class TieredExpertPool:
                         break
         if ar_slot is None:
             raise RuntimeError("Direct arena exhausted: num_slots smaller than active + prefetched expert set")
+        return ar_slot
 
+    def _admit_direct_slot(self, key: tuple[int, int], ar_slot: int, *, is_prefill: bool = False) -> int:
         self._direct_layer_ver[key[0]] += 1
         if is_prefill:
             # Prefill probation insertion: cold prompt burst experts enter probation only so hot decode
@@ -589,6 +678,10 @@ class TieredExpertPool:
             self._direct_protected[sp_k] = sp_s
         return ar_slot
 
+    def _alloc_direct_slot(self, key: tuple[int, int], forbidden: set[int], *, is_prefill: bool = False) -> int:
+        ar_slot = self._pop_free_or_evict_direct_slot(forbidden)
+        return self._admit_direct_slot(key, ar_slot, is_prefill=is_prefill)
+
     def submit_direct_prefetch(self, next_layer_idx: int, predicted_expert_ids: list[int]) -> int:
         """DMA top weight-sorted `l+1` SSD misses directly into disjoint `hi_arena` slots behind `Layer l` GPU MoE."""
         if self.direct_prefetcher is None or next_layer_idx >= self.num_layers:
@@ -609,13 +702,15 @@ class TieredExpertPool:
             ):
                 seen.add(eid)
                 key = (next_layer_idx, eid)
-                ar_slot = self._alloc_direct_slot(key, forbidden)
+                ar_slot = self._pop_free_or_evict_direct_slot(forbidden)
                 forbidden.add(ar_slot)
-                self._direct_prefetched_keys.add(key)
+                self._pending_direct_wave.append((key, ar_slot))
                 tasks.append((next_layer_idx, eid, ar_slot))
         if not tasks:
             return 0
-        self.direct_prefetcher.submit(self.hi_arena, tasks)
+        self._pending_direct_epoch = int(
+            self.direct_prefetcher.submit_two_phase(self.hi_arena, tasks, self._w13_hi_bytes)
+        )
         return len(tasks)
 
     def _batch_read_lo_planes(self, tasks: list[tuple[int, int, int]]) -> None:

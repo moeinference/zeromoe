@@ -28,6 +28,7 @@ class HardwareProfile:
     physical_cores: int = 1
     host_dram_gbps: float = 0.0
     pcie_h2d_gbps: float = 16.0
+    has_metal4_nax: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,106 @@ class PcieCpuSplitPlan:
     cpu_bw_eff_gbps: float
     pcie_bw_gbps: float
     reason: str = ""
+
+
+_METAL4_NAX_SUPPORT_CACHE: bool | None = None
+_NAX_PROBE_HEADER = (
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "#include <metal_tensor>\n"
+)
+_NAX_PROBE_SOURCE = r"""
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 16,
+        false, false, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    threadgroup half A_tg[16 * 16];
+    threadgroup half B_tg[16 * 16];
+    threadgroup float C_tg[16 * 16];
+    uint tid = thread_index_in_threadgroup;
+    for (uint i = tid; i < 256u; i += 128u) {
+        A_tg[i] = (half)A[i];
+        B_tg[i] = (half)B[i];
+        C_tg[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tA = metal::tensor<threadgroup half, metal::extents<int32_t, 16, 16>, metal::tensor_inline>(
+        A_tg, metal::extents<int32_t, 16, 16>()
+    );
+    auto tB = metal::tensor<threadgroup half, metal::extents<int32_t, 16, 16>, metal::tensor_inline>(
+        B_tg, metal::extents<int32_t, 16, 16>()
+    );
+    auto tC = metal::tensor<threadgroup float, metal::extents<int32_t, 16, 16>, metal::tensor_inline>(
+        C_tg, metal::extents<int32_t, 16, 16>()
+    );
+    op.run(tA, tB, tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 256u; i += 128u) {
+        C[i] = C_tg[i];
+    }
+"""
+
+
+def detect_apple_metal_nax_support(force_probe: bool = False) -> bool:
+    """Probe Apple M5+ (`applegpu_g17*`) AND live Metal 4 `mpp::tensor_ops::matmul2d` compilation/execution."""
+    global _METAL4_NAX_SUPPORT_CACHE
+    if _METAL4_NAX_SUPPORT_CACHE is not None and not force_probe:
+        return _METAL4_NAX_SUPPORT_CACHE
+
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        _METAL4_NAX_SUPPORT_CACHE = False
+        return False
+
+    try:
+        import mlx.core as mx
+
+        if not mx.metal.is_available():
+            _METAL4_NAX_SUPPORT_CACHE = False
+            return False
+
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        arch = str(info.get("architecture", "")).lower()
+        dev_name = str(info.get("device_name", "")).lower()
+        is_g17_plus = (
+            arch.startswith(("applegpu_g17", "applegpu_g18", "applegpu_g19"))
+            or ("apple m5" in dev_name)
+            or ("apple m6" in dev_name)
+        )
+        if not is_g17_plus:
+            _METAL4_NAX_SUPPORT_CACHE = False
+            return False
+
+        probe_kernel = mx.fast.metal_kernel(
+            name="zmoe_probe_metal4_nax_matmul2d",
+            input_names=["A", "B"],
+            output_names=["C"],
+            header=_NAX_PROBE_HEADER,
+            source=_NAX_PROBE_SOURCE,
+        )
+        a = mx.ones((16, 16), dtype=mx.float16)
+        b = mx.ones((16, 16), dtype=mx.float16)
+        (out,) = probe_kernel(
+            inputs=[a, b],
+            grid=(128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(16, 16)],
+            output_dtypes=[mx.float32],
+        )
+        mx.eval(out)
+        ok = abs(float(out[0, 0].item()) - 16.0) < 1e-2
+        _METAL4_NAX_SUPPORT_CACHE = bool(ok)
+        return _METAL4_NAX_SUPPORT_CACHE
+    except Exception:
+        _METAL4_NAX_SUPPORT_CACHE = False
+        return False
+
+
+def get_apple_metal_backend_label(use_nax: bool | None = None) -> str:
+    """Return active Apple Metal compute backend label (`Metal4-NAX (g17)` or `simdgroup_matrix`)."""
+    nax_ok = detect_apple_metal_nax_support()
+    active = nax_ok if use_nax is None else (bool(use_nax) and nax_ok)
+    return "Metal4-NAX (g17)" if active else "simdgroup_matrix"
 
 
 @dataclass(frozen=True)
@@ -310,6 +411,7 @@ def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
                     physical_cores=phys_cores,
                     host_dram_gbps=dram_bw,
                     pcie_h2d_gbps=0.0,
+                    has_metal4_nax=detect_apple_metal_nax_support(),
                 )
         except ImportError:
             pass
