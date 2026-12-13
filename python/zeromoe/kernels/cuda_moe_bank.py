@@ -176,6 +176,17 @@ class Cuda2Plus2LayerBank:
     cache_z2: Any = None
     cache_lo_w13: Any = None
     cache_lo_w2: Any = None
+    # `.zmoe v2` progressive `2+1+1` (`M3` `Mid`-plane + `Gaussian LUT` + `FP16` outlier columns)
+    is_v2: bool = False
+    v2_profile: str = "M"
+    cold_mid_w13: Any = None
+    cold_mid_w2: Any = None
+    out13_idx: Any = None
+    out13_w: Any = None
+    out13_cnt: Any = None
+    out2_idx: Any = None
+    out2_w: Any = None
+    out2_cnt: Any = None
 
     def enable_cold_cache(self, cache_cap: int = 24) -> bool:
         """Allocate a static HBM cold-expert cache (`cache_cap` slots) for draft-overlapped PCIe bulk DMA."""
@@ -223,6 +234,8 @@ def reference_2plus2_moe_pytorch(
 
     shifts4 = (torch.arange(8, device=dev, dtype=torch.int32) * 4).view(1, 1, 8)
     shifts2 = (torch.arange(16, device=dev, dtype=torch.int32) * 2).view(1, 1, 16)
+    shifts1 = torch.arange(32, device=dev, dtype=torch.int32).view(1, 1, 32)
+    gauss_lut = torch.tensor([2.45, 5.85, 9.15, 12.55], device=dev, dtype=torch.float32)
 
     def _deq_hot(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
         q = ((qw.to(dev).unsqueeze(-1) >> shifts4) & 0xF).reshape(out_r, in_c // 64, 64).to(torch.float32)
@@ -230,11 +243,22 @@ def reference_2plus2_moe_pytorch(
         return w.reshape(out_r, in_c)
 
     def _deq_cold(qw: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
-        q = ((qw.to(dev).unsqueeze(-1) >> shifts2) & 0x3).reshape(out_r, in_c // 64, 64).to(torch.float32)
+        q = ((qw.to(dev).unsqueeze(-1) >> shifts2) & 0x3).reshape(out_r, in_c // 64, 64)
         s4 = sc.to(dev, torch.float32).unsqueeze(-1)
         z4 = zr.to(dev, torch.float32).unsqueeze(-1)
-        w = (z4 + 1.5 * s4) + (4.0 * s4) * q
+        if bank.is_v2:
+            w = z4 + s4 * gauss_lut[q.to(torch.int64)]
+        else:
+            w = (z4 + 1.5 * s4) + (4.0 * s4) * q.to(torch.float32)
         return w.reshape(out_r, in_c)
+
+    def _deq_cold_m3(q_hi: Any, q_mid: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
+        qh = ((q_hi.to(dev).unsqueeze(-1) >> shifts2) & 0x3).reshape(out_r, in_c // 64, 64)
+        qm = ((q_mid.to(dev).unsqueeze(-1) >> shifts1) & 0x1).reshape(out_r, in_c // 64, 64)
+        code3 = (2.0 * (2 * qh + qm).to(torch.float32)) + 0.5
+        s4 = sc.to(dev, torch.float32).unsqueeze(-1)
+        z4 = zr.to(dev, torch.float32).unsqueeze(-1)
+        return (z4 + s4 * code3).reshape(out_r, in_c)
 
     def _deq_nested(q_hi: Any, q_lo: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
         qh = (q_hi.to(dev).unsqueeze(-1) >> shifts2) & 0x3
@@ -248,6 +272,10 @@ def reference_2plus2_moe_pytorch(
     use_nested = bool(
         bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
     )
+    use_m3 = bool(bank.cold_mid_w13 is not None and bank.cold_mid_w2 is not None)
+    has_out13 = bank.out13_cnt is not None and bank.out13_idx is not None and bank.out13_w is not None
+    has_out2 = bank.out2_cnt is not None and bank.out2_idx is not None and bank.out2_w is not None
+
     for m in range(m_tok):
         xm = x[m].to(torch.float32)
         if use_nested and eff_top_lo < top_k:
@@ -283,6 +311,23 @@ def reference_2plus2_moe_pytorch(
                         k_dim,
                         inter,
                     )
+                elif use_m3:
+                    w13 = _deq_cold_m3(
+                        bank.cold_w13[c_slot],
+                        bank.cold_mid_w13[c_slot],
+                        bank.cold_s13[c_slot],
+                        bank.cold_z13[c_slot],
+                        2 * inter,
+                        k_dim,
+                    )
+                    w2 = _deq_cold_m3(
+                        bank.cold_w2[c_slot],
+                        bank.cold_mid_w2[c_slot],
+                        bank.cold_s2[c_slot],
+                        bank.cold_z2[c_slot],
+                        k_dim,
+                        inter,
+                    )
                 else:
                     w13 = _deq_cold(
                         bank.cold_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot], 2 * inter, k_dim
@@ -291,8 +336,21 @@ def reference_2plus2_moe_pytorch(
             else:
                 continue
             gu = torch.matmul(w13, xm)
+            if has_out13:
+                c13 = int(bank.out13_cnt[eid].item())
+                if c13 > 0:
+                    idx13 = bank.out13_idx[eid, :c13].to(torch.int64)
+                    ow13 = bank.out13_w[eid, :, :c13].to(torch.float32)
+                    gu = gu + torch.matmul(ow13, xm.index_select(0, idx13))
             act = torch.nn.functional.silu(gu[:inter]) * gu[inter:]
-            slot_out[m * top_k + s] = torch.matmul(w2, act) * sc_v
+            y = torch.matmul(w2, act)
+            if has_out2:
+                c2 = int(bank.out2_cnt[eid].item())
+                if c2 > 0:
+                    idx2 = bank.out2_idx[eid, :c2].to(torch.int64)
+                    ow2 = bank.out2_w[eid, :, :c2].to(torch.float32)
+                    y = y + torch.matmul(ow2, act.index_select(0, idx2))
+            slot_out[m * top_k + s] = y * sc_v
 
     if return_slots:
         return slot_out

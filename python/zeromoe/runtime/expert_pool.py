@@ -21,12 +21,17 @@ from zeromoe._rs import (
 )
 from zeromoe.slab_format import (
     ExpertRecordLayout,
+    UnpackedBit1Expert,
     UnpackedHiExpert,
     UnpackedHot4Expert,
     UnpackedLoExpert,
     ZMoeManifest,
+    merge_v2_mid_lo1_record_to_lo2,
+    normalize_checkpoint_profile,
+    parse_bit1_record,
     parse_hi_record,
     parse_lo_record,
+    promote_2p1p1_to_hot4,
     promote_hi_and_lo_to_hot4,
 )
 
@@ -76,11 +81,17 @@ class TieredExpertPool:
         layer_warm_budgets: list[int] | None = None,
         layer_hot_masks: list[list[bool]] | None = None,
         use_entropy_budgets: bool = False,
+        profile: str | None = None,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
         self.slab_dir = Path(slab_dir)
         self.manifest = ZMoeManifest.load(self.slab_dir)
+        self.profile: str = normalize_checkpoint_profile(
+            profile or self.manifest.profile,
+            hi_only=self.manifest.hi_only,
+        )
+        self._eff_hi_only: bool = bool(self.manifest.hi_only or self.profile == "S")
         self.layout = ExpertRecordLayout.from_dims(self.manifest.hidden_dim, self.manifest.moe_inter_dim)
         self.num_layers = self.manifest.num_layers
         self.num_experts = self.manifest.num_experts
@@ -116,10 +127,10 @@ class TieredExpertPool:
         )
         adj_warm = raw_warm - self.ssd_lru_cap
 
-        self.hot_cap = 0 if self.manifest.hi_only else min(self.num_experts, max(0, hot_slots_per_layer))
+        self.hot_cap = 0 if self._eff_hi_only else min(self.num_experts, max(0, hot_slots_per_layer))
         self.warm_cap = (
             min(self.num_experts, max(0, hot_slots_per_layer) + adj_warm)
-            if self.manifest.hi_only
+            if self._eff_hi_only
             else min(self.num_experts - self.hot_cap, adj_warm)
         )
         self._layer_hot_masks: list[list[bool]] | None = layer_hot_masks
@@ -200,18 +211,19 @@ class TieredExpertPool:
         if self.manifest.hi_only and policy in ("strict-int4", "nested-4bit"):
             raise ValueError(f"Cannot use {policy} policy on a hi_only (2-bit) .zmoe slab")
 
+        self.is_v2: bool = self.manifest.numeric_format_version == 2
+        self.outliers: dict[str, np.ndarray] = {}
+        outliers_path = self.slab_dir / "outliers.safetensors"
+        if self.is_v2 and outliers_path.exists():
+            from safetensors.numpy import load_file
+
+            self.outliers = {k: v for k, v in load_file(str(outliers_path)).items() if not k.startswith("_")}
+
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
             self.num_layers,
             self.num_experts,
             self.layout.hi_record_bytes,
-            nocache=nocache_ssd,
-        )
-        self.lo_reader = PyNvmeSlabReader(
-            str(self.slab_dir / "experts_lo.bin"),
-            self.num_layers,
-            self.num_experts,
-            self.layout.lo_record_bytes,
             nocache=nocache_ssd,
         )
         min_ar = max(1, max(self.layer_hot_caps, default=0), max(self.layer_warm_caps, default=0))
@@ -224,12 +236,53 @@ class TieredExpertPool:
                 else max(self.stage_cap, self.num_experts)
             )
         )
-        need_lo_arena = (not self.manifest.hi_only) and (
-            max(self.layer_hot_caps, default=0) > 0 or self.policy in ("strict-int4", "nested-4bit")
+        need_v2_mid = (
+            self.is_v2
+            and (not self._eff_hi_only)
+            and self.profile in ("M3", "N-FAST")
+            and (self.slab_dir / "experts_mid.bin").exists()
+            and (self.slab_dir / "experts_mid.bin").stat().st_size > 0
+        )
+        need_lo_arena = (not self._eff_hi_only) and (
+            max(self.layer_hot_caps, default=0) > 0
+            or self.policy in ("strict-int4", "nested-4bit")
+            or need_v2_mid
         )
         lo_slots = max(self.stage_cap, self.num_experts) if need_lo_arena else 1
         self.hi_arena = PyAlignedArena(hi_slots, self.layout.hi_record_bytes)
-        self.lo_arena = PyAlignedArena(lo_slots, self.layout.lo_record_bytes)
+
+        if self.is_v2:
+            self.lo_reader: Any = None
+            self.lo_arena = PyAlignedArena(1, self.layout.lo_record_bytes)
+            self.mid_reader: Any = PyNvmeSlabReader(
+                str(self.slab_dir / "experts_mid.bin"),
+                self.num_layers,
+                self.num_experts,
+                self.layout.mid_record_bytes,
+                nocache=nocache_ssd,
+            )
+            self.lo1_reader: Any = PyNvmeSlabReader(
+                str(self.slab_dir / "experts_lo1.bin"),
+                self.num_layers,
+                self.num_experts,
+                self.layout.lo1_record_bytes,
+                nocache=nocache_ssd,
+            )
+            self.mid_arena: Any = PyAlignedArena(lo_slots, self.layout.mid_record_bytes)
+            self.lo1_arena: Any = PyAlignedArena(lo_slots, self.layout.lo1_record_bytes)
+        else:
+            self.lo_reader = PyNvmeSlabReader(
+                str(self.slab_dir / "experts_lo.bin"),
+                self.num_layers,
+                self.num_experts,
+                self.layout.lo_record_bytes,
+                nocache=nocache_ssd,
+            )
+            self.lo_arena = PyAlignedArena(lo_slots, self.layout.lo_record_bytes)
+            self.mid_reader = None
+            self.lo1_reader = None
+            self.mid_arena = None
+            self.lo1_arena = None
 
         # Permanent zero-copy NumPy view directly onto 16KB-aligned Rust AlignedArena memory (`0` PyBytes copies!)
         self._hi_cbuf = (ctypes.c_uint8 * self.hi_arena.total_bytes()).from_address(self.hi_arena.ptr_address())
@@ -358,6 +411,9 @@ class TieredExpertPool:
             [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
         ]
         self.warm_lo_bank: list[list[UnpackedLoExpert | None]] = [
+            [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
+        ]
+        self.warm_mid_bank: list[list[UnpackedBit1Expert | None]] = [
             [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
         ]
         self.hot_slot_owner: list[list[int]] = [[-1] * self.layer_hot_caps[l_i] for l_i in range(self.num_layers)]
@@ -562,6 +618,43 @@ class TieredExpertPool:
         self.direct_prefetcher.submit(self.hi_arena, tasks)
         return len(tasks)
 
+    def _batch_read_lo_planes(self, tasks: list[tuple[int, int, int]]) -> None:
+        if not tasks:
+            return
+        if self.is_v2:
+            assert self.mid_reader is not None and self.lo1_reader is not None
+            assert self.mid_arena is not None and self.lo1_arena is not None
+            self.telemetry.nvme_bytes_read += self.mid_reader.pread_batch(self.mid_arena, tasks)
+            self.telemetry.nvme_bytes_read += self.lo1_reader.pread_batch(self.lo1_arena, tasks)
+        else:
+            self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, tasks)
+
+    def _parse_slot_lo2(self, slot: int) -> UnpackedLoExpert:
+        if self.is_v2:
+            assert self.mid_arena is not None and self.lo1_arena is not None
+            raw_mid = self.mid_arena.read_slot_bytes(slot, self.layout.mid_record_bytes)
+            raw_lo1 = self.lo1_arena.read_slot_bytes(slot, self.layout.lo1_record_bytes)
+            return merge_v2_mid_lo1_record_to_lo2(raw_mid, raw_lo1, self.layout)
+        lo_raw = self.lo_arena.read_slot_bytes(slot, self.layout.lo_record_bytes)
+        return parse_lo_record(lo_raw, self.layout, copy=True)
+
+    def _promote_slot_to_hot4(self, hi_exp: UnpackedHiExpert, slot: int) -> UnpackedHot4Expert:
+        if self.is_v2:
+            assert self.mid_arena is not None and self.lo1_arena is not None
+            raw_mid = self.mid_arena.read_slot_bytes(slot, self.layout.mid_record_bytes)
+            raw_lo1 = self.lo1_arena.read_slot_bytes(slot, self.layout.lo1_record_bytes)
+            return promote_2p1p1_to_hot4(hi_exp, raw_mid, raw_lo1, self.layout)
+        lo_raw = self.lo_arena.read_slot_bytes(slot, self.layout.lo_record_bytes)
+        return promote_hi_and_lo_to_hot4(hi_exp, lo_raw, self.layout)
+
+    def read_v2_mid_plane(self, layer_idx: int, expert_id: int) -> UnpackedBit1Expert | None:
+        """Read the `1.00 bpw` `Mid` bit-plane for a `.zmoe v2` expert (`Profile M3` / `N-FAST`)."""
+        if not self.is_v2 or self.manifest.hi_only or self.mid_reader is None or self.mid_arena is None:
+            return None
+        self.telemetry.nvme_bytes_read += self.mid_reader.pread_batch(self.mid_arena, [(layer_idx, expert_id, 0)])
+        raw_mid = self.mid_arena.read_slot_bytes(0, self.layout.mid_record_bytes)
+        return parse_bit1_record(raw_mid, self.layout, copy=True)
+
     def populate_layer_warm(self, l_idx: int) -> None:
         """Populate `Tier 1 Warm-2bit` for a single layer following `manifest.layer_expert_order` (`0 ms` Zipf init)."""
         w_cap = self.layer_warm_caps[l_idx]
@@ -577,20 +670,81 @@ class TieredExpertPool:
             warm_eids = order[h_cap : h_cap + w_cap]
         w_tasks = [(l_idx, int(eid), u) for u, eid in enumerate(warm_eids)]
         self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, w_tasks)
-        load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self.manifest.hi_only
+        load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self._eff_hi_only
+        load_v2_mid = (
+            self.is_v2
+            and (not self._eff_hi_only)
+            and self.profile in ("M3", "N-FAST")
+            and self.mid_reader is not None
+            and self.mid_arena is not None
+            and (self.slab_dir / "experts_mid.bin").exists()
+            and (self.slab_dir / "experts_mid.bin").stat().st_size > 0
+        )
         if load_nested_lo:
-            self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, w_tasks)
+            self._batch_read_lo_planes(w_tasks)
+        elif load_v2_mid:
+            assert self.mid_reader is not None and self.mid_arena is not None
+            self.telemetry.nvme_bytes_read += self.mid_reader.pread_batch(self.mid_arena, w_tasks)
         for u, eid in enumerate(warm_eids):
             eid_i = int(eid)
             hi_exp = self._unpack_hi_from_row(self._hi_arena_view[u], copy=True)
             self.warm_bank[l_idx][u] = hi_exp
             if load_nested_lo:
-                lo_raw = self.lo_arena.read_slot_bytes(u, self.layout.lo_record_bytes)
-                self.warm_lo_bank[l_idx][u] = parse_lo_record(lo_raw, self.layout, copy=True)
+                self.warm_lo_bank[l_idx][u] = self._parse_slot_lo2(u)
+            if load_v2_mid:
+                assert self.mid_arena is not None
+                raw_mid = self.mid_arena.read_slot_bytes(u, self.layout.mid_record_bytes)
+                self.warm_mid_bank[l_idx][u] = parse_bit1_record(raw_mid, self.layout, copy=True)
             self.warm_slot_owner[l_idx][u] = eid_i
             self.tier_map[l_idx, eid_i] = -(u + 2)
         if self.use_direct_arena:
             self.invalidate_direct_arena_cache()
+
+    def get_layer_outlier_tables(
+        self, layer_idx: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return padded per-expert `FP16` outlier tables for `layer_idx`, or `None` if no outliers."""
+        if not self.is_v2 or not self.outliers:
+            return None
+        k, n = self.layout.hidden_dim, self.layout.inter_dim
+        k13_max = 0
+        k2_max = 0
+        for e_i in range(self.num_experts):
+            i13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_idx")
+            if i13 is not None:
+                k13_max = max(k13_max, int(i13.size))
+            i2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_idx")
+            if i2 is not None:
+                k2_max = max(k2_max, int(i2.size))
+        if k13_max == 0 and k2_max == 0:
+            return None
+
+        p13 = max(1, k13_max)
+        p2 = max(1, k2_max)
+        out13_idx = np.zeros((self.num_experts, p13), dtype=np.int32)
+        out13_w = np.zeros((self.num_experts, 2 * n, p13), dtype=np.float16)
+        out13_cnt = np.zeros((self.num_experts,), dtype=np.int32)
+        out2_idx = np.zeros((self.num_experts, p2), dtype=np.int32)
+        out2_w = np.zeros((self.num_experts, k, p2), dtype=np.float16)
+        out2_cnt = np.zeros((self.num_experts,), dtype=np.int32)
+
+        for e_i in range(self.num_experts):
+            i13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_idx")
+            w13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_w")
+            if i13 is not None and w13 is not None and i13.size > 0:
+                c13 = int(i13.size)
+                out13_idx[e_i, :c13] = i13.astype(np.int32)
+                out13_w[e_i, :, :c13] = w13.astype(np.float16)
+                out13_cnt[e_i] = c13
+            i2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_idx")
+            w2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_w")
+            if i2 is not None and w2 is not None and i2.size > 0:
+                c2 = int(i2.size)
+                out2_idx[e_i, :c2] = i2.astype(np.int32)
+                out2_w[e_i, :, :c2] = w2.astype(np.float16)
+                out2_cnt[e_i] = c2
+
+        return out13_idx, out13_w, out13_cnt, out2_idx, out2_w, out2_cnt
 
     def _populate_initial_resident_tiers(self, *, load_warm: bool = True) -> None:
         has_zipf_prior = self.manifest.zipf_order is not None or self.manifest.physically_zipf_sorted
@@ -606,13 +760,12 @@ class TieredExpertPool:
                 hi_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
                 lo_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
                 self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, hi_tasks)
-                self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, lo_tasks)
+                self._batch_read_lo_planes(lo_tasks)
                 for slot, eid in enumerate(hot_eids):
                     hi_exp = parse_hi_record(
                         self.hi_arena.read_slot_bytes(slot, self.layout.hi_record_bytes), self.layout
                     )
-                    lo_raw = self.lo_arena.read_slot_bytes(slot, self.layout.lo_record_bytes)
-                    self.hot_bank[l_idx][slot] = promote_hi_and_lo_to_hot4(hi_exp, lo_raw, self.layout)
+                    self.hot_bank[l_idx][slot] = self._promote_slot_to_hot4(hi_exp, slot)
                     self.hot_slot_owner[l_idx][slot] = eid
                     self.tier_map[l_idx, eid] = slot
                 if has_zipf_prior:
@@ -698,7 +851,13 @@ class TieredExpertPool:
         if reqs:
             self.hi_reader.advise_prefetch(reqs)
             if self.policy == "strict-int4":
-                self.lo_reader.advise_prefetch(reqs)
+                if self.is_v2:
+                    if self.mid_reader is not None:
+                        self.mid_reader.advise_prefetch(reqs)
+                    if self.lo1_reader is not None:
+                        self.lo1_reader.advise_prefetch(reqs)
+                else:
+                    self.lo_reader.advise_prefetch(reqs)
 
     def resolve_step_experts(
         self,
@@ -876,12 +1035,11 @@ class TieredExpertPool:
                     if lo_allowed is None or eid in lo_allowed
                 ]
                 if tasks_lo:
-                    self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, tasks_lo)
+                    self._batch_read_lo_planes(tasks_lo)
                 for idx, eid in enumerate(ssd_needed):
                     hi_e = parse_hi_record(self.hi_arena.read_slot_bytes(idx, self.layout.hi_record_bytes), self.layout)
                     if lo_allowed is None or eid in lo_allowed:
-                        lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
-                        staged[eid] = promote_hi_and_lo_to_hot4(hi_e, lo_raw, self.layout)
+                        staged[eid] = self._promote_slot_to_hot4(hi_e, idx)
                     else:
                         staged[eid] = hi_e
             else:
@@ -1398,7 +1556,7 @@ class TieredExpertPool:
                 self.invalidate_direct_arena_cache()
 
         lo_tasks = [(layer_idx, p_eid, idx) for idx, p_eid in enumerate(promote)]
-        self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, lo_tasks)
+        self._batch_read_lo_planes(lo_tasks)
 
         deltas: list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]] = []
         for idx in range(n_swaps):
@@ -1423,8 +1581,7 @@ class TieredExpertPool:
             else:
                 tmap[d_eid] = TIER_SSD_SENTINEL
 
-            lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
-            new_hot = promote_hi_and_lo_to_hot4(hi_lookup[p_eid], lo_raw, self.layout)
+            new_hot = self._promote_slot_to_hot4(hi_lookup[p_eid], idx)
             self.hot_bank[layer_idx][hot_slot] = new_hot
             self.hot_slot_owner[layer_idx][hot_slot] = p_eid
             tmap[p_eid] = hot_slot

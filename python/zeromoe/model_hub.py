@@ -10,6 +10,7 @@ from typing import Any
 from zeromoe.checkpoints import (
     ZMoeManifest,
     calibrate_slab_zipf,
+    convert_gguf_to_zmoe,
     normalize_checkpoint_profile,
     pull_and_build_hf_slab,
 )
@@ -145,31 +146,94 @@ def resolve_model_target(
     *,
     models_dir: Path | None = None,
 ) -> tuple[Path, ModelAliasSpec | None, str | None]:
-    """Resolve a user model specifier (local `.zmoe` path, alias, or HF `org/repo`).
+    """Resolve a user model specifier (local `.zmoe` / `.gguf` path, alias, HF `org/repo`, or `org/repo:quant`).
 
-    Returns `(slab_path, matched_alias, hf_repo_to_pull)`.
+    Returns `(slab_path, matched_alias, hf_or_gguf_spec)`.
     """
     raw = target.strip()
     local_p = Path(raw).expanduser()
     if local_p.exists() and (local_p / "manifest.json").exists():
         return local_p, None, None
 
+    root = models_dir if models_dir is not None else default_models_dir()
+    if local_p.is_file() and local_p.suffix.lower() == ".gguf":
+        safe_stem = local_p.stem.lower()
+        return root / f"{safe_stem}.zmoe", None, str(local_p)
+
     key = raw.lower()
     alias = MODEL_ALIASES.get(key)
-    root = models_dir if models_dir is not None else default_models_dir()
     if alias is not None:
         return root / f"{alias.slug}.zmoe", alias, alias.hf_repo
 
-    # Support direct Hugging Face repo IDs (`org/model-name`)
+    # Support Hugging Face GGUF `org/repo-GGUF:QUANT` specifiers & standard `org/model-name`
     if "/" in raw and not raw.startswith(("/", "./", "../", "~")):
+        if ":" in raw:
+            repo_part, quant_part = raw.split(":", 1)
+            safe_name = f"{repo_part.replace('/', '__')}__{quant_part}".lower()
+            return root / f"{safe_name}.zmoe", None, raw
         safe_name = raw.replace("/", "__").lower()
         return root / f"{safe_name}.zmoe", None, raw
 
     raise FileNotFoundError(
         f"Unknown model or missing .zmoe directory: {target!r}. "
-        f"Use a local .zmoe path, a Hugging Face repo (`org/repo`), or an alias: "
+        f"Use a local .zmoe/.gguf path, a Hugging Face repo (`org/repo[:QUANT]`), or an alias: "
         f"{', '.join(sorted(set(MODEL_ALIASES.keys())))}"
     )
+
+
+def _select_gguf_repo_files(siblings: list[str], quant_tag: str | None) -> list[str]:
+    ggufs = sorted(fn for fn in siblings if fn.lower().endswith(".gguf"))
+    if not ggufs:
+        return []
+    if quant_tag:
+        qt = quant_tag.strip().lower()
+        matched = [fn for fn in ggufs if qt in Path(fn).name.lower()]
+        if matched:
+            return matched
+    return ggufs
+
+
+def _pull_and_build_gguf_slab(
+    repo_spec: str,
+    slab_path: Path,
+    *,
+    profile: str = "M3",
+    status_cb: Any | None = None,
+) -> ZMoeManifest:
+    """Download/stream HF GGUF shards (`org/repo:QUANT`) into `.zmoe v2` with zero disk doubling."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    if ":" in repo_spec:
+        repo_id, quant_tag = repo_spec.split(":", 1)
+    else:
+        repo_id, quant_tag = repo_spec, None
+
+    info = HfApi().repo_info(repo_id=repo_id, repo_type="model")
+    siblings = [s.rfilename for s in (info.siblings or [])]
+    gguf_files = _select_gguf_repo_files(siblings, quant_tag)
+    if not gguf_files:
+        raise FileNotFoundError(f"No .gguf files matching {quant_tag!r} in {repo_id}")
+
+    stage_dir = slab_path.parent / f".stage_gguf_{slab_path.name}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    local_paths: list[Path] = []
+    try:
+        for idx, fn in enumerate(gguf_files, 1):
+            if status_cb is not None:
+                status_cb(f"Fetching GGUF {idx}/{len(gguf_files)}: {repo_id}/{fn}...")
+            lp = Path(hf_hub_download(repo_id=repo_id, filename=fn, local_dir=str(stage_dir)))
+            local_paths.append(lp)
+        return convert_gguf_to_zmoe(
+            local_paths,
+            slab_path,
+            model_id=repo_spec,
+            profile=profile,
+            delete_gguf_after_pack=True,
+        )
+    finally:
+        import shutil
+
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _try_download_prebuilt_zmoe(
@@ -179,7 +243,7 @@ def _try_download_prebuilt_zmoe(
     hi_only: bool = False,
     status_cb: Any | None = None,
 ) -> bool:
-    """Download a pre-built, calibrated `.zmoe` repository directly into `slab_path` if `repo_id` hosts one."""
+    """Download a pre-built, calibrated `.zmoe` (v1 or v2) repository directly into `slab_path`."""
     try:
         from huggingface_hub import HfApi, snapshot_download
 
@@ -189,13 +253,17 @@ def _try_download_prebuilt_zmoe(
             return False
         allow = None
         if hi_only:
-            # Skip downloading experts_lo.bin when user explicitly requests compact 2.5-bit Hi-only Profile S
-            allow = [f for f in files if f != "experts_lo.bin"]
+            # Skip downloading lo/mid/lo1 planes when user explicitly requests compact 2.5-bit Hi-only Profile S
+            allow = [f for f in files if f not in ("experts_lo.bin", "experts_mid.bin", "experts_lo1.bin")]
         if status_cb is not None:
             status_cb(f"Downloading pre-calibrated .zmoe slab {repo_id} -> {slab_path}...")
         snapshot_download(repo_id=repo_id, repo_type="model", local_dir=str(slab_path), allow_patterns=allow)
-        if hi_only and not (slab_path / "experts_lo.bin").exists():
-            (slab_path / "experts_lo.bin").touch()
+        if hi_only:
+            if "experts_mid.bin" in files and not (slab_path / "experts_mid.bin").exists():
+                (slab_path / "experts_mid.bin").touch()
+                (slab_path / "experts_lo1.bin").touch()
+            elif not (slab_path / "experts_lo.bin").exists():
+                (slab_path / "experts_lo.bin").touch()
         return (slab_path / "manifest.json").exists()
     except Exception:
         return False
@@ -231,17 +299,26 @@ def ensure_model_ready(
                 downloaded_prebuilt = True
                 break
         if not downloaded_prebuilt:
-            eff_mtp = mtp_repo if mtp_repo is not None else (alias.mtp_repo if alias else None)
-            if status_cb is not None:
-                status_cb(f"Pulling {hf_repo} -> {slab_path} (profile={eff_prof})...")
-            pull_and_build_hf_slab(
-                hf_repo,
-                slab_path,
-                delete_shards_after_pack=True,
-                hi_only=want_hi_only,
-                profile=eff_prof,
-                mtp_repo_id=eff_mtp,
-            )
+            if hf_repo.lower().endswith(".gguf") and Path(hf_repo).is_file():
+                if status_cb is not None:
+                    status_cb(f"Streaming local GGUF {hf_repo} -> {slab_path} (profile={eff_prof})...")
+                convert_gguf_to_zmoe(hf_repo, slab_path, profile=eff_prof)
+            elif ":" in hf_repo or "gguf" in hf_repo.lower():
+                if status_cb is not None:
+                    status_cb(f"Streaming GGUF {hf_repo} -> {slab_path} (profile={eff_prof})...")
+                _pull_and_build_gguf_slab(hf_repo, slab_path, profile=eff_prof, status_cb=status_cb)
+            else:
+                eff_mtp = mtp_repo if mtp_repo is not None else (alias.mtp_repo if alias else None)
+                if status_cb is not None:
+                    status_cb(f"Pulling {hf_repo} -> {slab_path} (profile={eff_prof})...")
+                pull_and_build_hf_slab(
+                    hf_repo,
+                    slab_path,
+                    delete_shards_after_pack=True,
+                    hi_only=want_hi_only,
+                    profile=eff_prof,
+                    mtp_repo_id=eff_mtp,
+                )
 
     eff_zdraft = alias.zmoe_draft_repo if alias is not None else None
     has_zdraft = (slab_path / "zmoe_draft.safetensors").exists() and (slab_path / "zmoe_draft_config.json").exists()

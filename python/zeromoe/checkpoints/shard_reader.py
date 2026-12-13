@@ -20,6 +20,7 @@ from zeromoe.checkpoints.manifest import (
     is_skipped_multimodal_tensor,
     normalize_checkpoint_profile,
     pack_single_expert_record,
+    pack_single_expert_record_v2,
 )
 
 
@@ -37,34 +38,88 @@ def build_zmoe_slab_from_experts(
     dense_tensors: dict[str, np.ndarray],
     skipped_multimodal_count: int = 0,
     profile: str = "M",
+    format_version: int = 1,
+    kld_dense: bool = False,
+    max_outliers: int = 8,
+    act_scales_by_layer: dict[int, tuple[np.ndarray | None, np.ndarray | None]] | None = None,
 ) -> ZMoeManifest:
-    """Stream-build a `.zmoe` directory from an iterator yielding `(layer_idx, expert_id, w13_f32, w2_f32)`."""
+    """Stream-build a `.zmoe` v1 (`2+2`) or v2 (`2+1+1` + `FP16` outliers) directory from an expert iterator."""
     norm_prof = normalize_checkpoint_profile(profile)
     hi_only = norm_prof == "S"
+    eff_v2 = int(format_version) == 2 or norm_prof in ("M3", "N-FAST")
+    eff_kld = bool(kld_dense or norm_prof in ("M3", "N-FAST"))
     slab_path = Path(out_dir)
     slab_path.mkdir(parents=True, exist_ok=True)
     layout = ExpertRecordLayout.from_dims(hidden_dim, moe_inter_dim)
 
     hi_path = slab_path / "experts_hi.bin"
-    lo_path = slab_path / "experts_lo.bin"
     total_hi = num_layers * num_experts * layout.hi_stride_bytes
-    total_lo = 0 if hi_only else num_layers * num_experts * layout.lo_stride_bytes
-
     seen: set[tuple[int, int]] = set()
-    with open(hi_path, "wb") as f_hi, open(lo_path, "wb") as f_lo:
-        f_hi.truncate(total_hi)
-        f_lo.truncate(total_lo)
-        for l_idx, e_idx, w13, w2 in expert_weights_iter:
-            hi_rec, lo_rec = pack_single_expert_record(w13, w2, layout)
-            slot = l_idx * num_experts + e_idx
-            f_hi.seek(slot * layout.hi_stride_bytes)
-            f_hi.write(hi_rec)
-            if not hi_only:
-                f_lo.seek(slot * layout.lo_stride_bytes)
-                f_lo.write(lo_rec)
-            seen.add((int(l_idx), int(e_idx)))
-        f_hi.flush()
-        f_lo.flush()
+    outlier_tensors: dict[str, np.ndarray] = {}
+    total_outlier_cols = 0
+
+    if eff_v2:
+        mid_path = slab_path / "experts_mid.bin"
+        lo1_path = slab_path / "experts_lo1.bin"
+        total_mid = 0 if hi_only else num_layers * num_experts * layout.mid_stride_bytes
+        total_lo1 = 0 if hi_only else num_layers * num_experts * layout.lo1_stride_bytes
+        with open(hi_path, "wb") as f_hi, open(mid_path, "wb") as f_mid, open(lo1_path, "wb") as f_lo1:
+            f_hi.truncate(total_hi)
+            f_mid.truncate(total_mid)
+            f_lo1.truncate(total_lo1)
+            for l_idx, e_idx, w13, w2 in expert_weights_iter:
+                act_w13, act_w2 = (None, None)
+                if act_scales_by_layer is not None and int(l_idx) in act_scales_by_layer:
+                    act_w13, act_w2 = act_scales_by_layer[int(l_idx)]
+                hi_rec, mid_rec, lo1_rec, out_dict = pack_single_expert_record_v2(
+                    w13,
+                    w2,
+                    layout,
+                    act_w13=act_w13,
+                    act_w2=act_w2,
+                    max_outliers=max_outliers,
+                )
+                slot = int(l_idx) * num_experts + int(e_idx)
+                f_hi.seek(slot * layout.hi_stride_bytes)
+                f_hi.write(hi_rec)
+                if not hi_only:
+                    f_mid.seek(slot * layout.mid_stride_bytes)
+                    f_mid.write(mid_rec)
+                    f_lo1.seek(slot * layout.lo1_stride_bytes)
+                    f_lo1.write(lo1_rec)
+                if out_dict["w13_outlier_idx"].size > 0:
+                    outlier_tensors[f"layers.{l_idx}.experts.{e_idx}.w13_outlier_idx"] = out_dict["w13_outlier_idx"]
+                    outlier_tensors[f"layers.{l_idx}.experts.{e_idx}.w13_outlier_w"] = out_dict["w13_outlier_w"]
+                    total_outlier_cols += int(out_dict["w13_outlier_idx"].size)
+                if out_dict["w2_outlier_idx"].size > 0:
+                    outlier_tensors[f"layers.{l_idx}.experts.{e_idx}.w2_outlier_idx"] = out_dict["w2_outlier_idx"]
+                    outlier_tensors[f"layers.{l_idx}.experts.{e_idx}.w2_outlier_w"] = out_dict["w2_outlier_w"]
+                    total_outlier_cols += int(out_dict["w2_outlier_idx"].size)
+                seen.add((int(l_idx), int(e_idx)))
+            f_hi.flush()
+            f_mid.flush()
+            f_lo1.flush()
+        if outlier_tensors:
+            save_file(outlier_tensors, str(slab_path / "outliers.safetensors"))
+        else:
+            save_file({"_outlier_empty": np.zeros((0,), dtype=np.uint16)}, str(slab_path / "outliers.safetensors"))
+    else:
+        lo_path = slab_path / "experts_lo.bin"
+        total_lo = 0 if hi_only else num_layers * num_experts * layout.lo_stride_bytes
+        with open(hi_path, "wb") as f_hi, open(lo_path, "wb") as f_lo:
+            f_hi.truncate(total_hi)
+            f_lo.truncate(total_lo)
+            for l_idx, e_idx, w13, w2 in expert_weights_iter:
+                hi_rec, lo_rec = pack_single_expert_record(w13, w2, layout)
+                slot = int(l_idx) * num_experts + int(e_idx)
+                f_hi.seek(slot * layout.hi_stride_bytes)
+                f_hi.write(hi_rec)
+                if not hi_only:
+                    f_lo.seek(slot * layout.lo_stride_bytes)
+                    f_lo.write(lo_rec)
+                seen.add((int(l_idx), int(e_idx)))
+            f_hi.flush()
+            f_lo.flush()
 
     expected_total = num_layers * num_experts
     if len(seen) != expected_total:
@@ -79,13 +134,13 @@ def build_zmoe_slab_from_experts(
         clean_dense[k_name] = np.ascontiguousarray(arr)
 
     if clean_dense:
-        save_file(flatten_dense_for_safetensors(clean_dense), str(slab_path / "dense.safetensors"))
+        save_file(flatten_dense_for_safetensors(clean_dense, kld_protect=eff_kld), str(slab_path / "dense.safetensors"))
     else:
         save_file({"_placeholder": np.zeros((1,), dtype=np.float32)}, str(slab_path / "dense.safetensors"))
 
     has_mtp = any("mtp" in k_name.lower() for k_name in clean_dense)
     manifest = ZMoeManifest(
-        format_version="zmoe-2plus2-v1",
+        format_version=2 if eff_v2 else "zmoe-2plus2-v1",
         model_id=model_id,
         model_type=model_type,
         num_layers=num_layers,
@@ -100,6 +155,9 @@ def build_zmoe_slab_from_experts(
         has_native_mtp=has_mtp,
         hi_only=hi_only,
         profile=norm_prof,
+        outlier_cols={"max_outliers": int(max_outliers), "total_outlier_cols": int(total_outlier_cols)}
+        if eff_v2
+        else None,
     )
     manifest.save(slab_path)
     return manifest

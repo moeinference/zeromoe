@@ -13,6 +13,11 @@ use rayon::prelude::*;
 
 pub const GROUP_SIZE: usize = 64;
 pub const Q1_GROUP_SIZE: usize = 128;
+pub const GAUSSIAN_HI2_LUT: [f32; 4] = [2.45, 5.85, 9.15, 12.55];
+pub const CLIP_RATIOS_13: [f32; 13] = [
+    0.76, 0.78, 0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98, 1.00,
+];
+pub const OUTLIER_MEDIAN_MULT: f32 = 4.5;
 
 pub struct Packed2Plus2Planes {
     pub hi_words: Vec<u32>,   // [num_rows * (in_dim / 16)]
@@ -28,6 +33,22 @@ pub struct PackedQ1G128Shadow {
     pub row_res_l2_f16: Vec<u16>, // [vocab_size] padded upper-bound IEEE-754 f16 bits
 }
 
+pub struct Packed2P1P1Planes {
+    pub num_rows: usize,
+    pub in_dim: usize,
+    pub hi_words: Vec<u32>,       // [num_rows * (in_dim / 16)] (2 bits/weight)
+    pub mid_words: Vec<u32>,      // [num_rows * (in_dim / 32)] (1 bit/weight)
+    pub lo1_words: Vec<u32>,      // [num_rows * (in_dim / 32)] (1 bit/weight)
+    pub scales_f16: Vec<u16>,     // [num_rows * (in_dim / 64)]
+    pub zeros_f16: Vec<u16>,      // [num_rows * (in_dim / 64)]
+    pub outlier_idx: Vec<u16>,    // [k_out]
+    pub outlier_w_f16: Vec<u16>,  // [num_rows * k_out]
+    pub clip_ratio: f32,
+    pub mse_hi_tier: f64,
+    pub mse_m3_tier: f64,
+    pub mse_4b_tier: f64,
+}
+
 /// Spreads 8 x 2-bit pairs in bits `[0..15]` into even nibble slots `[0..1, 4..5, ..., 28..29]`.
 #[inline(always)]
 pub fn dilate_2bit_u16_to_4bit_u32(x: u32) -> u32 {
@@ -35,6 +56,26 @@ pub fn dilate_2bit_u16_to_4bit_u32(x: u32) -> u32 {
     v = (v | (v << 8)) & 0x00FF_00FF;
     v = (v | (v << 4)) & 0x0F0F_0F0F;
     v = (v | (v << 2)) & 0x3333_3333;
+    v
+}
+
+/// Spreads 8 x 1-bit flags in bits `[0..7]` into bit 0 of each nibble `[0, 4, ..., 28]`.
+#[inline(always)]
+pub fn dilate_1bit_u8_to_4bit_u32(x: u32) -> u32 {
+    let mut v = x & 0x0000_00FF;
+    v = (v | (v << 12)) & 0x000F_000F;
+    v = (v | (v << 6)) & 0x0303_0303;
+    v = (v | (v << 3)) & 0x1111_1111;
+    v
+}
+
+/// Spreads 8 x 1-bit flags in bits `[0..7]` into even 2-bit slots `[0, 2, 4, ..., 14]` of a `u16`.
+#[inline(always)]
+pub fn dilate_1bit_u8_to_2bit_u16(x: u32) -> u32 {
+    let mut v = x & 0x0000_00FF;
+    v = (v | (v << 4)) & 0x0F0F;
+    v = (v | (v << 2)) & 0x3333;
+    v = (v | (v << 1)) & 0x5555;
     v
 }
 
@@ -53,6 +94,58 @@ pub fn merge_hi_lo_words_to_int4(hi_words: &[u32], lo_words: &[u32], out_q4: &mu
             | dilate_2bit_u16_to_4bit_u32(l >> 16);
         out_q4[2 * i] = w0;
         out_q4[2 * i + 1] = w1;
+    }
+}
+
+/// Vectorized zero-branch merger for `.zmoe v2`: fuses `hi_words` (`16 x 2b/u32`), `mid_words` (`32 x 1b/u32`),
+/// and `lo1_words` (`32 x 1b/u32`) into standard nibble-packed `INT4` (`8 x 4b/u32`).
+pub fn merge_2p1p1_to_int4(
+    hi_words: &[u32],
+    mid_words: &[u32],
+    lo1_words: &[u32],
+    out_q4: &mut [u32],
+) {
+    assert_eq!(mid_words.len(), lo1_words.len());
+    assert_eq!(hi_words.len(), mid_words.len() * 2);
+    assert_eq!(out_q4.len(), hi_words.len() * 2);
+
+    for i in 0..mid_words.len() {
+        let h0 = hi_words[2 * i];
+        let h1 = hi_words[2 * i + 1];
+        let m = mid_words[i];
+        let l1 = lo1_words[i];
+
+        out_q4[4 * i] = (dilate_2bit_u16_to_4bit_u32(h0 & 0xFFFF) << 2)
+            | (dilate_1bit_u8_to_4bit_u32(m & 0xFF) << 1)
+            | dilate_1bit_u8_to_4bit_u32(l1 & 0xFF);
+        out_q4[4 * i + 1] = (dilate_2bit_u16_to_4bit_u32(h0 >> 16) << 2)
+            | (dilate_1bit_u8_to_4bit_u32((m >> 8) & 0xFF) << 1)
+            | dilate_1bit_u8_to_4bit_u32((l1 >> 8) & 0xFF);
+        out_q4[4 * i + 2] = (dilate_2bit_u16_to_4bit_u32(h1 & 0xFFFF) << 2)
+            | (dilate_1bit_u8_to_4bit_u32((m >> 16) & 0xFF) << 1)
+            | dilate_1bit_u8_to_4bit_u32((l1 >> 16) & 0xFF);
+        out_q4[4 * i + 3] = (dilate_2bit_u16_to_4bit_u32(h1 >> 16) << 2)
+            | (dilate_1bit_u8_to_4bit_u32(m >> 24) << 1)
+            | dilate_1bit_u8_to_4bit_u32(l1 >> 24);
+    }
+}
+
+/// Fuses `mid_words` (`32 x 1b/u32`) + `lo1_words` (`32 x 1b/u32`) into v1-compatible `lo_words` (`16 x 2b/u32`).
+pub fn merge_mid_lo1_to_lo2(mid_words: &[u32], lo1_words: &[u32], out_lo2: &mut [u32]) {
+    assert_eq!(mid_words.len(), lo1_words.len());
+    assert_eq!(out_lo2.len(), mid_words.len() * 2);
+
+    for i in 0..mid_words.len() {
+        let m = mid_words[i];
+        let l1 = lo1_words[i];
+        let w0 = (dilate_1bit_u8_to_2bit_u16(m & 0xFF) << 1) | dilate_1bit_u8_to_2bit_u16(l1 & 0xFF);
+        let w1 = (dilate_1bit_u8_to_2bit_u16((m >> 8) & 0xFF) << 1)
+            | dilate_1bit_u8_to_2bit_u16((l1 >> 8) & 0xFF);
+        let w2 = (dilate_1bit_u8_to_2bit_u16((m >> 16) & 0xFF) << 1)
+            | dilate_1bit_u8_to_2bit_u16((l1 >> 16) & 0xFF);
+        let w3 = (dilate_1bit_u8_to_2bit_u16(m >> 24) << 1) | dilate_1bit_u8_to_2bit_u16(l1 >> 24);
+        out_lo2[2 * i] = w0 | (w1 << 16);
+        out_lo2[2 * i + 1] = w2 | (w3 << 16);
     }
 }
 
@@ -783,6 +876,389 @@ pub fn pack_q1_g128_from_int4_g64(
     }
 }
 
+/// Progressive `.zmoe v2` (`2+1+1`) dequantizer supporting all 3 tiers + `FP16` outlier gather-add:
+/// - `tier == 0`: `Hi` only (`2.50 bpw`) with 4-entry Gaussian centroid LUT `{2.45, 5.85, 9.15, 12.55}`
+/// - `tier == 1`: `Hi + Mid` (`3.50 bpw`, `Profile M3`) unbiased 3-bit code `2*(2*q_hi + q_mid) + 0.5`
+/// - `tier == 2`: `Hi + Mid + Lo1` (`4.50 bpw`, `Profile L`/`N-Fast`) exact 4-bit code `4*q_hi + 2*q_mid + q_lo1`
+#[allow(clippy::too_many_arguments)]
+pub fn dequant_2p1p1_tier(
+    hi_words: &[u32],
+    mid_words: Option<&[u32]>,
+    lo1_words: Option<&[u32]>,
+    scales_f16: &[u16],
+    zeros_f16: &[u16],
+    outlier_idx: &[u16],
+    outlier_w_f16: &[u16],
+    num_rows: usize,
+    in_dim: usize,
+    tier: u8,
+) -> Vec<f32> {
+    assert_eq!(in_dim % GROUP_SIZE, 0);
+    let groups_per_row = in_dim / GROUP_SIZE;
+    let words2_per_row = in_dim / 16;
+    let words1_per_row = in_dim / 32;
+    let k_out = outlier_idx.len();
+
+    assert_eq!(hi_words.len(), num_rows * words2_per_row);
+    assert_eq!(scales_f16.len(), num_rows * groups_per_row);
+    assert_eq!(zeros_f16.len(), num_rows * groups_per_row);
+    assert_eq!(outlier_w_f16.len(), num_rows * k_out);
+    if tier >= 1 {
+        assert_eq!(
+            mid_words.expect("mid_words required for tier >= 1").len(),
+            num_rows * words1_per_row
+        );
+    }
+    if tier >= 2 {
+        assert_eq!(
+            lo1_words.expect("lo1_words required for tier >= 2").len(),
+            num_rows * words1_per_row
+        );
+    }
+
+    let mut out = vec![0.0f32; num_rows * in_dim];
+    out.par_chunks_mut(in_dim).enumerate().for_each(|(r, dst_row)| {
+        let hi_row = &hi_words[r * words2_per_row..(r + 1) * words2_per_row];
+        let mid_row = mid_words.map(|m| &m[r * words1_per_row..(r + 1) * words1_per_row]);
+        let lo1_row = lo1_words.map(|l| &l[r * words1_per_row..(r + 1) * words1_per_row]);
+        let sc_row = &scales_f16[r * groups_per_row..(r + 1) * groups_per_row];
+        let zr_row = &zeros_f16[r * groups_per_row..(r + 1) * groups_per_row];
+
+        for g in 0..groups_per_row {
+            let s = f16::from_bits(sc_row[g]).to_f32();
+            let z = f16::from_bits(zr_row[g]).to_f32();
+            for w in 0..4 {
+                let h_word = hi_row[g * 4 + w];
+                let m_word = mid_row.map(|m| m[g * 2 + (w >> 1)]).unwrap_or(0);
+                let l_word = lo1_row.map(|l| l[g * 2 + (w >> 1)]).unwrap_or(0);
+                let bit_base = (w & 1) * 16;
+                let col_base = g * GROUP_SIZE + w * 16;
+                for j in 0..16 {
+                    let q_hi = ((h_word >> (2 * j)) & 0x3) as usize;
+                    let code = match tier {
+                        0 => GAUSSIAN_HI2_LUT[q_hi],
+                        1 => {
+                            let q_mid = ((m_word >> (bit_base + j)) & 0x1) as usize;
+                            2.0 * ((2 * q_hi + q_mid) as f32) + 0.5
+                        }
+                        _ => {
+                            let q_mid = ((m_word >> (bit_base + j)) & 0x1) as usize;
+                            let q_lo1 = ((l_word >> (bit_base + j)) & 0x1) as usize;
+                            (4 * q_hi + 2 * q_mid + q_lo1) as f32
+                        }
+                    };
+                    dst_row[col_base + j] = z + s * code;
+                }
+            }
+        }
+
+        if k_out > 0 {
+            let out_w_row = &outlier_w_f16[r * k_out..(r + 1) * k_out];
+            for k_i in 0..k_out {
+                let col = outlier_idx[k_i] as usize;
+                if col < in_dim {
+                    dst_row[col] += f16::from_bits(out_w_row[k_i]).to_f32();
+                }
+            }
+        }
+    });
+
+    out
+}
+
+/// Progressive `.zmoe v2` (`2+1+1`) packer with `ik #2978` `FP16` outlier column extraction
+/// (`max_i |W_{i,j}| * a_j > 4.5 * median`), 13-point MSE clipping search `gamma in [0.76, 1.00]`,
+/// and Gaussian LUT / unbiased `M3` / exact `4-bit` tier error metrics.
+pub fn pack_2p1p1_g64_mse(
+    weights: &[f32],
+    act_scales: &[f32],
+    num_rows: usize,
+    in_dim: usize,
+    max_outliers: usize,
+) -> Packed2P1P1Planes {
+    assert_eq!(weights.len(), num_rows * in_dim);
+    assert_eq!(in_dim % GROUP_SIZE, 0, "in_dim must be divisible by 64");
+    assert!(
+        act_scales.is_empty() || act_scales.len() == in_dim,
+        "act_scales must be empty or match in_dim"
+    );
+
+    // Step A: Identify up to `max_outliers` columns where `max_i |W_{i,j}| * a_j > 4.5 * median`.
+    let mut col_scores = vec![0.0f32; in_dim];
+    for r in 0..num_rows {
+        let row = &weights[r * in_dim..(r + 1) * in_dim];
+        for j in 0..in_dim {
+            let av = row[j].abs();
+            if av > col_scores[j] {
+                col_scores[j] = av;
+            }
+        }
+    }
+    if !act_scales.is_empty() {
+        for j in 0..in_dim {
+            col_scores[j] *= act_scales[j].abs();
+        }
+    }
+
+    let mut sorted_scores = col_scores.clone();
+    sorted_scores.sort_by(|a, b| a.total_cmp(b));
+    let median = if in_dim == 0 {
+        0.0
+    } else if in_dim % 2 == 1 {
+        sorted_scores[in_dim / 2]
+    } else {
+        0.5 * (sorted_scores[in_dim / 2 - 1] + sorted_scores[in_dim / 2])
+    };
+
+    let mut outlier_idx: Vec<u16> = Vec::new();
+    if max_outliers > 0 && median > 0.0 {
+        let thresh = OUTLIER_MEDIAN_MULT * median;
+        let mut cands: Vec<(usize, f32)> = col_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &sc)| if sc > thresh { Some((j, sc)) } else { None })
+            .collect();
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        cands.truncate(max_outliers);
+        outlier_idx = cands.into_iter().map(|(j, _)| j as u16).collect();
+        outlier_idx.sort_unstable();
+    }
+
+    let k_out = outlier_idx.len();
+    let mut is_outlier = vec![false; in_dim];
+    for &idx in &outlier_idx {
+        is_outlier[idx as usize] = true;
+    }
+
+    let groups_per_row = in_dim / GROUP_SIZE;
+    let words2_per_row = in_dim / 16;
+    let words1_per_row = in_dim / 32;
+
+    let mut hi_words = vec![0u32; num_rows * words2_per_row];
+    let mut mid_words = vec![0u32; num_rows * words1_per_row];
+    let mut lo1_words = vec![0u32; num_rows * words1_per_row];
+    let mut scales_f16 = vec![0u16; num_rows * groups_per_row];
+    let mut zeros_f16 = vec![0u16; num_rows * groups_per_row];
+    let mut outlier_w_f16 = vec![0u16; num_rows * k_out];
+
+    // Map outlier column -> position in `0..k_out` for fast exact residual correction
+    let mut col_to_out_slot = vec![usize::MAX; in_dim];
+    for (k_i, &col) in outlier_idx.iter().enumerate() {
+        col_to_out_slot[col as usize] = k_i;
+    }
+
+    let pack_row = |row_idx: usize,
+                    hi_row: &mut [u32],
+                    mid_row: &mut [u32],
+                    lo1_row: &mut [u32],
+                    sc_row: &mut [u16],
+                    zr_row: &mut [u16],
+                    mut out_w_row: Option<&mut [u16]>|
+     -> (f32, f64, f64, f64) {
+        let src_row = &weights[row_idx * in_dim..(row_idx + 1) * in_dim];
+        let mut row_gamma_sum = 0.0f32;
+        let mut sse_hi = 0.0f64;
+        let mut sse_m3 = 0.0f64;
+        let mut sse_4b = 0.0f64;
+
+        let mut grp_w = [0.0f32; GROUP_SIZE];
+        let mut grp_a2 = [0.0f32; GROUP_SIZE];
+        let mut best_q4 = [0u32; GROUP_SIZE];
+
+        for g in 0..groups_per_row {
+            let col_base = g * GROUP_SIZE;
+            let mut w_min = f32::INFINITY;
+            let mut w_max = f32::NEG_INFINITY;
+            for j in 0..GROUP_SIZE {
+                let col = col_base + j;
+                let w_val = if is_outlier[col] { 0.0 } else { src_row[col] };
+                grp_w[j] = w_val;
+                let a_val = if is_outlier[col] {
+                    0.0
+                } else if act_scales.is_empty() {
+                    1.0
+                } else {
+                    act_scales[col].abs().max(1e-6)
+                };
+                grp_a2[j] = a_val * a_val;
+                if w_val < w_min {
+                    w_min = w_val;
+                }
+                if w_val > w_max {
+                    w_max = w_val;
+                }
+            }
+
+            let mid_val = 0.5 * (w_min + w_max);
+            let half_span = 0.5 * (w_max - w_min);
+
+            let mut best_loss = f64::INFINITY;
+            let mut best_gamma = 1.0f32;
+            let mut best_s_bits = 0u16;
+            let mut best_z_bits = 0u16;
+            let mut best_s = 1e-6f32;
+            let mut best_z = 0.0f32;
+
+            for &gamma in &CLIP_RATIOS_13 {
+                let c_min = mid_val - gamma * half_span;
+                let c_max = mid_val + gamma * half_span;
+                let raw_scale = ((c_max - c_min) / 15.0).max(1e-6);
+                let s_h = f16::from_f32(raw_scale);
+                let z_h = f16::from_f32(c_min);
+                let s_val = s_h.to_f32().max(1e-7);
+                let z_val = z_h.to_f32();
+                let inv_s = 1.0 / s_val;
+
+                let mut loss = 0.0f64;
+                for j in 0..GROUP_SIZE {
+                    let w_j = grp_w[j];
+                    let q = ((w_j - z_val) * inv_s).round().clamp(0.0, 15.0) as u32;
+                    let w4 = z_val + s_val * (q as f32);
+                    let q3 = ((q >> 1) as f32) * 2.0 + 0.5;
+                    let w3 = z_val + s_val * q3;
+                    let d4 = (w_j - w4) as f64;
+                    let d3 = (w_j - w3) as f64;
+                    loss += (grp_a2[j] as f64) * (d4 * d4 + 0.5 * d3 * d3);
+                }
+
+                if loss < best_loss {
+                    best_loss = loss;
+                    best_gamma = gamma;
+                    best_s_bits = s_h.to_bits();
+                    best_z_bits = z_h.to_bits();
+                    best_s = s_val;
+                    best_z = z_val;
+                }
+            }
+
+            row_gamma_sum += best_gamma;
+            sc_row[g] = best_s_bits;
+            zr_row[g] = best_z_bits;
+            let inv_s = 1.0 / best_s;
+            for j in 0..GROUP_SIZE {
+                best_q4[j] = ((grp_w[j] - best_z) * inv_s).round().clamp(0.0, 15.0) as u32;
+            }
+
+            // Extract exact FP16 outlier residuals for columns in this group
+            if let Some(ref mut ow_slice) = out_w_row {
+                for j in 0..GROUP_SIZE {
+                    let col = col_base + j;
+                    let slot = col_to_out_slot[col];
+                    if slot != usize::MAX {
+                        let w_hat_zero = best_z + best_s * (best_q4[j] as f32);
+                        ow_slice[slot] = f16::from_f32(src_row[col] - w_hat_zero).to_bits();
+                    }
+                }
+            }
+
+            // Pack Hi (2b), Mid (1b), Lo1 (1b) and accumulate tier SSEs vs original `src_row`
+            for w_idx in 0..4 {
+                let mut h_acc = 0u32;
+                let base = w_idx * 16;
+                for j in 0..16 {
+                    let q = best_q4[base + j];
+                    let q_hi = (q >> 2) & 0x3;
+                    h_acc |= q_hi << (2 * j);
+                }
+                hi_row[g * 4 + w_idx] = h_acc;
+            }
+            for w1_idx in 0..2 {
+                let mut m_acc = 0u32;
+                let mut l1_acc = 0u32;
+                let base = w1_idx * 32;
+                for j in 0..32 {
+                    let q = best_q4[base + j];
+                    m_acc |= ((q >> 1) & 0x1) << j;
+                    l1_acc |= (q & 0x1) << j;
+                }
+                mid_row[g * 2 + w1_idx] = m_acc;
+                lo1_row[g * 2 + w1_idx] = l1_acc;
+            }
+
+            for j in 0..GROUP_SIZE {
+                let col = col_base + j;
+                let q = best_q4[j];
+                let q_hi = ((q >> 2) & 0x3) as usize;
+                let q_mid = ((q >> 1) & 0x1) as usize;
+                let out_add = match out_w_row.as_ref() {
+                    Some(ow_slice) if col_to_out_slot[col] != usize::MAX => {
+                        f16::from_bits(ow_slice[col_to_out_slot[col]]).to_f32()
+                    }
+                    _ => 0.0,
+                };
+                let w_hi = best_z + best_s * GAUSSIAN_HI2_LUT[q_hi] + out_add;
+                let w_m3 = best_z + best_s * (2.0 * ((2 * q_hi + q_mid) as f32) + 0.5) + out_add;
+                let w_4b = best_z + best_s * (q as f32) + out_add;
+                let orig = src_row[col];
+                let e_hi = (orig - w_hi) as f64;
+                let e_m3 = (orig - w_m3) as f64;
+                let e_4b = (orig - w_4b) as f64;
+                sse_hi += e_hi * e_hi;
+                sse_m3 += e_m3 * e_m3;
+                sse_4b += e_4b * e_4b;
+            }
+        }
+        (row_gamma_sum / (groups_per_row as f32), sse_hi, sse_m3, sse_4b)
+    };
+
+    let row_stats: Vec<(f32, f64, f64, f64)> = if k_out > 0 {
+        hi_words
+            .par_chunks_mut(words2_per_row)
+            .zip(mid_words.par_chunks_mut(words1_per_row))
+            .zip(lo1_words.par_chunks_mut(words1_per_row))
+            .zip(scales_f16.par_chunks_mut(groups_per_row))
+            .zip(zeros_f16.par_chunks_mut(groups_per_row))
+            .zip(outlier_w_f16.par_chunks_mut(k_out))
+            .enumerate()
+            .map(
+                |(row_idx, (((((hi_row, mid_row), lo1_row), sc_row), zr_row), out_w_row))| {
+                    pack_row(row_idx, hi_row, mid_row, lo1_row, sc_row, zr_row, Some(out_w_row))
+                },
+            )
+            .collect()
+    } else {
+        hi_words
+            .par_chunks_mut(words2_per_row)
+            .zip(mid_words.par_chunks_mut(words1_per_row))
+            .zip(lo1_words.par_chunks_mut(words1_per_row))
+            .zip(scales_f16.par_chunks_mut(groups_per_row))
+            .zip(zeros_f16.par_chunks_mut(groups_per_row))
+            .enumerate()
+            .map(|(row_idx, ((((hi_row, mid_row), lo1_row), sc_row), zr_row))| {
+                pack_row(row_idx, hi_row, mid_row, lo1_row, sc_row, zr_row, None)
+            })
+            .collect()
+    };
+
+    let n_elem = (num_rows * in_dim).max(1) as f64;
+    let mut sum_gamma = 0.0f32;
+    let mut tot_hi = 0.0f64;
+    let mut tot_m3 = 0.0f64;
+    let mut tot_4b = 0.0f64;
+    for (g, s_hi, s_m3, s_4b) in row_stats {
+        sum_gamma += g;
+        tot_hi += s_hi;
+        tot_m3 += s_m3;
+        tot_4b += s_4b;
+    }
+
+    Packed2P1P1Planes {
+        num_rows,
+        in_dim,
+        hi_words,
+        mid_words,
+        lo1_words,
+        scales_f16,
+        zeros_f16,
+        outlier_idx,
+        outlier_w_f16,
+        clip_ratio: sum_gamma / (num_rows.max(1) as f32),
+        mse_hi_tier: tot_hi / n_elem,
+        mse_m3_tier: tot_m3 / n_elem,
+        mse_4b_tier: tot_4b / n_elem,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +1371,102 @@ mod tests {
             "cold midpoint bias too large: {}",
             mean_cold_bias
         );
+    }
+
+    #[test]
+    fn test_2p1p1_outliers_mse_and_exact_merge() {
+        let num_rows = 32;
+        let in_dim = 256;
+        let mut weights = vec![0.0f32; num_rows * in_dim];
+        let mut state = 0xCAFE_BABEu64;
+        for r in 0..num_rows {
+            for c in 0..in_dim {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let u = ((state >> 32) as f32) / (u32::MAX as f32) - 0.5;
+                let mut v = u * 0.08;
+                if c == 13 || c == 201 {
+                    v *= 20.0;
+                }
+                weights[r * in_dim + c] = v;
+            }
+        }
+        let act = vec![1.0f32; in_dim];
+        let v1 = pack_2plus2_g64_f32(&weights, num_rows, in_dim);
+        let v1_cold = dequant_cold_hi2_g64_f32(&v1.hi_words, &v1.scales_f16, &v1.zeros_f16, num_rows, in_dim);
+        let v1_mse: f64 = weights
+            .iter()
+            .zip(v1_cold.iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            / (weights.len() as f64);
+
+        let v2 = pack_2p1p1_g64_mse(&weights, &act, num_rows, in_dim, 8);
+        assert!(v2.outlier_idx.contains(&13) && v2.outlier_idx.contains(&201));
+        assert!(v2.mse_m3_tier < v1_mse * 0.20);
+        assert!(v2.mse_4b_tier <= v2.mse_m3_tier && v2.mse_m3_tier <= v2.mse_hi_tier);
+
+        let rec_4b = dequant_2p1p1_tier(
+            &v2.hi_words,
+            Some(&v2.mid_words),
+            Some(&v2.lo1_words),
+            &v2.scales_f16,
+            &v2.zeros_f16,
+            &v2.outlier_idx,
+            &v2.outlier_w_f16,
+            num_rows,
+            in_dim,
+            2,
+        );
+        let mut merged_q4 = vec![0u32; v2.hi_words.len() * 2];
+        merge_2p1p1_to_int4(&v2.hi_words, &v2.mid_words, &v2.lo1_words, &mut merged_q4);
+        let mut rec_merged = dequant_int4_g64_f32(&merged_q4, &v2.scales_f16, &v2.zeros_f16, num_rows, in_dim);
+        for r in 0..num_rows {
+            for (k_i, &col) in v2.outlier_idx.iter().enumerate() {
+                rec_merged[r * in_dim + col as usize] +=
+                    f16::from_bits(v2.outlier_w_f16[r * v2.outlier_idx.len() + k_i]).to_f32();
+            }
+        }
+        for i in 0..rec_4b.len() {
+            assert!((rec_4b[i] - rec_merged[i]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_2p1p1_zero_outliers_k_out_zero_packs_all_rows() {
+        let num_rows = 16;
+        let in_dim = 128;
+        let mut weights = vec![0.0f32; num_rows * in_dim];
+        let mut state = 0xDEAD_BEEFu64;
+        for v in weights.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((state >> 32) as f32) / (u32::MAX as f32) - 0.5;
+            *v = u * 0.16;
+        }
+        let act = vec![1.0f32; in_dim];
+        // Both max_outliers=0 and uniform weights (k_out == 0) must pack every row accurately
+        for max_out in [0usize, 8usize] {
+            let v2 = pack_2p1p1_g64_mse(&weights, &act, num_rows, in_dim, max_out);
+            assert!(v2.outlier_idx.is_empty());
+            assert!(v2.scales_f16.iter().any(|&s| s != 0));
+            let rec4 = dequant_2p1p1_tier(
+                &v2.hi_words,
+                Some(&v2.mid_words),
+                Some(&v2.lo1_words),
+                &v2.scales_f16,
+                &v2.zeros_f16,
+                &v2.outlier_idx,
+                &v2.outlier_w_f16,
+                num_rows,
+                in_dim,
+                2,
+            );
+            let max_err = weights
+                .iter()
+                .zip(rec4.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.015, "max_err too large for k_out==0: {max_err}");
+            assert!(v2.mse_4b_tier > 0.0 && v2.mse_4b_tier < 1e-4);
+        }
     }
 }

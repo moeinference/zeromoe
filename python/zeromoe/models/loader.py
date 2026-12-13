@@ -26,6 +26,7 @@ from zeromoe.blocks import (
 )
 from zeromoe.checkpoints import (
     PrepackedInt4Weight,
+    PrepackedInt8Weight,
     ZMoeManifest,
     load_dense_trunk,
     normalize_checkpoint_profile,
@@ -88,10 +89,12 @@ def resolve_effective_mix_hbm_ratio(
     if requested_ratio is not None:
         return float(requested_ratio)
     eff_prof = normalize_checkpoint_profile(profile or "M", hi_only=manifest.hi_only)
-    if manifest.hi_only or eff_prof in ("N", "S"):
+    if manifest.hi_only or eff_prof in ("N", "N-FAST", "S"):
         return None
     if eff_prof == "L":
         return 1.0
+    if eff_prof == "M3":
+        return 0.25 if int(manifest.num_experts) >= 4 else 1.0
     full_4b_bytes = int(manifest.num_layers) * int(manifest.num_experts) * int(manifest.layout["hot_4bit_expert_bytes"])
     safe_hbm_bytes = int(max(0, int(free_hbm_bytes)) * 0.85)
     if int(manifest.num_experts) < MIN_AUTO_MIXMOE_EXPERTS:
@@ -133,8 +136,7 @@ def load_hybrid_moe_from_zmoe(
     """Load dense trunk, plan 3-tier allocation (`L`/`M`/`S` profile), and construct `HybridMoEModel`."""
     sdir = Path(slab_dir)
     manifest = ZMoeManifest.load(sdir)
-    # Default runtime profile is `M` (`MixMoE 25/75` on >=128E fine-grained MoEs; full 4-bit on <128E MoEs that fit),
-    # unless the caller explicitly requested `profile="L" | "N" | "S"` or an explicit `policy`.
+    _ = manifest.numeric_format_version  # supports both v1 (2+2) and v2 (2+1+1) seamlessly
     eff_prof = normalize_checkpoint_profile(profile or "M", hi_only=manifest.hi_only)
     eff_policy = (
         profile_to_runtime_policy(profile, fallback_manifest_profile=manifest.profile)
@@ -191,6 +193,7 @@ def load_hybrid_moe_from_zmoe(
         ratio_prof = "N" if eff_policy == "nested-4bit" else ("L" if eff_policy == "strict-int4" else eff_prof)
         eff_mix_ratio = resolve_effective_mix_hbm_ratio(manifest, ratio_prof, mix_hbm_hot_ratio, free_hbm_bytes)
 
+    eff_hi_only = bool(manifest.hi_only or eff_prof == "S")
     budget_plan = plan_tier_allocation(
         hw,
         num_layers=manifest.num_layers,
@@ -202,9 +205,9 @@ def load_hybrid_moe_from_zmoe(
         memory_budget_gb=memory_budget_gb,
         vram_budget_gb=vram_budget_gb,
         kv_reserve_gb=kv_res,
-        strict_int4=(eff_policy == "strict-int4") and not manifest.hi_only,
-        nested_4bit=(eff_policy == "nested-4bit") and not manifest.hi_only,
-        hi_only=manifest.hi_only,
+        strict_int4=(eff_policy == "strict-int4") and not eff_hi_only,
+        nested_4bit=(eff_policy == "nested-4bit") and not eff_hi_only,
+        hi_only=eff_hi_only,
         reclaimable_bytes=pre_load_reclaim,
         mix_hbm_hot_ratio=eff_mix_ratio,
     )
@@ -291,6 +294,7 @@ def load_hybrid_moe_from_zmoe(
         direct_arena_slots=direct_arena_slots,
         layer_hot_masks=eff_gemq_masks,
         use_entropy_budgets=eff_entropy_budgets,
+        profile=eff_prof,
     )
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None
     if direct_arena_mx is not None:
@@ -546,7 +550,7 @@ def load_hybrid_moe_from_zmoe(
             mixer = _build_attn_or_qsa(f"{pfx}attn.", rope_theta)
 
         router_w = dense[f"{pfx}moe.router.weight"]
-        if isinstance(router_w, PrepackedInt4Weight):
+        if isinstance(router_w, PrepackedInt4Weight | PrepackedInt8Weight):
             router_w = router_w.dequantize_f32()
         router = MoERouter(
             router_w,
@@ -561,7 +565,7 @@ def load_hybrid_moe_from_zmoe(
         shared_ffn: SharedExpertFFN | None = None
         if f"{pfx}moe.shared_w13.weight" in dense:
             sh_gate = dense.get(f"{pfx}moe.shared_gate.weight")
-            if isinstance(sh_gate, PrepackedInt4Weight):
+            if isinstance(sh_gate, PrepackedInt4Weight | PrepackedInt8Weight):
                 sh_gate = sh_gate.dequantize_f32()
             shared_ffn = SharedExpertFFN(
                 dense[f"{pfx}moe.shared_w13.weight"],
@@ -586,6 +590,8 @@ def load_hybrid_moe_from_zmoe(
         )
         if defer_warm and free_numpy_warm:
             pool.warm_bank[l_idx] = [None] * pool.layer_warm_cap(l_idx)
+            if hasattr(pool, "warm_mid_bank"):
+                pool.warm_mid_bank[l_idx] = [None] * pool.layer_warm_cap(l_idx)
 
         attn_res = HyperConnectionResidual(dense.get(f"{pfx}attn_res_scale.weight"), backend=backend, device=device)
         moe_res = HyperConnectionResidual(dense.get(f"{pfx}moe_res_scale.weight"), backend=backend, device=device)
@@ -646,7 +652,7 @@ def load_hybrid_moe_from_zmoe(
             )
         elif "ple.proj.weight" in dense:
             ple_w = dense["ple.proj.weight"]
-            if isinstance(ple_w, PrepackedInt4Weight):
+            if isinstance(ple_w, PrepackedInt4Weight | PrepackedInt8Weight):
                 ple_w = ple_w.dequantize_f32()
             num_h = ple_w.shape[1] // manifest.ple_row_bytes
             ple_layer = PLEEngramLayer(

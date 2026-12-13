@@ -28,22 +28,22 @@ def _build_lo_byte_inner_lut() -> np.ndarray:
 _LO_BYTE_INNER_LUT = _build_lo_byte_inner_lut()
 
 
-def compute_slab_expert_quant_err_sq(slab_dir: str | Path) -> np.ndarray:
-    """Compute exact `||W_4b - W_2b||_F^2` (`[L, E]` float64) across `w13` + `w2` from `.zmoe` bit-planes.
-
-    Uses the algebraic identity `(q_lo - 1.5)^2 = 2.25 - 2.0 * 1[q_lo in {1, 2}]` over each 64-element group
-    (`16` packed `lo` bytes per `float16` scale), avoiding full FP32 matrix materialization.
-    """
+def compute_slab_projection_quant_err_sq(slab_dir: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(err_w13_sq, err_w2_sq)` (`[L, E]` float64 each) across `.zmoe v1` (`2+2`) or `.zmoe v2` (`2+1+1`)."""
     sdir = Path(slab_dir)
     manifest = ZMoeManifest.load(sdir)
     layout = ExpertRecordLayout(**manifest.layout)
     num_l = manifest.num_layers
     num_e = manifest.num_experts
-    err_sq = np.zeros((num_l, num_e), dtype=np.float64)
+    err13_sq = np.zeros((num_l, num_e), dtype=np.float64)
+    err2_sq = np.zeros((num_l, num_e), dtype=np.float64)
 
     hi_path = sdir / "experts_hi.bin"
     lo_path = sdir / "experts_lo.bin"
-    has_lo = (not manifest.hi_only) and lo_path.exists() and lo_path.stat().st_size >= (
+    mid_path = sdir / "experts_mid.bin"
+    lo1_path = sdir / "experts_lo1.bin"
+    is_v2 = manifest.numeric_format_version == 2
+    has_lo_v1 = (not is_v2) and (not manifest.hi_only) and lo_path.exists() and lo_path.stat().st_size >= (
         num_l * num_e * layout.lo_stride_bytes
     )
 
@@ -58,7 +58,7 @@ def compute_slab_expert_quant_err_sq(slab_dir: str | Path) -> np.ndarray:
     lo_layer_bytes = num_e * layout.lo_stride_bytes
 
     with open(hi_path, "rb") as f_hi:
-        f_lo = open(lo_path, "rb") if has_lo else None
+        f_lo = open(lo_path, "rb") if has_lo_v1 else None
         try:
             for l_i in range(num_l):
                 hi_buf = np.frombuffer(f_hi.read(hi_layer_bytes), dtype=np.uint8).reshape(num_e, layout.hi_stride_bytes)
@@ -86,16 +86,24 @@ def compute_slab_expert_quant_err_sq(slab_dir: str | Path) -> np.ndarray:
                     )
                     in13 = _LO_BYTE_INNER_LUT[lo13].sum(axis=-1, dtype=np.float64)
                     in2 = _LO_BYTE_INNER_LUT[lo2].sum(axis=-1, dtype=np.float64)
-                    err13 = np.sum((s13 * s13) * (144.0 - 2.0 * in13), axis=-1)
-                    err2 = np.sum((s2 * s2) * (144.0 - 2.0 * in2), axis=-1)
-                    err_sq[l_i] = err13 + err2
+                    err13_sq[l_i] = np.sum((s13 * s13) * (144.0 - 2.0 * in13), axis=-1)
+                    err2_sq[l_i] = np.sum((s2 * s2) * (144.0 - 2.0 * in2), axis=-1)
                 else:
-                    # Expected variance under uniform `q_lo in {0, 1, 2, 3}`: `64 * 1.25 = 80.0` per group
-                    err_sq[l_i] = 80.0 * (np.sum(s13 * s13, axis=-1) + np.sum(s2 * s2, axis=-1))
+                    # Expected variance under uniform `q_lo in {0, 1, 2, 3}`: `64 * 1.25 = 80.0` per group;
+                    # for v2 (`M3` has `Mid` plane when present), scale by 0.25 if `experts_mid.bin` exists.
+                    mult = 20.0 if (is_v2 and mid_path.exists() and lo1_path.exists()) else 80.0
+                    err13_sq[l_i] = mult * np.sum(s13 * s13, axis=-1)
+                    err2_sq[l_i] = mult * np.sum(s2 * s2, axis=-1)
         finally:
             if f_lo is not None:
                 f_lo.close()
-    return err_sq
+    return err13_sq, err2_sq
+
+
+def compute_slab_expert_quant_err_sq(slab_dir: str | Path) -> np.ndarray:
+    """Compute `||W_4b - W_cold||_F^2` (`[L, E]` float64) across `w13` + `w2` from `.zmoe` bit-planes."""
+    e13, e2 = compute_slab_projection_quant_err_sq(slab_dir)
+    return e13 + e2
 
 
 def solve_gemq_bit_allocation(
@@ -152,6 +160,261 @@ def solve_gemq_bit_allocation(
             mask[l_i, e_i] = True
 
     return mask.tolist()
+
+
+def solve_rco_mid_allocation(
+    freq: np.ndarray,
+    err_w13: np.ndarray,
+    err_w2: np.ndarray,
+    mid_budget_bytes: int,
+    w2_mid_bytes: int,
+    w13_mid_bytes: int,
+    *,
+    w2_priority_weight: float = 2.0,
+) -> tuple[list[list[bool]], list[list[bool]]]:
+    """RCO `w2 > w13` `Mid`-plane priority allocator for `.zmoe v2`.
+
+    Because `w2` (`down_proj`) writes directly into the residual stream without SiLU gating attenuation and costs
+    half as many bytes as `w13` (`gate_up_proj`), `w2` `Mid`-planes receive `w2_priority_weight` (`>=2x`) priority
+    per byte under a bounded `Mid`-plane memory budget.
+    """
+    f_arr = np.asarray(freq, dtype=np.float64)
+    e13_arr = np.asarray(err_w13, dtype=np.float64)
+    e2_arr = np.asarray(err_w2, dtype=np.float64)
+    if f_arr.shape != e13_arr.shape or f_arr.shape != e2_arr.shape or f_arr.ndim != 2:
+        raise ValueError("freq, err_w13, err_w2 must have identical 2D [L, E] shapes")
+
+    num_l, num_e = f_arr.shape
+    w2_b = max(1, int(w2_mid_bytes))
+    w13_b = max(1, int(w13_mid_bytes))
+    w2_mask = np.zeros((num_l, num_e), dtype=bool)
+    w13_mask = np.zeros((num_l, num_e), dtype=bool)
+
+    candidates: list[tuple[float, int, int, int, int]] = []
+    for l_i in range(num_l):
+        for e_i in range(num_e):
+            f_val = max(0.0, float(f_arr[l_i, e_i]))
+            s2 = float(w2_priority_weight) * f_val * max(0.0, float(e2_arr[l_i, e_i])) / float(w2_b)
+            s13 = f_val * max(0.0, float(e13_arr[l_i, e_i])) / float(w13_b)
+            # Kind 0 = w2 (higher priority on ties), Kind 1 = w13
+            candidates.append((s2, 0, w2_b, l_i, e_i))
+            candidates.append((s13, 1, w13_b, l_i, e_i))
+
+    candidates.sort(key=lambda item: (-item[0], item[1], item[3], item[4]))
+    rem_bytes = max(0, int(mid_budget_bytes))
+    for _, kind, cost, l_i, e_i in candidates:
+        if cost <= rem_bytes:
+            rem_bytes -= cost
+            if kind == 0:
+                w2_mask[l_i, e_i] = True
+            else:
+                w13_mask[l_i, e_i] = True
+
+    return w2_mask.tolist(), w13_mask.tolist()
+
+
+NARIQ_CALIBRATION_DOMAINS: tuple[str, ...] = (
+    # 1. Multi-turn coding (Python, Rust, CUDA/Triton)
+    (
+        "def binary_search_lower(arr: list[int], target: int) -> int:\n"
+        "    lo, hi = 0, len(arr)\n"
+        "    while lo < hi:\n"
+        "        mid = (lo + hi) // 2\n"
+        "        if arr[mid] < target:\n"
+        "            lo = mid + 1\n"
+        "        else:\n"
+        "            hi = mid\n"
+        "    return lo\n\n"
+        "pub fn merge_2p1p1(hi: u32, mid: u32, lo1: u32) -> u32 {\n"
+        "    (hi << 2) | (mid << 1) | lo1\n"
+        "}\n"
+    ),
+    # 2. JSON tool-calling & agentic traces
+    (
+        '{"tool_call": {"name": "read_file", "arguments": {"path": "crates/zeromoe-rs/src/bitplane_simd.rs", '
+        '"start_line": 1, "end_line": 120}}}\n'
+        '{"tool_result": {"status": "ok", "bytes": 4096, "summary": "Packed 2+1+1 bitplanes with FP16 outliers"}}\n'
+        '{"tool_call": {"name": "run_command", "arguments": {"CommandLine": "cargo test --release"}}}\n'
+    ),
+    # 3. RU/EN bilingual technical reasoning
+    (
+        "Архитектура .zmoe v2 разделяет 4-битные веса экспертов на три битовые плоскости (2+1+1): "
+        "Hi (2.5 bpw с гауссовой LUT {2.45, 5.85, 9.15, 12.55}), Mid (1.0 bpw для Profile M3) и "
+        "Lo1 (1.0 bpw для точного 4-битного восстановления), дополненные FP16-колонками выбросов.\n"
+        "In RCO ordering, W2 down-projection Mid-planes take strict priority over W13 gate/up planes "
+        "because W2 injects directly into the residual stream without SiLU attenuation.\n"
+    ),
+    # 4. Formal math & probability derivations
+    (
+        "Theorem (MSE-Optimal Clipping): Given activation scales a_j = sqrt(E[x_j^2]), minimizing "
+        "|| (W - W_4) diag(a) ||_F^2 + 0.5 || (W - W_3) diag(a) ||_F^2 over gamma in [0.76, 1.00] "
+        "balances 4-bit hot fidelity against 3-bit Profile M3 cold reconstruction error.\n"
+    ),
+)
+
+
+def build_nariq_calibration_tokens(
+    tokenizer: Any | None,
+    *,
+    target_tokens: int = 102400,
+    vocab_size: int = 32000,
+) -> list[int]:
+    """Generate a deterministic `NariQ` multi-domain token sequence (`target_tokens`, streaming-friendly)."""
+    n_target = max(16, int(target_tokens))
+    if tokenizer is not None:
+        domain_ids: list[list[int]] = []
+        for dom in NARIQ_CALIBRATION_DOMAINS:
+            enc = tokenizer.encode(dom)
+            ids = list(enc.ids) if hasattr(enc, "ids") else list(enc)
+            if ids:
+                domain_ids.append([int(t) for t in ids])
+        if domain_ids:
+            out: list[int] = []
+            d_idx = 0
+            while len(out) < n_target:
+                chunk = domain_ids[d_idx % len(domain_ids)]
+                need = min(len(chunk), n_target - len(out))
+                out.extend(chunk[:need])
+                d_idx += 1
+            return out
+
+    # Fallback deterministic multi-domain synthetic token mixer when no tokenizer.json is bundled
+    v_lim = max(16, int(vocab_size))
+    out_syn: list[int] = []
+    for idx in range(n_target):
+        dom = idx % 4
+        base = ((idx * 17 + dom * 31 + 5) % max(4, v_lim - 4)) + 2
+        out_syn.append(int(base))
+    return out_syn
+
+
+def calibrate_nariq_slab(
+    slab_dir: str | Path,
+    *,
+    model: Any | None = None,
+    target_tokens: int = 102400,
+    chunk_size: int = 512,
+    physically_reorder: bool = False,
+    memory_budget_gb: float | None = None,
+    backend: str | None = None,
+    mid_budget_ratio: float = 0.5,
+) -> dict[str, Any]:
+    """Run streaming `NariQ` multi-domain calibration + RCO `w2 > w13` `Mid`-plane priority allocation."""
+    sdir = Path(slab_dir)
+    manifest = ZMoeManifest.load(sdir)
+    if model is None:
+        from zeromoe.models.registry import HybridMoEModel
+
+        model = HybridMoEModel.from_zmoe(
+            sdir,
+            memory_budget_gb=memory_budget_gb,
+            backend=backend,
+        )
+
+    tok = None
+    tok_file = sdir / "tokenizer.json"
+    if tok_file.exists():
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(tok_file))
+
+    tokens = build_nariq_calibration_tokens(
+        tok,
+        target_tokens=target_tokens,
+        vocab_size=int(getattr(model, "vocab_size", 32000)),
+    )
+
+    num_l = manifest.num_layers
+    num_e = manifest.num_experts
+    counts = np.zeros((num_l, num_e), dtype=np.int64)
+    act_accum = np.zeros((num_l, manifest.hidden_dim), dtype=np.float64)
+    act_count = 0
+
+    step_chunk = max(32, int(chunk_size))
+    model.reset_cache()
+    traces = model.set_router_record(True)
+    try:
+        for off in range(0, len(tokens), step_chunk):
+            if off > 0 and (off % 4096) == 0:
+                model.reset_cache()
+            chunk = tokens[off : off + step_chunk]
+            if not chunk:
+                continue
+            _, hidden = model.forward_with_hidden(chunk, last_logits_only=False)
+            if hasattr(hidden, "detach"):
+                h_np = hidden.detach().cpu().float().numpy()
+            else:
+                h_np = np.asarray(hidden, dtype=np.float32)
+            if h_np.ndim == 2 and h_np.shape[-1] == manifest.hidden_dim:
+                act_accum += np.sum(np.abs(h_np), axis=0)[None, :]
+                act_count += int(h_np.shape[0])
+            for l_idx in range(num_l):
+                for batch_ids in traces[l_idx]:
+                    arr = (
+                        batch_ids.detach().cpu().numpy().astype(np.int64).reshape(-1)
+                        if hasattr(batch_ids, "detach")
+                        else np.asarray(batch_ids, dtype=np.int64).reshape(-1)
+                    )
+                    valid = arr[(arr >= 0) & (arr < num_e)]
+                    if valid.size > 0:
+                        np.add.at(counts[l_idx], valid, 1)
+                traces[l_idx].clear()
+    finally:
+        model.set_router_record(False)
+
+    zipf_order: list[list[int]] = []
+    entropies: list[float] = []
+    freq_mat = np.zeros((num_l, num_e), dtype=np.float64)
+    for l_idx in range(num_l):
+        c_sum = float(np.sum(counts[l_idx]))
+        freq_mat[l_idx] = (counts[l_idx].astype(np.float64) + 1e-3) / (c_sum + 1e-3 * num_e)
+        entropies.append(round(compute_shannon_entropy_nats(counts[l_idx]), 5))
+        zipf_order.append(sorted(range(num_e), key=lambda e: (-int(counts[l_idx, e]), e)))
+
+    default_hot_tot = num_l * max(1, int(round(num_e * 0.25)))
+    hot_budgets = allocate_entropy_layer_budgets(entropies, default_hot_tot, num_e, min_per_layer=1)
+
+    err13, err2 = compute_slab_projection_quant_err_sq(sdir)
+    layout = ExpertRecordLayout(**manifest.layout)
+    w2_b = layout.w2_mid_bytes or ((manifest.hidden_dim * manifest.moe_inter_dim) // 8)
+    w13_b = layout.w13_mid_bytes or ((2 * manifest.moe_inter_dim * manifest.hidden_dim) // 8)
+    total_mid_bytes = num_l * num_e * (w2_b + w13_b)
+    mid_budget = int(round(total_mid_bytes * max(0.0, min(1.0, float(mid_budget_ratio)))))
+    rco_w2_mask, rco_w13_mask = solve_rco_mid_allocation(
+        freq_mat,
+        err13,
+        err2,
+        mid_budget_bytes=mid_budget,
+        w2_mid_bytes=w2_b,
+        w13_mid_bytes=w13_b,
+        w2_priority_weight=2.0,
+    )
+
+    if physically_reorder:
+        physically_reorder_slab_experts(sdir, zipf_order)
+        manifest = ZMoeManifest.load(sdir)
+        manifest.zipf_order = [list(range(num_e)) for _ in range(num_l)]
+        manifest.physically_zipf_sorted = True
+    else:
+        manifest.zipf_order = zipf_order
+
+    manifest.layer_entropies = entropies
+    manifest.layer_hot_budgets = hot_budgets
+    manifest.entropy_calibration_tokens = len(tokens)
+    manifest.calibration_corpus = "nariq"
+    manifest.rco_w2_mid_mask = rco_w2_mask
+    manifest.rco_w13_mid_mask = rco_w13_mask
+    manifest.save(sdir)
+
+    act_scales = (act_accum / max(1, act_count)).astype(np.float32)
+    return {
+        "tokens": len(tokens),
+        "zipf_order": manifest.zipf_order,
+        "entropies": entropies,
+        "rco_w2_mid_mask": rco_w2_mask,
+        "rco_w13_mid_mask": rco_w13_mask,
+        "act_scales": act_scales,
+    }
 
 
 def compute_shannon_entropy_nats(probs_or_counts: np.ndarray) -> float:
@@ -348,7 +611,31 @@ def physically_reorder_slab_experts(slab_dir: str | Path, zipf_order: list[list[
 
     _permute_bin(sdir / "experts_hi.bin", layout.hi_stride_bytes)
     if not manifest.hi_only:
-        _permute_bin(sdir / "experts_lo.bin", layout.lo_stride_bytes)
+        if manifest.numeric_format_version == 2:
+            if layout.mid_stride_bytes > 0:
+                _permute_bin(sdir / "experts_mid.bin", layout.mid_stride_bytes)
+            if layout.lo1_stride_bytes > 0:
+                _permute_bin(sdir / "experts_lo1.bin", layout.lo1_stride_bytes)
+        else:
+            _permute_bin(sdir / "experts_lo.bin", layout.lo_stride_bytes)
+
+    outliers_p = sdir / "outliers.safetensors"
+    if manifest.numeric_format_version == 2 and outliers_p.exists():
+        raw_out = dict(load_file(str(outliers_p)))
+        new_out: dict[str, np.ndarray] = {}
+        for l_i in range(num_l):
+            for new_e, old_e in enumerate(zipf_order[l_i]):
+                for suf in ("w13_outlier_idx", "w13_outlier_w", "w2_outlier_idx", "w2_outlier_w"):
+                    old_k = f"layers.{l_i}.experts.{old_e}.{suf}"
+                    if old_k in raw_out:
+                        new_out[f"layers.{l_i}.experts.{new_e}.{suf}"] = raw_out[old_k]
+        if not new_out and "_outlier_empty" in raw_out:
+            new_out["_outlier_empty"] = raw_out["_outlier_empty"]
+        elif not new_out:
+            new_out["_outlier_empty"] = np.zeros((0,), dtype=np.uint16)
+        tmp_o = outliers_p.with_suffix(".safetensors.tmp")
+        save_file(new_out, str(tmp_o))
+        os.replace(tmp_o, outliers_p)
 
     dense_p = sdir / "dense.safetensors"
     raw_dense = dict(load_file(str(dense_p)))
@@ -363,3 +650,20 @@ def physically_reorder_slab_experts(slab_dir: str | Path, zipf_order: list[list[
     tmp_d = dense_p.with_suffix(".safetensors.tmp")
     save_file(raw_dense, str(tmp_d))
     os.replace(tmp_d, dense_p)
+
+    # Keep manifest metadata aligned with the new physical expert slot layout
+    if manifest.gemq_hot_mask is not None and len(manifest.gemq_hot_mask) == num_l:
+        manifest.gemq_hot_mask = [
+            [bool(manifest.gemq_hot_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    if manifest.rco_w2_mid_mask is not None and len(manifest.rco_w2_mid_mask) == num_l:
+        manifest.rco_w2_mid_mask = [
+            [bool(manifest.rco_w2_mid_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    if manifest.rco_w13_mid_mask is not None and len(manifest.rco_w13_mid_mask) == num_l:
+        manifest.rco_w13_mid_mask = [
+            [bool(manifest.rco_w13_mid_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    manifest.zipf_order = [list(range(num_e)) for _ in range(num_l)]
+    manifest.physically_zipf_sorted = True
+    manifest.save(sdir)

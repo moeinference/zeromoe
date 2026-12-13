@@ -150,7 +150,18 @@ class TieredMoELayer:
 
         cold_items: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         lo_items: list[tuple[np.ndarray, np.ndarray]] = []
-        is_nested = self.pool.policy in ("nested-4bit", "strict-int4") and not self.pool.manifest.hi_only
+        mid_items: list[tuple[np.ndarray, np.ndarray]] = []
+        eff_hi_only = bool(getattr(self.pool, "_eff_hi_only", self.pool.manifest.hi_only))
+        is_v2 = bool(getattr(self.pool, "is_v2", False))
+        v2_prof = str(getattr(self.pool, "profile", self.pool.manifest.profile))
+        is_nested = self.pool.policy in ("nested-4bit", "strict-int4") and not eff_hi_only
+        has_warm_mid = (
+            is_v2
+            and (not eff_hi_only)
+            and hasattr(self.pool, "warm_mid_bank")
+            and w_cap_l > 0
+            and self.pool.warm_mid_bank[self.layer_idx][0] is not None
+        )
         for u in range(w_cap_l):
             ce = self.pool.warm_bank[self.layer_idx][u]
             assert ce is not None
@@ -159,6 +170,16 @@ class TieredMoELayer:
                 le = self.pool.warm_lo_bank[self.layer_idx][u]
                 assert le is not None
                 lo_items.append((le.w13_q_lo, le.w2_q_lo))
+            if has_warm_mid:
+                me = self.pool.warm_mid_bank[self.layer_idx][u]
+                assert me is not None
+                mid_items.append((me.w13_q_bit1, me.w2_q_bit1))
+
+        outlier_tbl = (
+            self.pool.get_layer_outlier_tables(self.layer_idx)
+            if is_v2 and hasattr(self.pool, "get_layer_outlier_tables")
+            else None
+        )
 
         k, n = self.hidden_dim, self.inter_dim
         if self.backend == "mlx":
@@ -202,6 +223,16 @@ class TieredMoELayer:
                 cold_lo_w13=_mx_stk(lo_items, 0, (2 * n, k // 16), mx.uint32) if lo_items else None,
                 cold_lo_w2=_mx_stk(lo_items, 1, (k, n // 16), mx.uint32) if lo_items else None,
                 lo_slot_map=lo_slot_map_mx,
+                is_v2=is_v2,
+                v2_profile=v2_prof,
+                cold_mid_w13=_mx_stk(mid_items, 0, (2 * n, k // 32), mx.uint32) if mid_items else None,
+                cold_mid_w2=_mx_stk(mid_items, 1, (k, n // 32), mx.uint32) if mid_items else None,
+                out13_idx=mx.array(outlier_tbl[0]) if outlier_tbl is not None else None,
+                out13_w=mx.array(outlier_tbl[1]) if outlier_tbl is not None else None,
+                out13_cnt=mx.array(outlier_tbl[2]) if outlier_tbl is not None else None,
+                out2_idx=mx.array(outlier_tbl[3]) if outlier_tbl is not None else None,
+                out2_w=mx.array(outlier_tbl[4]) if outlier_tbl is not None else None,
+                out2_cnt=mx.array(outlier_tbl[5]) if outlier_tbl is not None else None,
             )
             eval_list = [bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2]
             if bank.lo_slot_map is not None and bank.cold_lo_w13 is not None and bank.cold_lo_w2 is not None:
@@ -267,6 +298,28 @@ class TieredMoELayer:
                 has_nested_lo=bool(lo_items),
                 cold_lo_w13=_th_stk(lo_items, 0, (2 * n, k // 16), torch.int32, uva=lo_uva) if lo_items else None,
                 cold_lo_w2=_th_stk(lo_items, 1, (k, n // 16), torch.int32, uva=lo_uva) if lo_items else None,
+                is_v2=is_v2,
+                v2_profile=v2_prof,
+                cold_mid_w13=_th_stk(mid_items, 0, (2 * n, k // 32), torch.int32, uva=hi_uva) if mid_items else None,
+                cold_mid_w2=_th_stk(mid_items, 1, (k, n // 32), torch.int32, uva=hi_uva) if mid_items else None,
+                out13_idx=torch.as_tensor(outlier_tbl[0], device=dev, dtype=torch.int32)
+                if outlier_tbl is not None
+                else None,
+                out13_w=torch.as_tensor(outlier_tbl[1], device=dev, dtype=torch.float16)
+                if outlier_tbl is not None
+                else None,
+                out13_cnt=torch.as_tensor(outlier_tbl[2], device=dev, dtype=torch.int32)
+                if outlier_tbl is not None
+                else None,
+                out2_idx=torch.as_tensor(outlier_tbl[3], device=dev, dtype=torch.int32)
+                if outlier_tbl is not None
+                else None,
+                out2_w=torch.as_tensor(outlier_tbl[4], device=dev, dtype=torch.float16)
+                if outlier_tbl is not None
+                else None,
+                out2_cnt=torch.as_tensor(outlier_tbl[5], device=dev, dtype=torch.int32)
+                if outlier_tbl is not None
+                else None,
             )
         self.is_mode_a = bool(np.all(tmap_np != TIER_SSD_SENTINEL))
         self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
@@ -765,6 +818,7 @@ class TieredMoELayer:
                         hidden_dim=k,
                         inter_dim=n,
                     )
+                    self._attach_v2_staged_meta(stage_bank, staged_eids, is_mlx=True)
                     out = out + metal_moe_2plus2_forward(x, mx.array(stage_local_ids), w_mx, stage_bank)
                 return out
 
@@ -815,6 +869,7 @@ class TieredMoELayer:
                     has_hot=False,
                     has_cold=True,
                 )
+                self._attach_v2_staged_meta(stage_cbank, staged_eids, is_mlx=False)
                 out = out + self.cuda_runner.forward(
                     x,
                     torch.as_tensor(stage_local_ids, device=dev, dtype=torch.int32),
@@ -863,6 +918,7 @@ class TieredMoELayer:
                 stage_bank = build_metal_bank_from_numpy(
                     s_is_hot, s_hot, s_cold, self.hidden_dim, self.inter_dim, sync_eval=False
                 )
+                self._attach_v2_staged_meta(stage_bank, staged_eids, is_mlx=True)
                 out = out + metal_moe_2plus2_forward(
                     x,
                     mx.array(stage_local_ids),
@@ -924,6 +980,7 @@ class TieredMoELayer:
                 has_hot=bool(s_hot),
                 has_cold=bool(s_cold),
             )
+            self._attach_v2_staged_meta(stage_cbank, staged_eids, is_mlx=False)
             out = out + self.cuda_runner.forward(
                 x,
                 torch.as_tensor(stage_local_ids, device=dev, dtype=torch.int32),
@@ -931,3 +988,33 @@ class TieredMoELayer:
                 stage_cbank,
             )
         return out
+
+    def _attach_v2_staged_meta(self, bank: Any, staged_eids: list[int], *, is_mlx: bool) -> None:
+        if not getattr(self.pool, "is_v2", False) or not staged_eids:
+            return
+        bank.is_v2 = True
+        bank.v2_profile = str(getattr(self.pool, "profile", "M"))
+        tbl = (
+            self.pool.get_layer_outlier_tables(self.layer_idx)
+            if hasattr(self.pool, "get_layer_outlier_tables")
+            else None
+        )
+        if tbl is None:
+            return
+        idx_arr = np.asarray(staged_eids, dtype=np.int64)
+        o13_i, o13_w, o13_c, o2_i, o2_w, o2_c = (arr[idx_arr] for arr in tbl)
+        if is_mlx:
+            bank.out13_idx = mx.array(o13_i)
+            bank.out13_w = mx.array(o13_w)
+            bank.out13_cnt = mx.array(o13_c)
+            bank.out2_idx = mx.array(o2_i)
+            bank.out2_w = mx.array(o2_w)
+            bank.out2_cnt = mx.array(o2_c)
+        else:
+            dev = self.device
+            bank.out13_idx = torch.as_tensor(o13_i, device=dev, dtype=torch.int32)
+            bank.out13_w = torch.as_tensor(o13_w, device=dev, dtype=torch.float16)
+            bank.out13_cnt = torch.as_tensor(o13_c, device=dev, dtype=torch.int32)
+            bank.out2_idx = torch.as_tensor(o2_i, device=dev, dtype=torch.int32)
+            bank.out2_w = torch.as_tensor(o2_w, device=dev, dtype=torch.float16)
+            bank.out2_cnt = torch.as_tensor(o2_c, device=dev, dtype=torch.int32)

@@ -2154,6 +2154,31 @@ class Metal2Plus2LayerBank:
     cold_lo_w13: Any = None  # uint32 [N_lo, 2*N, K // 16]
     cold_lo_w2: Any = None  # uint32 [N_lo, K, N // 16]
     lo_slot_map: Any = None  # int32 [E] (-1 -> Hi-only +1.5*s, >=0 -> index into cold_lo_w13/cold_lo_w2)
+    # `.zmoe v2` progressive `2+1+1` (`M3` `Mid`-plane + `Gaussian LUT` + `FP16` outlier columns)
+    is_v2: bool = False
+    v2_profile: str = "M"
+    cold_mid_w13: Any = None  # uint32 [N_cold, 2*N, K // 32]
+    cold_mid_w2: Any = None  # uint32 [N_cold, K, N // 32]
+    out13_idx: Any = None  # int32 [E, K13]
+    out13_w: Any = None  # float16 [E, 2*N, K13]
+    out13_cnt: Any = None  # int32 [E]
+    out2_idx: Any = None  # int32 [E, K2]
+    out2_w: Any = None  # float16 [E, K, K2]
+    out2_cnt: Any = None  # int32 [E]
+
+
+def _dilate_2bit_u16_mlx(x: Any) -> Any:
+    v = x & mx.array(0x0000FFFF, dtype=mx.uint32)
+    v = (v | (v << 8)) & mx.array(0x00FF00FF, dtype=mx.uint32)
+    v = (v | (v << 4)) & mx.array(0x0F0F0F0F, dtype=mx.uint32)
+    return (v | (v << 2)) & mx.array(0x33333333, dtype=mx.uint32)
+
+
+def _merge_hi_lo_mlx(hi_w: Any, lo_w: Any) -> Any:
+    """Fuse `hi_w` + `lo_w` (`uint32 [..., C // 16]`) into exact 4-bit `uint32 [..., C // 8]` on Apple Metal."""
+    w0 = (_dilate_2bit_u16_mlx(hi_w) << 2) | _dilate_2bit_u16_mlx(lo_w)
+    w1 = (_dilate_2bit_u16_mlx(hi_w >> 16) << 2) | _dilate_2bit_u16_mlx(lo_w >> 16)
+    return mx.stack([w0, w1], axis=-1).reshape(*hi_w.shape[:-1], hi_w.shape[-1] * 2)
 
 
 _METAL_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
@@ -2166,6 +2191,147 @@ def set_metal_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
     prev = _METAL_BUCKET_PER_SLOT.get(m)
     _METAL_BUCKET_PER_SLOT[m] = val
     return prev != val
+
+
+def _silu_mlx(x: Any) -> Any:
+    return x * mx.sigmoid(x)
+
+
+def metal_moe_2p1p1_forward(
+    x: Any,
+    expert_ids: Any,
+    scores: Any,
+    bank: Metal2Plus2LayerBank,
+) -> Any:
+    """MLX GPU `.zmoe v2` (`2+1+1` + `Gaussian LUT` + `M3` `3.5b` + `N-Fast` + `FP16` outliers) MoE forward."""
+    orig_prefix = x.shape[:-1]
+    k_dim = bank.hidden_dim
+    inter_dim = bank.inter_dim
+    top_k = int(expert_ids.shape[-1])
+    x_2d = x.reshape(-1, k_dim).astype(mx.float32)
+    num_tok = int(x_2d.shape[0])
+
+    mx.eval(expert_ids, scores)
+    e_2d = np.asarray(expert_ids, dtype=np.int32).reshape(num_tok, top_k)
+    sc_2d = np.asarray(scores, dtype=np.float32).reshape(num_tok, top_k)
+    is_hot_np = np.asarray(bank.is_hot_lut, dtype=np.uint32)
+    slot_np = np.asarray(bank.slot_lut, dtype=np.uint32)
+    num_e = len(is_hot_np)
+
+    raw_top_lo = getattr(bank, "top_lo_k", None)
+    eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
+    use_nested = bool(
+        bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
+    )
+    use_m3 = bool(bank.cold_mid_w13 is not None and bank.cold_mid_w2 is not None)
+
+    shifts2 = mx.arange(16, dtype=mx.uint32) * 2
+    shifts1 = mx.arange(32, dtype=mx.uint32)
+    gauss_lut = mx.array([2.45, 5.85, 9.15, 12.55], dtype=mx.float32)
+
+    def _deq_hot(qw: Any, sc: Any, zr: Any) -> Any:
+        return mx.dequantize(qw, sc, zr, group_size=64, bits=4).astype(mx.float32)
+
+    def _deq_nested(q_hi: Any, q_lo: Any, sc: Any, zr: Any) -> Any:
+        q4 = _merge_hi_lo_mlx(q_hi, q_lo)
+        return mx.dequantize(q4, sc, zr, group_size=64, bits=4).astype(mx.float32)
+
+    def _deq_m3(q_hi: Any, q_mid: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
+        qh = ((q_hi[..., None] >> shifts2) & mx.array(0x3, dtype=mx.uint32)).reshape(out_r, in_c // 64, 64)
+        qm = ((q_mid[..., None] >> shifts1) & mx.array(0x1, dtype=mx.uint32)).reshape(out_r, in_c // 64, 64)
+        code3 = 2.0 * (2 * qh + qm).astype(mx.float32) + 0.5
+        s4 = sc.astype(mx.float32)[..., None]
+        z4 = zr.astype(mx.float32)[..., None]
+        return (z4 + s4 * code3).reshape(out_r, in_c)
+
+    def _deq_hi_gauss(q_hi: Any, sc: Any, zr: Any, out_r: int, in_c: int) -> Any:
+        qh = ((q_hi[..., None] >> shifts2) & mx.array(0x3, dtype=mx.uint32)).reshape(out_r, in_c // 64, 64)
+        s4 = sc.astype(mx.float32)[..., None]
+        z4 = zr.astype(mx.float32)[..., None]
+        return (z4 + s4 * gauss_lut[qh.astype(mx.int32)]).reshape(out_r, in_c)
+
+    out13_cnt_np = np.asarray(bank.out13_cnt, dtype=np.int32) if bank.out13_cnt is not None else None
+    out2_cnt_np = np.asarray(bank.out2_cnt, dtype=np.int32) if bank.out2_cnt is not None else None
+    out13_idx_np = np.asarray(bank.out13_idx, dtype=np.int32) if bank.out13_idx is not None else None
+    out2_idx_np = np.asarray(bank.out2_idx, dtype=np.int32) if bank.out2_idx is not None else None
+
+    w_cache: dict[tuple[int, bool], tuple[Any, Any]] = {}
+    rows_out: list[Any] = []
+    for m in range(num_tok):
+        xm = x_2d[m]
+        if use_nested and eff_top_lo < top_k:
+            ord_m = np.argsort(-sc_2d[m], kind="stable")[:eff_top_lo]
+            top_j_slots: set[int] | None = {int(v) for v in ord_m}
+        else:
+            top_j_slots = None
+        acc = mx.zeros((k_dim,), dtype=mx.float32)
+        for s in range(top_k):
+            eid = int(e_2d[m, s])
+            sc_v = float(sc_2d[m, s])
+            if eid < 0 or eid >= num_e or sc_v == 0.0:
+                continue
+            want_lo = use_nested and (top_j_slots is None or s in top_j_slots)
+            key = (eid, want_lo)
+            cached = w_cache.get(key)
+            if cached is None:
+                c_slot = int(slot_np[eid])
+                if is_hot_np[eid] != 0:
+                    w13 = _deq_hot(bank.hot_w13[c_slot], bank.hot_s13[c_slot], bank.hot_z13[c_slot])
+                    w2 = _deq_hot(bank.hot_w2[c_slot], bank.hot_s2[c_slot], bank.hot_z2[c_slot])
+                elif want_lo:
+                    w13 = _deq_nested(
+                        bank.cold_w13[c_slot], bank.cold_lo_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot]
+                    )
+                    w2 = _deq_nested(
+                        bank.cold_w2[c_slot], bank.cold_lo_w2[c_slot], bank.cold_s2[c_slot], bank.cold_z2[c_slot]
+                    )
+                elif use_m3:
+                    w13 = _deq_m3(
+                        bank.cold_w13[c_slot],
+                        bank.cold_mid_w13[c_slot],
+                        bank.cold_s13[c_slot],
+                        bank.cold_z13[c_slot],
+                        2 * inter_dim,
+                        k_dim,
+                    )
+                    w2 = _deq_m3(
+                        bank.cold_w2[c_slot],
+                        bank.cold_mid_w2[c_slot],
+                        bank.cold_s2[c_slot],
+                        bank.cold_z2[c_slot],
+                        k_dim,
+                        inter_dim,
+                    )
+                else:
+                    w13 = _deq_hi_gauss(
+                        bank.cold_w13[c_slot], bank.cold_s13[c_slot], bank.cold_z13[c_slot], 2 * inter_dim, k_dim
+                    )
+                    w2 = _deq_hi_gauss(
+                        bank.cold_w2[c_slot], bank.cold_s2[c_slot], bank.cold_z2[c_slot], k_dim, inter_dim
+                    )
+                w_cache[key] = (w13, w2)
+            else:
+                w13, w2 = cached
+
+            gu = mx.matmul(w13, xm)
+            if out13_cnt_np is not None and out13_idx_np is not None and bank.out13_w is not None:
+                c13 = int(out13_cnt_np[eid])
+                if c13 > 0:
+                    idx13 = mx.array(out13_idx_np[eid, :c13], dtype=mx.int32)
+                    ow13 = bank.out13_w[eid, :, :c13].astype(mx.float32)
+                    gu = gu + mx.matmul(ow13, xm[idx13])
+            act = _silu_mlx(gu[:inter_dim]) * gu[inter_dim:]
+            y = mx.matmul(w2, act)
+            if out2_cnt_np is not None and out2_idx_np is not None and bank.out2_w is not None:
+                c2 = int(out2_cnt_np[eid])
+                if c2 > 0:
+                    idx2 = mx.array(out2_idx_np[eid, :c2], dtype=mx.int32)
+                    ow2 = bank.out2_w[eid, :, :c2].astype(mx.float32)
+                    y = y + mx.matmul(ow2, act[idx2])
+            acc = acc + y * sc_v
+        rows_out.append(acc)
+
+    return mx.stack(rows_out, axis=0).reshape(*orig_prefix, k_dim).astype(x.dtype)
 
 
 def metal_moe_2plus2_forward(
@@ -2183,6 +2349,17 @@ def metal_moe_2plus2_forward(
     """Execute zero-atomic Progressive `2+2` MoE FFN with in-kernel `(q_hi << 2) | q_lo` merge on Apple Metal."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2plus2_forward")
+
+    if getattr(bank, "is_v2", False):
+        y_v2 = metal_moe_2p1p1_forward(x, expert_ids, scores, bank)
+        if shared_out is not None:
+            sh = shared_out
+            if shared_gate_logit is not None:
+                sh = sh * mx.sigmoid(shared_gate_logit.astype(mx.float32)).astype(sh.dtype)
+            y_v2 = y_v2 + sh
+        if residual is not None:
+            y_v2 = y_v2 + residual
+        return y_v2
 
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim
