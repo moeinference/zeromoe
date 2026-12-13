@@ -47,7 +47,7 @@ class CUDAGraphDecodeMixin:
     _cg_max_seq_len: int
     _cg_max_spec_m: int
     _cg_pool: Any
-    _cg_graphs: dict[tuple[int, bool, int], tuple[Any, Any, Any, Any]]
+    _cg_graphs: dict[Any, tuple[Any, Any, Any, Any]]
 
     def enable_cuda_graph_decode(self, max_seq_len: int = 4096, max_spec_m: int = 12) -> bool:
         """Enable zero-sync Whole-Model `CUDAGraph` capture for `Mode A` (`M = 1..max_spec_m`, both 1-tok & spec)."""
@@ -108,8 +108,24 @@ class CUDAGraphDecodeMixin:
             torch.cuda.synchronize()
             self._cg_pool = torch.cuda.graph_pool_handle()
 
-    def _capture_cuda_graph(self, m_tok: int, is_spec: bool, draft_kind: int = 0) -> tuple[Any, Any, Any, Any]:
+    def _cg_key(self, m_bucket: int, is_spec: bool, draft_kind: int, greedy_only: bool) -> Any:
+        if not greedy_only:
+            return (m_bucket, is_spec, draft_kind)
+        use_q1 = getattr(self, "_should_use_q1_shadow", lambda _m: False)(m_bucket)
+        return (m_bucket, is_spec, draft_kind, "q1" if use_q1 else "full_argmax")
+
+    def _capture_cuda_graph(
+        self,
+        m_tok: int,
+        is_spec: bool,
+        draft_kind: int = 0,
+        *,
+        greedy_only: bool = False,
+    ) -> tuple[Any, Any, Any, Any]:
         assert HAS_TORCH and self.device is not None
+        if greedy_only and getattr(self, "_should_use_q1_shadow", lambda _m: False)(m_tok):
+            self._ensure_q1_shadow_lm_head()  # type: ignore[attr-defined]
+        key = self._cg_key(m_tok, is_spec, draft_kind, greedy_only)
         saved_state = self.export_prefix_state(cursor_kv=True)  # type: ignore[attr-defined]
         saved_spec_hist_len = self._spec_hist_len
         saved_lfu_hist = (
@@ -324,7 +340,7 @@ class CUDAGraphDecodeMixin:
                     if idx in cap_idx_pos:
                         cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
                 mixed_final, _ = next_attn_read if next_attn_read is not None else self.final_gr.read(h4)
-                logits = self.project_logits(mixed_final, already_normed=True)  # type: ignore[attr-defined]
+                logits = self.project_logits(mixed_final, already_normed=True, greedy_only=greedy_only)  # type: ignore[attr-defined]
                 out_h = h4.reshape(m_tok, self.num_streams * self.hidden_dim)  # type: ignore[attr-defined]
                 return logits, out_h
 
@@ -435,7 +451,7 @@ class CUDAGraphDecodeMixin:
                             )
                     if idx in cap_idx_pos:
                         cap_bufs[cap_idx_pos[idx]].copy_(h)
-                logits = self.project_logits(normed_final, already_normed=True)  # type: ignore[attr-defined]
+                logits = self.project_logits(normed_final, already_normed=True, greedy_only=greedy_only)  # type: ignore[attr-defined]
                 out_h = normed_final if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
                 return logits, out_h
             for idx, blk in enumerate(self.blocks):
@@ -445,7 +461,7 @@ class CUDAGraphDecodeMixin:
                     cap_bufs[cap_idx_pos[idx]].copy_(h)
             assert self.final_norm is not None
             normed = self.final_norm(h)
-            logits = self.project_logits(normed, already_normed=True)  # type: ignore[attr-defined]
+            logits = self.project_logits(normed, already_normed=True, greedy_only=greedy_only)  # type: ignore[attr-defined]
             out_h = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
             return logits, out_h
 
@@ -501,25 +517,31 @@ class CUDAGraphDecodeMixin:
                 self.q38_ple_layer.begin_speculative()
 
         entry = (g, in_h, out_logits, out_hidden)
-        self._cg_graphs[(m_tok, is_spec, draft_kind)] = entry
+        self._cg_graphs[key] = entry
         if not hasattr(self, "_cg_dflash_caps"):
-            self._cg_dflash_caps: dict[tuple[int, bool, int], list[Any]] = {}
-        self._cg_dflash_caps[(m_tok, is_spec, draft_kind)] = cap_bufs
+            self._cg_dflash_caps: dict[Any, list[Any]] = {}
+        self._cg_dflash_caps[key] = cap_bufs
         if not hasattr(self, "_cg_tree_bufs"):
-            self._cg_tree_bufs: dict[tuple[int, bool, int], dict[str, Any]] = {}
+            self._cg_tree_bufs: dict[Any, dict[str, Any]] = {}
         if tree_bufs is not None:
-            self._cg_tree_bufs[(m_tok, is_spec, draft_kind)] = tree_bufs
+            self._cg_tree_bufs[key] = tree_bufs
         if not hasattr(self, "_cg_ple_bufs"):
-            self._cg_ple_bufs: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
+            self._cg_ple_bufs: dict[Any, tuple[Any, Any]] = {}
         if in_ple_emb is not None and pinned_ple_cpu is not None:
-            self._cg_ple_bufs[(m_tok, is_spec, draft_kind)] = (in_ple_emb, pinned_ple_cpu)
+            self._cg_ple_bufs[key] = (in_ple_emb, pinned_ple_cpu)
         if not hasattr(self, "_cg_engram_bufs"):
-            self._cg_engram_bufs: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
+            self._cg_engram_bufs: dict[Any, tuple[Any, Any]] = {}
         if in_engram_feat is not None and pinned_engram_cpu is not None:
-            self._cg_engram_bufs[(m_tok, is_spec, draft_kind)] = (in_engram_feat, pinned_engram_cpu)
+            self._cg_engram_bufs[key] = (in_engram_feat, pinned_engram_cpu)
         return entry
 
-    def _try_replay_cuda_graph(self, ids_list: list[int], tree_plan: Any | None = None) -> tuple[Any, Any] | None:
+    def _try_replay_cuda_graph(
+        self,
+        ids_list: list[int],
+        tree_plan: Any | None = None,
+        *,
+        greedy_only: bool = False,
+    ) -> tuple[Any, Any] | None:
         m_tok = len(ids_list)
         cur_seq = self.seq_len()  # type: ignore[attr-defined]
         qsa_b = int(getattr(self, "_cg_qsa_budget", 0) or 0)
@@ -549,7 +571,7 @@ class CUDAGraphDecodeMixin:
                 for tbl_attr in ("_cg_graphs", "_cg_dflash_caps", "_cg_tree_bufs", "_cg_ple_bufs", "_cg_engram_bufs"):
                     tbl = getattr(self, tbl_attr, None)
                     if isinstance(tbl, dict):
-                        for k_old in [k for k in tbl if len(k) == 3 and (int(k[2]) & 3) == 3]:
+                        for k_old in [k for k in tbl if len(k) >= 3 and (int(k[2]) & 3) == 3]:
                             del tbl[k_old]
                 self._cg_skip_sig = skip_sig
         else:
@@ -565,10 +587,10 @@ class CUDAGraphDecodeMixin:
             m_bucket = m_tok
         is_qsa_sparse = qsa_b > 0 and (cur_seq + m_bucket) > qsa_b
         draft_kind = base_draft_kind | (4 if is_qsa_sparse else 0)
-        key = (m_bucket, is_spec, draft_kind)
+        key = self._cg_key(m_bucket, is_spec, draft_kind, greedy_only)
         entry = self._cg_graphs.get(key)
         if entry is None:
-            entry = self._capture_cuda_graph(m_bucket, is_spec, draft_kind)
+            entry = self._capture_cuda_graph(m_bucket, is_spec, draft_kind, greedy_only=greedy_only)
         g, in_h, out_logits, out_hidden = entry
         tree_bufs = getattr(self, "_cg_tree_bufs", {}).get(key)
         if tree_bufs is not None:
@@ -615,6 +637,8 @@ class CUDAGraphDecodeMixin:
             h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
         in_h.copy_(h_in)
         g.replay()
+        if greedy_only and len(key) == 4 and key[3] == "q1" and getattr(self, "q1_shadow_lm_head", None) is not None:
+            self.q1_shadow_lm_head.calls += 1  # type: ignore[attr-defined]
         for blk in self.blocks:
             if hasattr(blk.mixer, "_pos"):
                 blk.mixer._pos += m_bucket

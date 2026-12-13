@@ -169,6 +169,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         mtp_weights: NativeMTPWeights | None = None,
         backend: str = "mlx",
         device: Any = None,
+        use_q1_shadow: bool = True,
     ) -> None:
         self.spec = spec
         self.manifest = manifest
@@ -224,8 +225,10 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self.lm_head_lin = TorchDenseLinear(prepacked=self._embed_q4, device=device)
             else:
                 self.lm_head_lin = TorchDenseLinear(lm_head_w, device=device)
-            self.lm_head_wt = self.lm_head_lin
+        self.lm_head_wt = self.lm_head_lin
 
+        self.use_q1_shadow: bool = bool(use_q1_shadow)
+        self.q1_shadow_lm_head: Any = None
         self._token_history: list[int] = []
         self._spec_hist_len: int | None = None
         self._spec_verify_tokens: list[int] | None = None
@@ -707,7 +710,34 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             h = h + self.ple_layer.forward(self._token_history, len(ids_list))
         return h
 
-    def project_logits(self, hidden: Any, *, subset_wt: Any | None = None, already_normed: bool = False) -> Any:
+    def _should_use_q1_shadow(self, m_tok: int, subset_wt: Any | None = None) -> bool:
+        return (
+            self.use_q1_shadow
+            and subset_wt is None
+            and self.vocab_size >= 65536
+            and (self.hidden_dim % 128) == 0
+            and 1 <= int(m_tok) <= 12
+        )
+
+    def _ensure_q1_shadow_lm_head(self) -> Any:
+        if self.q1_shadow_lm_head is None:
+            from zeromoe.kernels.q1_shadow_lm_head import Q1ShadowLmHead
+
+            self.q1_shadow_lm_head = Q1ShadowLmHead.from_dense_linear(
+                self.lm_head_lin,
+                backend=self.backend,
+                device=self.device,
+            )
+        return self.q1_shadow_lm_head
+
+    def project_logits(
+        self,
+        hidden: Any,
+        *,
+        subset_wt: Any | None = None,
+        already_normed: bool = False,
+        greedy_only: bool = False,
+    ) -> Any:
         if already_normed:
             normed = hidden
         elif self.final_gr is not None:
@@ -718,12 +748,39 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             assert self.final_norm is not None
             normed = self.final_norm(hidden)
 
+        if greedy_only:
+            m_tok = int(normed.reshape(-1, self.hidden_dim).shape[0])
+            if self._should_use_q1_shadow(m_tok, subset_wt=subset_wt):
+                shadow = self._ensure_q1_shadow_lm_head()
+                return shadow.argmax_certified(normed, exact_int4_head=self.lm_head_lin)
+
+            wt = self.lm_head_wt if subset_wt is None else subset_wt
+            if callable(wt):
+                logits = wt(normed)
+            elif self.backend == "mlx":
+                logits = mx.matmul(normed, wt)
+            else:
+                logits = normed @ wt
+            if self.backend == "mlx":
+                return mx.argmax(logits, axis=-1).astype(mx.int64)
+            return torch.argmax(logits, dim=-1)
+
         wt = self.lm_head_wt if subset_wt is None else subset_wt
         if callable(wt):
             return wt(normed)
         if self.backend == "mlx":
             return mx.matmul(normed, wt)
         return normed @ wt
+
+    def project_greedy_tokens(
+        self,
+        hidden: Any,
+        *,
+        subset_wt: Any | None = None,
+        already_normed: bool = False,
+    ) -> Any:
+        """Return certified exact greedy token IDs (`[M]`), using `Q1ShadowLmHead` for large vocab (`>= 65536`)."""
+        return self.project_logits(hidden, subset_wt=subset_wt, already_normed=already_normed, greedy_only=True)
 
     def forward_with_hidden(
         self,
@@ -732,10 +789,11 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         enable_nvme_lookahead: bool = True,
         last_logits_only: bool = False,
         tree_plan: Any | None = None,
+        greedy_only: bool = False,
     ) -> tuple[Any, Any]:
-        """Run full `L`-layer forward pass returning `(logits [M, V], mtp_state_hidden [M, H or 4*H])`."""
+        """Run full `L`-layer forward pass returning `(logits [M, V] or greedy_ids [M], mtp_state_hidden)`."""
         ids_list = [int(t) for t in token_ids]
-        cg_res = self._try_replay_cuda_graph(ids_list, tree_plan=tree_plan)
+        cg_res = self._try_replay_cuda_graph(ids_list, tree_plan=tree_plan, greedy_only=greedy_only)
         if cg_res is not None:
             return cg_res
         if self._cold_cache_enabled:
@@ -872,12 +930,20 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
 
         if self.final_gr is not None:
             mixed_final, _ = next_attn_read if next_attn_read is not None else self.final_gr.read(h)
-            logits = self.project_logits(mixed_final[-1:] if last_logits_only else mixed_final, already_normed=True)
+            logits = self.project_logits(
+                mixed_final[-1:] if last_logits_only else mixed_final,
+                already_normed=True,
+                greedy_only=greedy_only,
+            )
             out_hidden = h.reshape(s_len, self.num_streams * self.hidden_dim)
         else:
             assert self.final_norm is not None
             normed = self.final_norm(h)
-            logits = self.project_logits(normed[-1:] if last_logits_only else normed, already_normed=True)
+            logits = self.project_logits(
+                normed[-1:] if last_logits_only else normed,
+                already_normed=True,
+                greedy_only=greedy_only,
+            )
             out_hidden = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h
 
         if self._spec_hist_len is not None:

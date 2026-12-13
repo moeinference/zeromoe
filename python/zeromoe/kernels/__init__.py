@@ -18,6 +18,10 @@ from zeromoe.kernels.cuda_triton_moe import (
     triton_gdn_recurrent_scan,
     triton_int4_g64_matmul,
 )
+from zeromoe.kernels.q1_shadow_lm_head import (
+    Q1ShadowLmHead,
+    triton_q1_shortlist_and_exact_int4_lm_head,
+)
 
 __all__ = [
     "HAS_MLX",
@@ -26,6 +30,7 @@ __all__ = [
     "Cuda2Plus2LayerBank",
     "CudaTwoStreamMoERunner",
     "Metal2Plus2LayerBank",
+    "Q1ShadowLmHead",
     "build_metal_bank_from_numpy",
     "get_uva_tensor_view",
     "metal_gdn_recurrent_scan",
@@ -34,4 +39,5 @@ __all__ = [
     "reference_2plus2_moe_pytorch",
     "triton_gdn_recurrent_scan",
     "triton_int4_g64_matmul",
+    "triton_q1_shortlist_and_exact_int4_lm_head",
 ]

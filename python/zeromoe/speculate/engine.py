@@ -170,8 +170,10 @@ class MoESpecEngine:
         rss_skip_layer_ratio: float = 0.0,
         rebalance_interval: int = 256,
         autotune_kernels: bool = False,
+        use_q1_shadow: bool | None = None,
     ) -> None:
         self.model = model
+        self.use_q1_shadow: bool = True if use_q1_shadow is None else bool(use_q1_shadow)
         if expert_budget is not None and int(expert_budget) > 0 and hasattr(model, "set_expert_budget"):
             model.set_expert_budget(int(expert_budget))
         self.margin_gate_tau: float = max(0.0, float(margin_gate_tau))
@@ -334,6 +336,10 @@ class MoESpecEngine:
         temperature: float = 0.0,
         allowed_token_ids: list[int] | None = None,
     ) -> int:
+        if int(getattr(logits_1d, "ndim", 1)) == 0:
+            if self.model.backend == "mlx":
+                mx.eval(logits_1d)
+            return int(logits_1d.item())
         if self.model.backend == "mlx":
             lf = logits_1d.astype(mx.float32)
             if allowed_token_ids is not None:
@@ -391,9 +397,18 @@ class MoESpecEngine:
         traces = self.model.set_router_record(use_oracle_ssd)
         draft_tokens: list[int] = []
         d_tok = cur_tok
+        use_greedy_draft = (
+            allowed_token_ids is None
+            and self.use_q1_shadow
+            and getattr(self.model, "use_q1_shadow", True)
+        )
         try:
             for _ in range(k_budget):
-                lgd, _ = self.model.forward_with_hidden([d_tok], enable_nvme_lookahead=False)
+                lgd, _ = self.model.forward_with_hidden(
+                    [d_tok],
+                    enable_nvme_lookahead=False,
+                    greedy_only=use_greedy_draft,
+                )
                 if use_oracle_ssd:
                     for l_idx, tr in enumerate(traces):
                         if not tr:
@@ -449,9 +464,18 @@ class MoESpecEngine:
             self.model.begin_cold_prefetch_window()
         draft_tokens: list[int] = []
         d_tok = cur_tok
+        use_greedy_draft = (
+            allowed_token_ids is None
+            and self.use_q1_shadow
+            and getattr(self.model, "use_q1_shadow", True)
+        )
         try:
             for _ in range(k_budget):
-                lgd, _ = self.model.forward_with_hidden([d_tok], enable_nvme_lookahead=False)
+                lgd, _ = self.model.forward_with_hidden(
+                    [d_tok],
+                    enable_nvme_lookahead=False,
+                    greedy_only=use_greedy_draft,
+                )
                 d_tok = self._select_token(lgd[0], temperature=0.0, allowed_token_ids=allowed_token_ids)
                 if use_cold_dma:
                     self.model.prefetch_predicted_cold_from_trace()
@@ -491,6 +515,12 @@ class MoESpecEngine:
 
         max_m_per_seq = max(1, 16 // max(1, int(b_active)))
         eff_max_draft = 0 if temperature > 1e-6 else min(self.max_draft_tokens, max_m_per_seq - 1)
+        use_greedy_lm_head = (
+            temperature <= 1e-6
+            and allowed_token_ids is None
+            and self.use_q1_shadow
+            and getattr(self.model, "use_q1_shadow", True)
+        )
 
         sa = PySuffixAutomaton(expected_tokens=131072)
         if seed_reference_tokens:
@@ -514,7 +544,11 @@ class MoESpecEngine:
                         prompt_tokens, layer_group=4, sub_chunk_size=256, last_logits_only=True
                     )
                 else:
-                    logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
+                    logits_all, hidden_all = self.model.forward_with_hidden(
+                        prompt_tokens,
+                        last_logits_only=True,
+                        greedy_only=use_greedy_lm_head,
+                    )
                 last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
                 if self.dflash_runner is not None:
                     self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
@@ -810,8 +844,13 @@ class MoESpecEngine:
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
                 self.model.begin_speculative(save_base_state=(self.margin_gate_tau > 0.0))
+                use_greedy_verify = use_greedy_lm_head and (self.margin_gate_tau <= 0.0)
                 try:
-                    v_logits, v_hidden = self.model.forward_with_hidden(active_tree.tokens, tree_plan=active_tree)
+                    v_logits, v_hidden = self.model.forward_with_hidden(
+                        active_tree.tokens,
+                        tree_plan=active_tree,
+                        greedy_only=use_greedy_verify,
+                    )
                 finally:
                     if self.elb is not None:
                         self.elb.release_belady_pins()
@@ -944,7 +983,7 @@ class MoESpecEngine:
 
             if self.model.has_selective_cold_cache:
                 self.model.sync_cold_prefetch()
-            logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok])
+            logits_1, hidden_1 = self.model.forward_with_hidden([cur_tok], greedy_only=use_greedy_lm_head)
             if self.dflash_runner is not None:
                 pending_df_caps = (self.model._dflash_captured_layers, 1, None)
             if self.model.has_selective_cold_cache:

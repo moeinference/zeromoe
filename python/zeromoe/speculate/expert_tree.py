@@ -171,7 +171,18 @@ def verify_tree_greedy(
         - `emitted_tokens` has length `len(accepted_path)` (`a` accepted draft tokens + 1 bonus token)
     """
     m = tree.num_nodes
-    if backend == "mlx":
+    if int(getattr(logits, "ndim", 2)) == 1:
+        if allowed_token_ids is not None:
+            raise ValueError("allowed_token_ids requires full [M, V] logits in verify_tree_greedy")
+        if backend == "mlx":
+            preds_arr = logits[:m].astype(mx.int64)
+            mx.eval(preds_arr)
+            preds = [int(v) for v in np.array(preds_arr, dtype=np.int64).tolist()]
+        elif torch is not None and torch.is_tensor(logits):
+            preds = [int(v) for v in logits[:m].detach().cpu().tolist()]
+        else:
+            preds = [int(v) for v in np.asarray(logits[:m], dtype=np.int64).tolist()]
+    elif backend == "mlx":
         lf = logits[:m].astype(mx.float32)
         if allowed_token_ids is not None:
             mask_np = np.full((int(lf.shape[-1]),), -1e9, dtype=np.float32)
@@ -230,7 +241,18 @@ def verify_tree_greedy_with_margin(
         return acc, em, False
 
     m = tree.num_nodes
-    if backend == "mlx":
+    if int(getattr(logits, "ndim", 2)) == 1:
+        if allowed_token_ids is not None:
+            raise ValueError("allowed_token_ids requires full [M, V] logits in verify_tree_greedy")
+        if backend == "mlx":
+            preds_arr = logits[:m].astype(mx.int64)
+            mx.eval(preds_arr)
+            preds = [int(v) for v in np.array(preds_arr, dtype=np.int64).tolist()]
+        elif torch is not None and torch.is_tensor(logits):
+            preds = [int(v) for v in logits[:m].detach().cpu().tolist()]
+        else:
+            preds = [int(v) for v in np.asarray(logits[:m], dtype=np.int64).tolist()]
+    elif backend == "mlx":
         lf = logits[:m].astype(mx.float32)
         if allowed_token_ids is not None:
             mask_np = np.full((int(lf.shape[-1]),), -1e9, dtype=np.float32)
