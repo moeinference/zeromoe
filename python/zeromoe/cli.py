@@ -81,9 +81,9 @@ def compute_sequence_ppl(model: HybridMoEModel, eval_tokens: list[int]) -> float
 def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--profile",
-        choices=["L", "N", "M", "S", "l", "n", "m", "s"],
+        choices=["L", "N", "N-FAST", "M3", "M", "S", "l", "n", "n-fast", "m3", "m", "s"],
         default=None,
-        help="Profile: L (Full 4-bit) | N (Nested 2+2 Exact-4bit) | M (Mixed 4/2-bit Zipf) | S (Compact 2.5-bit)",
+        help="Profile: L (4b) | N (Nested 4b) | N-FAST (2+1+1) | M3 (3.5b) | M (Mixed) | S (2.5b)",
     )
     p.add_argument("--memory-budget-gb", type=float, default=None, help="Explicit host/unified RAM budget in GiB")
     p.add_argument("--vram-budget-gb", type=float, default=None, help="CUDA VRAM budget in GiB (rest via pinned UVA)")

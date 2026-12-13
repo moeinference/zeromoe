@@ -11,19 +11,25 @@ import numpy as np
 from safetensors.numpy import load_file
 
 from zeromoe._rs import (
+    py_dequant_2p1p1_tier,
+    py_dequant_cold_hi2_g64,
     py_dequant_int4_g64,
+    py_merge_2p1p1_to_int4,
     py_merge_hi_lo_to_int4,
+    py_merge_mid_lo1_to_lo2,
+    py_pack_2p1p1_g64_mse,
     py_pack_2plus2_g64,
     py_pack_int4_g64,
 )
 
 PAGE_ALIGN = 4096
 GROUP_SIZE = 64
-VALID_PROFILES = ("L", "N", "M", "S")
+GAUSSIAN_HI2_LUT = np.array([2.45, 5.85, 9.15, 12.55], dtype=np.float32)
+VALID_PROFILES = ("L", "N", "N-FAST", "M3", "M", "S")
 
 
 def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) -> str:
-    """Normalize user checkpoint tier (`L` full 4-bit, `N` nested 2+2 exact-4bit, `M` mixed 4/2-bit, `S` 2.5-bit)."""
+    """Normalize user checkpoint tier (`L`, `N`, `N-FAST`, `M3`, `M`, `S`)."""
     if hi_only:
         return "S"
     if not profile:
@@ -31,8 +37,12 @@ def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) 
     p = profile.strip().upper()
     if p in ("L", "LOSSLESS", "STRICT-INT4", "INT4"):
         return "L"
+    if p in ("N-FAST", "NFAST", "N_FAST", "NESTED-FAST"):
+        return "N-FAST"
     if p in ("N", "NESTED", "NESTED-4BIT", "BITPLANE"):
         return "N"
+    if p in ("M3", "M-3", "3BIT", "3.5BIT", "2+1"):
+        return "M3"
     if p in ("M", "MEDIUM", "2+2", "AUTO"):
         return "M"
     if p in ("S", "SMALL", "HI-ONLY", "2BIT"):
@@ -41,11 +51,11 @@ def normalize_checkpoint_profile(profile: str | None, *, hi_only: bool = False) 
 
 
 def profile_to_runtime_policy(profile: str | None, *, fallback_manifest_profile: str = "M") -> str:
-    """Map `L` / `N` / `M` / `S` profile onto `TieredExpertPool` execution policy."""
+    """Map `L` / `N` / `N-FAST` / `M3` / `M` / `S` profile onto `TieredExpertPool` execution policy."""
     eff = normalize_checkpoint_profile(profile or fallback_manifest_profile)
     if eff == "L":
         return "strict-int4"
-    if eff == "N":
+    if eff in ("N", "N-FAST"):
         return "nested-4bit"
     return "auto"
 
@@ -94,6 +104,90 @@ def pack_matrix_int4_g64(arr: np.ndarray) -> PrepackedInt4Weight:
     )
 
 
+@dataclass(frozen=True)
+class PrepackedInt8Weight:
+    """KLD-protected Group-32 INT8 linear weight (`w = biases + scales * q_u8`)."""
+
+    qweight_i8: np.ndarray  # uint8 [Out, In]
+    scales: np.ndarray  # float16 [Out, In // 32]
+    biases: np.ndarray  # float16 [Out, In // 32]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self.qweight_i8.shape[0]), int(self.qweight_i8.shape[1]))
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.qweight_i8.nbytes + self.scales.nbytes + self.biases.nbytes)
+
+    def dequantize_f32(self) -> np.ndarray:
+        out_d, in_d = self.shape
+        n_grp = in_d // 32
+        q_g = self.qweight_i8.reshape(out_d, n_grp, 32).astype(np.float32)
+        sc = self.scales.astype(np.float32)[:, :, None]
+        bi = self.biases.astype(np.float32)[:, :, None]
+        return (bi + sc * q_g).reshape(out_d, in_d)
+
+
+def pack_matrix_int8_g32(arr: np.ndarray) -> PrepackedInt8Weight:
+    """Quantize a 2D `[Out, In]` float matrix (`In % 32 == 0`) into Group-32 INT8 `PrepackedInt8Weight`."""
+    arr_c = np.ascontiguousarray(arr, dtype=np.float32)
+    out_d, in_d = arr_c.shape
+    if in_d % 32 != 0:
+        raise ValueError(f"in_dim ({in_d}) must be divisible by 32 for INT8 Group-32")
+    n_grp = in_d // 32
+    grp = arr_c.reshape(out_d, n_grp, 32)
+    bi = grp.min(axis=-1).astype(np.float16)
+    sc = np.maximum((grp.max(axis=-1) - bi.astype(np.float32)) / 255.0, 1e-7).astype(np.float16)
+    q = np.clip(
+        np.round((grp - bi[:, :, None].astype(np.float32)) / np.maximum(sc[:, :, None].astype(np.float32), 1e-8)),
+        0,
+        255,
+    ).astype(np.uint8)
+    return PrepackedInt8Weight(
+        qweight_i8=np.ascontiguousarray(q.reshape(out_d, in_d)),
+        scales=np.ascontiguousarray(sc),
+        biases=np.ascontiguousarray(bi),
+    )
+
+
+def classify_dense_kld_tier(canon_key: str, out_d: int, in_d: int) -> str:
+    """Return KLD sensitivity tier (`fp32`, `fp16`, `int8_g32`, `int4_g64`) for `.zmoe v2` `dense.safetensors`."""
+    if any(
+        tok in canon_key
+        for tok in (
+            "router.",
+            "shared_gate.",
+            "dt_bias",
+            "A_log",
+            "score_bias",
+            "layernorm",
+            "norm.",
+            "hc_norm",
+        )
+    ):
+        return "fp32"
+    if not canon_key.endswith(".weight") or out_d < 64 or in_d < 64:
+        return "fp16"
+    sensitive_projs = (
+        "embed_tokens.weight",
+        "lm_head.weight",
+        ".o_proj.weight",
+        ".out_proj.weight",
+        "shared_w13",
+        "shared_w2",
+    )
+    if any(tok in canon_key for tok in sensitive_projs) and (in_d % 32 == 0):
+        return "int8_g32"
+    if in_d >= 512 and (in_d % GROUP_SIZE) == 0:
+        return "int4_g64"
+    return "fp16"
+
+
 def should_quantize_dense_int4(canon_key: str, out_d: int, in_d: int) -> bool:
     """Return True if `canon_key` (`[out_d, in_d]`) should be stored as 4-bit Group-64 in `dense.safetensors`."""
     if not canon_key.endswith(".weight"):
@@ -115,8 +209,8 @@ def should_quantize_dense_int4(canon_key: str, out_d: int, in_d: int) -> bool:
     return not any(tok in canon_key for tok in skip_tokens)
 
 
-def flatten_dense_for_safetensors(dense_map: dict[str, Any]) -> dict[str, np.ndarray]:
-    """Expand any `PrepackedInt4Weight` entries (or quantizable large 2D float matrices) for `save_file`."""
+def flatten_dense_for_safetensors(dense_map: dict[str, Any], *, kld_protect: bool = False) -> dict[str, np.ndarray]:
+    """Expand `PrepackedInt4Weight`/`PrepackedInt8Weight` (or quantizable dense matrices) for `save_file`."""
     flat: dict[str, np.ndarray] = {}
     for k_name, val in dense_map.items():
         if isinstance(val, PrepackedInt4Weight):
@@ -124,6 +218,37 @@ def flatten_dense_for_safetensors(dense_map: dict[str, Any]) -> dict[str, np.nda
             flat[f"{stem}.qweight"] = np.ascontiguousarray(val.qweight, dtype=np.uint32)
             flat[f"{stem}.scales"] = np.ascontiguousarray(val.scales, dtype=np.float16)
             flat[f"{stem}.biases"] = np.ascontiguousarray(val.biases, dtype=np.float16)
+        elif isinstance(val, PrepackedInt8Weight):
+            stem = k_name[: -len(".weight")] if k_name.endswith(".weight") else k_name
+            flat[f"{stem}.qweight_i8"] = np.ascontiguousarray(val.qweight_i8, dtype=np.uint8)
+            flat[f"{stem}.scales_i8"] = np.ascontiguousarray(val.scales, dtype=np.float16)
+            flat[f"{stem}.biases_i8"] = np.ascontiguousarray(val.biases, dtype=np.float16)
+        elif kld_protect and isinstance(val, np.ndarray) and np.issubdtype(val.dtype, np.floating):
+            tier = classify_dense_kld_tier(
+                k_name,
+                int(val.shape[0]) if val.ndim >= 1 else 1,
+                int(val.shape[1]) if val.ndim >= 2 else 1,
+            )
+            if tier == "int8_g32" and val.ndim == 2:
+                packed8 = pack_matrix_int8_g32(val)
+                stem = k_name[: -len(".weight")]
+                flat[f"{stem}.qweight_i8"] = packed8.qweight_i8
+                flat[f"{stem}.scales_i8"] = packed8.scales
+                flat[f"{stem}.biases_i8"] = packed8.biases
+            elif (
+                tier == "int4_g64"
+                and val.ndim == 2
+                and should_quantize_dense_int4(k_name, int(val.shape[0]), int(val.shape[1]))
+            ):
+                packed4 = pack_matrix_int4_g64(val)
+                stem = k_name[: -len(".weight")]
+                flat[f"{stem}.qweight"] = packed4.qweight
+                flat[f"{stem}.scales"] = packed4.scales
+                flat[f"{stem}.biases"] = packed4.biases
+            elif tier == "fp32":
+                flat[k_name] = np.ascontiguousarray(val, dtype=np.float32)
+            else:
+                flat[k_name] = np.ascontiguousarray(val, dtype=np.float16)
         elif (
             isinstance(val, np.ndarray)
             and val.ndim == 2
@@ -141,7 +266,7 @@ def flatten_dense_for_safetensors(dense_map: dict[str, Any]) -> dict[str, np.nda
 
 
 def unflatten_dense_safetensors(raw_tensors: dict[str, np.ndarray]) -> dict[str, Any]:
-    """Reassemble `{stem}.qweight / .scales / .biases` triplets back into `{stem}.weight: PrepackedInt4Weight`."""
+    """Reassemble `.qweight/.scales/.biases` (INT4) and `.qweight_i8/.scales_i8/.biases_i8` (INT8) triplets."""
     out: dict[str, Any] = {}
     consumed: set[str] = set()
     for k_name in list(raw_tensors.keys()):
@@ -158,9 +283,24 @@ def unflatten_dense_safetensors(raw_tensors: dict[str, np.ndarray]) -> dict[str,
                 )
                 consumed.update((k_name, sk, bk))
                 continue
+        if k_name.endswith(".qweight_i8"):
+            stem = k_name[: -len(".qweight_i8")]
+            sk, bk = f"{stem}.scales_i8", f"{stem}.biases_i8"
+            if sk in raw_tensors and bk in raw_tensors:
+                out[f"{stem}.weight"] = PrepackedInt8Weight(
+                    qweight_i8=raw_tensors[k_name],
+                    scales=raw_tensors[sk],
+                    biases=raw_tensors[bk],
+                )
+                consumed.update((k_name, sk, bk))
+                continue
         if k_name.endswith((".scales", ".biases")):
             stem = k_name.rsplit(".", 1)[0]
             if f"{stem}.qweight" in raw_tensors:
+                continue
+        if k_name.endswith((".scales_i8", ".biases_i8")):
+            stem = k_name.rsplit(".", 1)[0]
+            if f"{stem}.qweight_i8" in raw_tensors:
                 continue
         out[k_name] = raw_tensors[k_name]
     return out
@@ -187,6 +327,16 @@ class ExpertRecordLayout:
     lo_record_bytes: int
     lo_stride_bytes: int
     hot_4bit_expert_bytes: int
+    # `.zmoe v2` progressive `2+1+1` 1-bit plane dimensions (default 0 for v1 backwards compat)
+    w13_mid_bytes: int = 0
+    w2_mid_bytes: int = 0
+    mid_record_bytes: int = 0
+    mid_stride_bytes: int = 0
+    w13_lo1_bytes: int = 0
+    w2_lo1_bytes: int = 0
+    lo1_record_bytes: int = 0
+    lo1_stride_bytes: int = 0
+    m3_3bit_expert_bytes: int = 0
 
     @classmethod
     def from_dims(cls, hidden_dim: int, inter_dim: int) -> ExpertRecordLayout:
@@ -201,6 +351,9 @@ class ExpertRecordLayout:
         w2_zr = w2_sc
         hi_rec = w13_hi + w13_sc + w13_zr + w2_hi + w2_sc + w2_zr
         lo_rec = w13_hi + w2_hi
+        w13_mid = (2 * n * k) // 8
+        w2_mid = (k * n) // 8
+        mid_rec = w13_mid + w2_mid
         hot4_bytes = (2 * n * k) // 2 + (k * n) // 2 + w13_sc + w13_zr + w2_sc + w2_zr
         return cls(
             hidden_dim=k,
@@ -218,12 +371,31 @@ class ExpertRecordLayout:
             lo_record_bytes=lo_rec,
             lo_stride_bytes=align_up(lo_rec),
             hot_4bit_expert_bytes=hot4_bytes,
+            w13_mid_bytes=w13_mid,
+            w2_mid_bytes=w2_mid,
+            mid_record_bytes=mid_rec,
+            mid_stride_bytes=align_up(mid_rec),
+            w13_lo1_bytes=w13_mid,
+            w2_lo1_bytes=w2_mid,
+            lo1_record_bytes=mid_rec,
+            lo1_stride_bytes=align_up(mid_rec),
+            m3_3bit_expert_bytes=hi_rec + mid_rec,
         )
+
+
+def parse_format_version(val: int | str | None) -> int:
+    """Normalize manifest `format_version` (`1`, `'1.0'`, `'zmoe-2plus2-v1'` -> `1`; `2`, `'zmoe-2p1p1-v2'` -> `2`)."""
+    if val is None:
+        return 1
+    s = str(val).strip().lower()
+    if s in ("2", "2.0", "v2", "zmoe-2p1p1-v2"):
+        return 2
+    return 1
 
 
 @dataclass
 class ZMoeManifest:
-    format_version: str
+    format_version: int | str
     model_id: str
     model_type: str
     num_layers: int
@@ -242,7 +414,7 @@ class ZMoeManifest:
     hi_only: bool = False
     ple_layer_idx: int = -1
     ple_format: str = "int8"
-    profile: str = "M"  # "L" (Lossless 4-bit), "M" (Progressive 2+2), "S" (Compact 2-bit hi_only)
+    profile: str = "M"  # "L", "N", "N-FAST", "M3", "M", "S"
     zipf_order: list[list[int]] | None = None  # [L][E] expert IDs ranked hottest -> coldest
     physically_zipf_sorted: bool = False
     has_zmoe_draft: bool = False
@@ -251,6 +423,14 @@ class ZMoeManifest:
     layer_hot_budgets: list[int] | None = None  # [L] entropy-allocated hot slots summing to default 25% budget
     gemq_hot_mask: list[list[bool]] | None = None  # [L][E] optional GEMQ LP 4-bit assignment mask
     entropy_calibration_tokens: int = 0  # calibration token count backing layer_entropies (>=32768 auto-enables)
+    outlier_cols: dict[str, Any] | None = None  # `.zmoe v2` FP16 outlier column metadata
+    calibration_corpus: str | None = None  # e.g. "nariq"
+    rco_w2_mid_mask: list[list[bool]] | None = None  # [L][E] RCO W2 Mid-plane priority mask
+    rco_w13_mid_mask: list[list[bool]] | None = None  # [L][E] RCO W13 Mid-plane priority mask
+
+    @property
+    def numeric_format_version(self) -> int:
+        return parse_format_version(self.format_version)
 
     def layer_expert_order(self, layer_idx: int) -> list[int]:
         """Return expert IDs for `layer_idx` ordered from highest to lowest expected activation frequency."""
@@ -296,6 +476,14 @@ class UnpackedLoExpert:
 
 
 @dataclass
+class UnpackedBit1Expert:
+    """Unpacked 1-bit (`Mid` or `Lo1`) plane for `.zmoe v2`."""
+
+    w13_q_bit1: np.ndarray  # uint32 [2*N, K // 32]
+    w2_q_bit1: np.ndarray  # uint32 [K, N // 32]
+
+
+@dataclass
 class UnpackedHot4Expert:
     w13_q4: np.ndarray  # uint32 [2*N, K // 8]
     w13_scale: np.ndarray  # float16 [2*N, K // 64]
@@ -305,12 +493,139 @@ class UnpackedHot4Expert:
     w2_zero: np.ndarray  # float16 [K, N // 64]
 
 
+@dataclass
+class Packed2P1P1Weight:
+    """Python view over `.zmoe v2` `2+1+1` progressive planes + `FP16` outlier columns."""
+
+    num_rows: int
+    in_dim: int
+    hi_q: np.ndarray  # uint32 [Out, In // 16]
+    mid_q: np.ndarray  # uint32 [Out, In // 32]
+    lo1_q: np.ndarray  # uint32 [Out, In // 32]
+    scales: np.ndarray  # float16 [Out, In // 64]
+    zeros: np.ndarray  # float16 [Out, In // 64]
+    outlier_idx: np.ndarray  # uint16 [K_out]
+    outlier_w: np.ndarray  # float16 [Out, K_out]
+    clip_ratio: float
+    mse_hi_tier: float
+    mse_m3_tier: float
+    mse_4b_tier: float
+
+    @property
+    def outlier_w_f16(self) -> np.ndarray:
+        return self.outlier_w
+
+    def dequant_hi_gaussian(self) -> np.ndarray:
+        raw = py_dequant_2p1p1_tier(
+            self.hi_q.tobytes(),
+            None,
+            None,
+            self.scales.tobytes(),
+            self.zeros.tobytes(),
+            [int(x) for x in self.outlier_idx],
+            self.outlier_w.tobytes(),
+            self.num_rows,
+            self.in_dim,
+            0,
+        )
+        return np.frombuffer(raw, dtype=np.float32).reshape(self.num_rows, self.in_dim).copy()
+
+    def dequant_m3_tier(self) -> np.ndarray:
+        raw = py_dequant_2p1p1_tier(
+            self.hi_q.tobytes(),
+            self.mid_q.tobytes(),
+            None,
+            self.scales.tobytes(),
+            self.zeros.tobytes(),
+            [int(x) for x in self.outlier_idx],
+            self.outlier_w.tobytes(),
+            self.num_rows,
+            self.in_dim,
+            1,
+        )
+        return np.frombuffer(raw, dtype=np.float32).reshape(self.num_rows, self.in_dim).copy()
+
+    def dequant_full_4b(self) -> np.ndarray:
+        raw = py_dequant_2p1p1_tier(
+            self.hi_q.tobytes(),
+            self.mid_q.tobytes(),
+            self.lo1_q.tobytes(),
+            self.scales.tobytes(),
+            self.zeros.tobytes(),
+            [int(x) for x in self.outlier_idx],
+            self.outlier_w.tobytes(),
+            self.num_rows,
+            self.in_dim,
+            2,
+        )
+        return np.frombuffer(raw, dtype=np.float32).reshape(self.num_rows, self.in_dim).copy()
+
+    def dequant_merged_from_planes(self) -> np.ndarray:
+        q4_b = py_merge_2p1p1_to_int4(self.hi_q.tobytes(), self.mid_q.tobytes(), self.lo1_q.tobytes())
+        raw = py_dequant_int4_g64(
+            q4_b,
+            self.scales.tobytes(),
+            self.zeros.tobytes(),
+            self.num_rows,
+            self.in_dim,
+        )
+        out = np.frombuffer(raw, dtype=np.float32).reshape(self.num_rows, self.in_dim).copy()
+        if self.outlier_idx.size > 0:
+            out[:, self.outlier_idx.astype(np.int64)] += self.outlier_w.astype(np.float32)
+        return out
+
+
+def pack_2p1p1_g64_mse(
+    weights: np.ndarray,
+    act_scales: np.ndarray | None = None,
+    *,
+    max_outliers: int = 8,
+) -> Packed2P1P1Weight:
+    """Pack `[Out, In]` float32 matrix into `.zmoe v2` `2+1+1` planes + `FP16` outliers via Rust MSE search."""
+    w_c = np.ascontiguousarray(weights, dtype=np.float32)
+    out_d, in_d = w_c.shape
+    a_bytes = b"" if act_scales is None else np.ascontiguousarray(act_scales, dtype=np.float32).tobytes()
+    res = py_pack_2p1p1_g64_mse(w_c.tobytes(), a_bytes, out_d, in_d, int(max_outliers))
+    out_idx = np.asarray(res.outlier_idx, dtype=np.uint16)
+    k_out = int(out_idx.size)
+    out_w = (
+        np.frombuffer(res.outlier_w_bytes, dtype=np.float16).reshape(out_d, k_out).copy()
+        if k_out > 0
+        else np.zeros((out_d, 0), dtype=np.float16)
+    )
+    return Packed2P1P1Weight(
+        num_rows=out_d,
+        in_dim=in_d,
+        hi_q=np.frombuffer(res.hi_bytes, dtype=np.uint32).reshape(out_d, in_d // 16).copy(),
+        mid_q=np.frombuffer(res.mid_bytes, dtype=np.uint32).reshape(out_d, in_d // 32).copy(),
+        lo1_q=np.frombuffer(res.lo1_bytes, dtype=np.uint32).reshape(out_d, in_d // 32).copy(),
+        scales=np.frombuffer(res.scales_bytes, dtype=np.float16).reshape(out_d, in_d // GROUP_SIZE).copy(),
+        zeros=np.frombuffer(res.zeros_bytes, dtype=np.float16).reshape(out_d, in_d // GROUP_SIZE).copy(),
+        outlier_idx=out_idx,
+        outlier_w=out_w,
+        clip_ratio=float(res.clip_ratio),
+        mse_hi_tier=float(res.mse_hi_tier),
+        mse_m3_tier=float(res.mse_m3_tier),
+        mse_4b_tier=float(res.mse_4b_tier),
+    )
+
+
+def compute_v1_hi2_mse(weights: np.ndarray) -> float:
+    """Compute naive `.zmoe v1` `Hi` 2-bit cold reconstruction MSE for comparison against `.zmoe v2`."""
+    w_c = np.ascontiguousarray(weights, dtype=np.float32)
+    out_d, in_d = w_c.shape
+    hi_b, _, sc_b, zr_b = py_pack_2plus2_g64(w_c.tobytes(), out_d, in_d)
+    rec_b = py_dequant_cold_hi2_g64(hi_b, sc_b, zr_b, out_d, in_d)
+    rec = np.frombuffer(rec_b, dtype=np.float32).reshape(out_d, in_d)
+    return float(np.mean((w_c - rec) ** 2))
+
+
 def pack_single_expert_record(
     w13_f32: np.ndarray,
     w2_f32: np.ndarray,
     layout: ExpertRecordLayout,
 ) -> tuple[bytes, bytes]:
-    """Pack `w13` (`[2*N, K]`) and `w2` (`[K, N]`) float32 arrays into padded `(hi_record, lo_record)`."""
+    """Pack `w13` (`[2*N, K]`) and `w2` (`[K, N]`) float32 arrays into padded v1 `(hi_record, lo_record)`."""
     k, n = layout.hidden_dim, layout.inter_dim
     w13_c = np.ascontiguousarray(w13_f32, dtype=np.float32)
     w2_c = np.ascontiguousarray(w2_f32, dtype=np.float32)
@@ -328,6 +643,60 @@ def pack_single_expert_record(
     hi_padded = hi_payload + b"\x00" * (layout.hi_stride_bytes - layout.hi_record_bytes)
     lo_padded = lo_payload + b"\x00" * (layout.lo_stride_bytes - layout.lo_record_bytes)
     return hi_padded, lo_padded
+
+
+def pack_single_expert_record_v2(
+    w13_f32: np.ndarray,
+    w2_f32: np.ndarray,
+    layout: ExpertRecordLayout,
+    *,
+    act_w13: np.ndarray | None = None,
+    act_w2: np.ndarray | None = None,
+    max_outliers: int = 8,
+) -> tuple[bytes, bytes, bytes, dict[str, np.ndarray]]:
+    """Pack `w13` & `w2` into `.zmoe v2` `(hi_padded, mid_padded, lo1_padded, outlier_tensors)`."""
+    k, n = layout.hidden_dim, layout.inter_dim
+    w13_c = np.ascontiguousarray(w13_f32, dtype=np.float32)
+    w2_c = np.ascontiguousarray(w2_f32, dtype=np.float32)
+    if w13_c.shape != (2 * n, k) or w2_c.shape != (k, n):
+        raise ValueError(f"Expected w13={(2 * n, k)}, w2={(k, n)}; got {w13_c.shape}, {w2_c.shape}")
+
+    a13_b = b"" if act_w13 is None else np.ascontiguousarray(act_w13, dtype=np.float32).tobytes()
+    a2_b = b"" if act_w2 is None else np.ascontiguousarray(act_w2, dtype=np.float32).tobytes()
+    r13 = py_pack_2p1p1_g64_mse(w13_c.tobytes(), a13_b, 2 * n, k, int(max_outliers))
+    r2 = py_pack_2p1p1_g64_mse(w2_c.tobytes(), a2_b, k, n, int(max_outliers))
+
+    hi_payload = b"".join(
+        [r13.hi_bytes, r13.scales_bytes, r13.zeros_bytes, r2.hi_bytes, r2.scales_bytes, r2.zeros_bytes]
+    )
+    mid_payload = b"".join([r13.mid_bytes, r2.mid_bytes])
+    lo1_payload = b"".join([r13.lo1_bytes, r2.lo1_bytes])
+
+    eff_mid_stride = layout.mid_stride_bytes or align_up(len(mid_payload))
+    eff_lo1_stride = layout.lo1_stride_bytes or align_up(len(lo1_payload))
+    hi_padded = hi_payload + b"\x00" * (layout.hi_stride_bytes - len(hi_payload))
+    mid_padded = mid_payload + b"\x00" * (eff_mid_stride - len(mid_payload))
+    lo1_padded = lo1_payload + b"\x00" * (eff_lo1_stride - len(lo1_payload))
+
+    idx13 = np.asarray(r13.outlier_idx, dtype=np.uint16)
+    idx2 = np.asarray(r2.outlier_idx, dtype=np.uint16)
+    w13_out = (
+        np.frombuffer(r13.outlier_w_bytes, dtype=np.float16).reshape(2 * n, idx13.size).copy()
+        if idx13.size > 0
+        else np.zeros((2 * n, 0), dtype=np.float16)
+    )
+    w2_out = (
+        np.frombuffer(r2.outlier_w_bytes, dtype=np.float16).reshape(k, idx2.size).copy()
+        if idx2.size > 0
+        else np.zeros((k, 0), dtype=np.float16)
+    )
+    outliers = {
+        "w13_outlier_idx": idx13,
+        "w13_outlier_w": w13_out,
+        "w2_outlier_idx": idx2,
+        "w2_outlier_w": w2_out,
+    }
+    return hi_padded, mid_padded, lo1_padded, outliers
 
 
 def parse_hi_record(raw_hi: bytes, layout: ExpertRecordLayout, *, copy: bool = True) -> UnpackedHiExpert:
@@ -372,6 +741,18 @@ def parse_lo_record(raw_lo: bytes, layout: ExpertRecordLayout, *, copy: bool = T
     return UnpackedLoExpert(w13_q_lo=v13, w2_q_lo=v2)
 
 
+def parse_bit1_record(raw_bit1: bytes, layout: ExpertRecordLayout, *, copy: bool = True) -> UnpackedBit1Expert:
+    """Slice a raw `mid` or `lo1` 1-bit record (`1.00 bpw`) into `(w13_q_bit1, w2_q_bit1)` `uint32` arrays."""
+    k, n = layout.hidden_dim, layout.inter_dim
+    w13_b = layout.w13_mid_bytes or ((2 * n * k) // 8)
+    w2_b = layout.w2_mid_bytes or ((k * n) // 8)
+    v13 = np.frombuffer(raw_bit1[:w13_b], dtype=np.uint32).reshape(2 * n, k // 32)
+    v2 = np.frombuffer(raw_bit1[w13_b : w13_b + w2_b], dtype=np.uint32).reshape(k, n // 32)
+    if copy:
+        return UnpackedBit1Expert(w13_q_bit1=v13.copy(), w2_q_bit1=v2.copy())
+    return UnpackedBit1Expert(w13_q_bit1=v13, w2_q_bit1=v2)
+
+
 def promote_hi_and_lo_to_hot4(
     hi_exp: UnpackedHiExpert,
     raw_lo: bytes,
@@ -391,6 +772,45 @@ def promote_hi_and_lo_to_hot4(
         w2_q4=np.frombuffer(q4_2, dtype=np.uint32).reshape(k, n // 8).copy(),
         w2_scale=hi_exp.w2_scale,
         w2_zero=hi_exp.w2_zero,
+    )
+
+
+def promote_2p1p1_to_hot4(
+    hi_exp: UnpackedHiExpert,
+    raw_mid: bytes,
+    raw_lo1: bytes,
+    layout: ExpertRecordLayout,
+) -> UnpackedHot4Expert:
+    """Upgrade a `.zmoe v2` `Hi` + `Mid` + `Lo1` expert into exact `4-bit` via Rust SIMD."""
+    k, n = layout.hidden_dim, layout.inter_dim
+    w13_b = layout.w13_mid_bytes or ((2 * n * k) // 8)
+    w2_b = layout.w2_mid_bytes or ((k * n) // 8)
+    q4_13 = py_merge_2p1p1_to_int4(hi_exp.w13_q_hi.tobytes(), raw_mid[:w13_b], raw_lo1[:w13_b])
+    q4_2 = py_merge_2p1p1_to_int4(
+        hi_exp.w2_q_hi.tobytes(),
+        raw_mid[w13_b : w13_b + w2_b],
+        raw_lo1[w13_b : w13_b + w2_b],
+    )
+    return UnpackedHot4Expert(
+        w13_q4=np.frombuffer(q4_13, dtype=np.uint32).reshape(2 * n, k // 8).copy(),
+        w13_scale=hi_exp.w13_scale,
+        w13_zero=hi_exp.w13_zero,
+        w2_q4=np.frombuffer(q4_2, dtype=np.uint32).reshape(k, n // 8).copy(),
+        w2_scale=hi_exp.w2_scale,
+        w2_zero=hi_exp.w2_zero,
+    )
+
+
+def merge_v2_mid_lo1_record_to_lo2(raw_mid: bytes, raw_lo1: bytes, layout: ExpertRecordLayout) -> UnpackedLoExpert:
+    """Fuse `.zmoe v2` `Mid` + `Lo1` 1-bit planes into `UnpackedLoExpert` (`2-bit`) for nested-4bit."""
+    k, n = layout.hidden_dim, layout.inter_dim
+    w13_b = layout.w13_mid_bytes or ((2 * n * k) // 8)
+    w2_b = layout.w2_mid_bytes or ((k * n) // 8)
+    lo2_13 = py_merge_mid_lo1_to_lo2(raw_mid[:w13_b], raw_lo1[:w13_b])
+    lo2_2 = py_merge_mid_lo1_to_lo2(raw_mid[w13_b : w13_b + w2_b], raw_lo1[w13_b : w13_b + w2_b])
+    return UnpackedLoExpert(
+        w13_q_lo=np.frombuffer(lo2_13, dtype=np.uint32).reshape(2 * n, k // 16).copy(),
+        w2_q_lo=np.frombuffer(lo2_2, dtype=np.uint32).reshape(k, n // 16).copy(),
     )
 
 

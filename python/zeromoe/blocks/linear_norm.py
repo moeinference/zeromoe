@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from zeromoe.checkpoints import PrepackedInt4Weight, pack_matrix_int4_g64
+from zeromoe.checkpoints import PrepackedInt4Weight, PrepackedInt8Weight, pack_matrix_int4_g64
 from zeromoe.kernels import HAS_MLX, HAS_TORCH, HAS_TRITON, triton_int4_g64_matmul
 
 if HAS_MLX:
@@ -39,10 +39,14 @@ class MLXDenseLinear:
 
     def __init__(
         self,
-        weight: np.ndarray | PrepackedInt4Weight | None = None,
+        weight: np.ndarray | PrepackedInt4Weight | PrepackedInt8Weight | None = None,
         *,
         prepacked: tuple[Any, Any, Any] | None = None,
+        group_size: int = 64,
+        bits: int = 4,
     ) -> None:
+        self.group_size = int(group_size)
+        self.bits = int(bits)
         if prepacked is not None:
             self.is_quant = True
             self.qw, self.scales, self.biases = prepacked
@@ -50,11 +54,29 @@ class MLXDenseLinear:
             return
         if isinstance(weight, PrepackedInt4Weight):
             self.is_quant = True
+            self.group_size = 64
+            self.bits = 4
             self.qw = mx.array(weight.qweight)
             self.scales = mx.array(weight.scales)
             self.biases = mx.array(weight.biases)
             mx.eval(self.qw, self.scales, self.biases)
             self.wt = None
+            return
+        if isinstance(weight, PrepackedInt8Weight):
+            arr = weight.dequantize_f32()
+            out_d, in_d = arr.shape
+            if in_d >= 64 and (in_d % 32 == 0) and out_d >= 64:
+                self.is_quant = True
+                self.group_size = 32
+                self.bits = 8
+                w_mx = mx.array(arr.astype(np.float16))
+                self.qw, self.scales, self.biases = mx.quantize(w_mx, group_size=32, bits=8)
+                mx.eval(self.qw, self.scales, self.biases)
+                self.wt = None
+            else:
+                self.is_quant = False
+                self.wt = mx.array(arr.T.astype(np.float16))
+                self.qw = self.scales = self.biases = None
             return
         assert weight is not None
         out_d, in_d = weight.shape
@@ -77,8 +99,8 @@ class MLXDenseLinear:
                 self.scales,
                 self.biases,
                 transpose=True,
-                group_size=64,
-                bits=4,
+                group_size=self.group_size,
+                bits=self.bits,
             )
         return mx.matmul(x, self.wt)
 
@@ -88,7 +110,7 @@ class MLXDenseLinear:
             sub_s = mx.take(self.scales, row_ids, axis=0)
             sub_b = mx.take(self.biases, row_ids, axis=0)
             mx.eval(sub_q, sub_s, sub_b)
-            return MLXDenseLinear(prepacked=(sub_q, sub_s, sub_b))
+            return MLXDenseLinear(prepacked=(sub_q, sub_s, sub_b), group_size=self.group_size, bits=self.bits)
         sub_wt = mx.take(self.wt, row_ids, axis=1)
         mx.eval(sub_wt)
         inst = MLXDenseLinear.__new__(MLXDenseLinear)
@@ -103,7 +125,7 @@ class TorchDenseLinear:
 
     def __init__(
         self,
-        weight: np.ndarray | PrepackedInt4Weight | None = None,
+        weight: np.ndarray | PrepackedInt4Weight | PrepackedInt8Weight | None = None,
         *,
         device: Any = None,
         prepacked: tuple[Any, Any, Any] | None = None,
@@ -122,6 +144,16 @@ class TorchDenseLinear:
             self.qw, self.scales, self.biases = prepacked
             self.wt = None
             self.wt_nk: Any = None
+            return
+        if isinstance(weight, PrepackedInt8Weight):
+            arr = weight.dequantize_f32()
+            self.is_quant = False
+            dt = preferred_torch_dtype(device)
+            self.wt = torch.as_tensor(arr.T, device=device, dtype=dt).contiguous()
+            self.wt_nk = (
+                torch.as_tensor(arr, device=device, dtype=dt).contiguous() if str(device).startswith("cuda") else None
+            )
+            self.qw = self.scales = self.biases = None
             return
         if isinstance(weight, PrepackedInt4Weight):
             if use_cuda_int4:

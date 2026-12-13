@@ -1,6 +1,8 @@
 //! PyO3 Python Bindings for `zeromoe._rs` (`ZeroMoE` Rust Systems Core).
 
 pub mod bitplane_simd;
+pub mod gguf_stream;
+pub mod gguf_tables;
 pub mod lfu_radix;
 pub mod nvme_pool;
 pub mod ple_mmap;
@@ -8,13 +10,15 @@ pub mod suffix_automaton;
 
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::path::PathBuf;
 
 use bitplane_simd::{
-    dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_hi_lo_words_to_int4, pack_2plus2_g64_f32,
-    pack_int4_g64_f32, pack_moe_octa_units, repack_mlx_q4_switch_layer,
+    dequant_2p1p1_tier, dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_2p1p1_to_int4,
+    merge_hi_lo_words_to_int4, merge_mid_lo1_to_lo2, pack_2p1p1_g64_mse, pack_2plus2_g64_f32,
+    pack_int4_g64_f32, pack_moe_octa_units, repack_mlx_q4_switch_layer, Packed2P1P1Planes,
 };
+use gguf_stream::{dequantize_ggml_bytes, parse_gguf_header_slice, StreamingGgufIngester};
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
 use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker};
 use ple_mmap::PleMmapTable;
@@ -788,6 +792,363 @@ fn py_pack_moe_octa_units<'py>(
     ))
 }
 
+fn copy_bytes_to_u32(b: &[u8], label: &str) -> PyResult<Vec<u32>> {
+    if b.len() % 4 != 0 {
+        return Err(PyValueError::new_err(format!("{label} length must be multiple of 4")));
+    }
+    let mut v = vec![0u32; b.len() / 4];
+    unsafe {
+        std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr() as *mut u8, b.len());
+    }
+    Ok(v)
+}
+
+fn copy_bytes_to_u16(b: &[u8], label: &str) -> PyResult<Vec<u16>> {
+    if b.len() % 2 != 0 {
+        return Err(PyValueError::new_err(format!("{label} length must be multiple of 2")));
+    }
+    let mut v = vec![0u16; b.len() / 2];
+    unsafe {
+        std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr() as *mut u8, b.len());
+    }
+    Ok(v)
+}
+
+fn copy_bytes_to_f32(b: &[u8], expected_len: usize, label: &str) -> PyResult<Vec<f32>> {
+    if b.len() != expected_len * 4 {
+        return Err(PyValueError::new_err(format!("{label} byte length mismatch")));
+    }
+    let mut v = vec![0.0f32; expected_len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(b.as_ptr(), v.as_mut_ptr() as *mut u8, b.len());
+    }
+    Ok(v)
+}
+
+#[pyclass(name = "Packed2P1P1Result")]
+pub struct PyPacked2P1P1Result {
+    inner: Packed2P1P1Planes,
+}
+
+#[pymethods]
+impl PyPacked2P1P1Result {
+    #[getter]
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows
+    }
+
+    #[getter]
+    fn in_dim(&self) -> usize {
+        self.inner.in_dim
+    }
+
+    #[getter]
+    fn clip_ratio(&self) -> f32 {
+        self.inner.clip_ratio
+    }
+
+    #[getter]
+    fn mse_hi_tier(&self) -> f64 {
+        self.inner.mse_hi_tier
+    }
+
+    #[getter]
+    fn mse_m3_tier(&self) -> f64 {
+        self.inner.mse_m3_tier
+    }
+
+    #[getter]
+    fn mse_4b_tier(&self) -> f64 {
+        self.inner.mse_4b_tier
+    }
+
+    #[getter]
+    fn hi_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.hi_words)
+    }
+
+    #[getter]
+    fn mid_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.mid_words)
+    }
+
+    #[getter]
+    fn lo1_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.lo1_words)
+    }
+
+    #[getter]
+    fn scales_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.scales_f16)
+    }
+
+    #[getter]
+    fn zeros_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.zeros_f16)
+    }
+
+    #[getter]
+    fn outlier_idx(&self) -> Vec<u16> {
+        self.inner.outlier_idx.clone()
+    }
+
+    #[getter]
+    fn outlier_w_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        slice_to_pybytes(py, &self.inner.outlier_w_f16)
+    }
+
+    fn dequant_tier<'py>(&self, py: Python<'py>, tier: u8) -> Bound<'py, PyBytes> {
+        let out = py.allow_threads(|| {
+            dequant_2p1p1_tier(
+                &self.inner.hi_words,
+                if tier >= 1 { Some(&self.inner.mid_words) } else { None },
+                if tier >= 2 { Some(&self.inner.lo1_words) } else { None },
+                &self.inner.scales_f16,
+                &self.inner.zeros_f16,
+                &self.inner.outlier_idx,
+                &self.inner.outlier_w_f16,
+                self.inner.num_rows,
+                self.inner.in_dim,
+                tier,
+            )
+        });
+        slice_to_pybytes(py, &out)
+    }
+
+    fn merge_to_int4_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let out = py.allow_threads(|| {
+            let mut q4 = vec![0u32; self.inner.hi_words.len() * 2];
+            merge_2p1p1_to_int4(&self.inner.hi_words, &self.inner.mid_words, &self.inner.lo1_words, &mut q4);
+            q4
+        });
+        slice_to_pybytes(py, &out)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (weights_f32_bytes, act_scales_f32_bytes, num_rows, in_dim, max_outliers=8))]
+fn py_pack_2p1p1_g64_mse(
+    py: Python<'_>,
+    weights_f32_bytes: &[u8],
+    act_scales_f32_bytes: &[u8],
+    num_rows: usize,
+    in_dim: usize,
+    max_outliers: usize,
+) -> PyResult<PyPacked2P1P1Result> {
+    if in_dim == 0 || in_dim % 64 != 0 {
+        return Err(PyValueError::new_err("in_dim must be a positive multiple of 64"));
+    }
+    let w_vec = copy_bytes_to_f32(weights_f32_bytes, num_rows * in_dim, "weights_f32_bytes")?;
+    let act_vec = if act_scales_f32_bytes.is_empty() {
+        Vec::new()
+    } else {
+        copy_bytes_to_f32(act_scales_f32_bytes, in_dim, "act_scales_f32_bytes")?
+    };
+    let planes = py.allow_threads(|| pack_2p1p1_g64_mse(&w_vec, &act_vec, num_rows, in_dim, max_outliers));
+    Ok(PyPacked2P1P1Result { inner: planes })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (hi_bytes, mid_bytes, lo1_bytes, scales_bytes, zeros_bytes, outlier_idx, outlier_w_bytes, num_rows, in_dim, tier))]
+fn py_dequant_2p1p1_tier<'py>(
+    py: Python<'py>,
+    hi_bytes: &[u8],
+    mid_bytes: Option<&[u8]>,
+    lo1_bytes: Option<&[u8]>,
+    scales_bytes: &[u8],
+    zeros_bytes: &[u8],
+    outlier_idx: Vec<u16>,
+    outlier_w_bytes: &[u8],
+    num_rows: usize,
+    in_dim: usize,
+    tier: u8,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if in_dim == 0 || in_dim % 64 != 0 {
+        return Err(PyValueError::new_err("in_dim must be a positive multiple of 64"));
+    }
+    let hi = copy_bytes_to_u32(hi_bytes, "hi_bytes")?;
+    let mid = match mid_bytes {
+        Some(b) => Some(copy_bytes_to_u32(b, "mid_bytes")?),
+        None => None,
+    };
+    let lo1 = match lo1_bytes {
+        Some(b) => Some(copy_bytes_to_u32(b, "lo1_bytes")?),
+        None => None,
+    };
+    let sc = copy_bytes_to_u16(scales_bytes, "scales_bytes")?;
+    let zr = copy_bytes_to_u16(zeros_bytes, "zeros_bytes")?;
+    let ow = copy_bytes_to_u16(outlier_w_bytes, "outlier_w_bytes")?;
+    let out = py.allow_threads(|| {
+        dequant_2p1p1_tier(
+            &hi,
+            mid.as_deref(),
+            lo1.as_deref(),
+            &sc,
+            &zr,
+            &outlier_idx,
+            &ow,
+            num_rows,
+            in_dim,
+            tier,
+        )
+    });
+    Ok(slice_to_pybytes(py, &out))
+}
+
+#[pyfunction]
+fn py_merge_2p1p1_to_int4<'py>(
+    py: Python<'py>,
+    hi_bytes: &[u8],
+    mid_bytes: &[u8],
+    lo1_bytes: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let hi = copy_bytes_to_u32(hi_bytes, "hi_bytes")?;
+    let mid = copy_bytes_to_u32(mid_bytes, "mid_bytes")?;
+    let lo1 = copy_bytes_to_u32(lo1_bytes, "lo1_bytes")?;
+    if hi.len() != mid.len() * 2 || mid.len() != lo1.len() {
+        return Err(PyValueError::new_err("2+1+1 plane word count mismatch"));
+    }
+    let out_q4 = py.allow_threads(|| {
+        let mut q4 = vec![0u32; hi.len() * 2];
+        merge_2p1p1_to_int4(&hi, &mid, &lo1, &mut q4);
+        q4
+    });
+    Ok(slice_to_pybytes(py, &out_q4))
+}
+
+#[pyfunction]
+fn py_merge_mid_lo1_to_lo2<'py>(
+    py: Python<'py>,
+    mid_bytes: &[u8],
+    lo1_bytes: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mid = copy_bytes_to_u32(mid_bytes, "mid_bytes")?;
+    let lo1 = copy_bytes_to_u32(lo1_bytes, "lo1_bytes")?;
+    if mid.len() != lo1.len() {
+        return Err(PyValueError::new_err("mid and lo1 word counts must match"));
+    }
+    let out_lo2 = py.allow_threads(|| {
+        let mut lo2 = vec![0u32; mid.len() * 2];
+        merge_mid_lo1_to_lo2(&mid, &lo1, &mut lo2);
+        lo2
+    });
+    Ok(slice_to_pybytes(py, &out_lo2))
+}
+
+#[pyfunction]
+fn py_dequantize_ggml_tensor<'py>(
+    py: Python<'py>,
+    ggml_type: u32,
+    raw_bytes: &[u8],
+    num_elements: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let vals = py
+        .allow_threads(|| dequantize_ggml_bytes(ggml_type, raw_bytes, num_elements))
+        .map_err(PyValueError::new_err)?;
+    Ok(slice_to_pybytes(py, &vals))
+}
+
+#[pyfunction]
+fn py_parse_gguf_header<'py>(py: Python<'py>, header_bytes: &[u8]) -> PyResult<PyObject> {
+    let hdr = parse_gguf_header_slice(header_bytes).map_err(PyValueError::new_err)?;
+    let d = PyDict::new(py);
+    d.set_item("version", hdr.version)?;
+    d.set_item("alignment", hdr.alignment)?;
+    d.set_item("tensor_data_offset", hdr.tensor_data_offset)?;
+    let meta = PyDict::new(py);
+    for (k, v) in &hdr.metadata {
+        meta.set_item(k, v.to_json_string())?;
+    }
+    d.set_item("metadata_json", meta)?;
+    let t_list = PyList::empty(py);
+    for t in &hdr.tensors {
+        let td = PyDict::new(py);
+        td.set_item("name", &t.name)?;
+        td.set_item("dims", &t.dims)?;
+        td.set_item("ggml_type", t.ggml_type)?;
+        td.set_item("ggml_type_name", &t.ggml_type_name)?;
+        td.set_item("abs_offset", t.abs_offset)?;
+        td.set_item("nbytes", t.nbytes)?;
+        td.set_item("num_elements", t.num_elements)?;
+        t_list.append(td)?;
+    }
+    d.set_item("tensors", t_list)?;
+    Ok(d.into_any().unbind())
+}
+
+#[pyclass(name = "StreamingGgufIngester")]
+pub struct PyStreamingGgufIngester {
+    inner: StreamingGgufIngester,
+}
+
+#[pymethods]
+impl PyStreamingGgufIngester {
+    #[new]
+    fn new(paths: Vec<String>) -> PyResult<Self> {
+        let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let inner = StreamingGgufIngester::open(&pbufs).map_err(PyIOError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    fn version(&self) -> u32 {
+        self.inner.headers.first().map(|h| h.version).unwrap_or(3)
+    }
+
+    fn metadata_json(&self) -> String {
+        self.inner.metadata_json()
+    }
+
+    fn tensor_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.inner.tensor_index.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn tensor_infos<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        let mut names: Vec<&String> = self.inner.tensor_index.keys().collect();
+        names.sort();
+        for name in names {
+            let t = &self.inner.tensor_index[name];
+            let td = PyDict::new(py);
+            td.set_item("name", &t.name)?;
+            td.set_item("dims", &t.dims)?;
+            td.set_item("ggml_type", t.ggml_type)?;
+            td.set_item("ggml_type_name", &t.ggml_type_name)?;
+            td.set_item("abs_offset", t.abs_offset)?;
+            td.set_item("nbytes", t.nbytes)?;
+            td.set_item("num_elements", t.num_elements)?;
+            td.set_item("shard_idx", t.shard_idx)?;
+            list.append(td)?;
+        }
+        Ok(list)
+    }
+
+    fn read_tensor_f32<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+    ) -> PyResult<(Vec<u64>, Bound<'py, PyBytes>)> {
+        let (shape, vals) = py
+            .allow_threads(|| self.inner.read_tensor_f32(name))
+            .map_err(PyIOError::new_err)?;
+        Ok((shape, slice_to_pybytes(py, &vals)))
+    }
+
+    fn read_tensor_slice_f32<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        slice_idx: usize,
+    ) -> PyResult<(Vec<u64>, Bound<'py, PyBytes>)> {
+        let (shape, vals) = py
+            .allow_threads(|| self.inner.read_tensor_slice_f32(name, slice_idx))
+            .map_err(PyIOError::new_err)?;
+        Ok((shape, slice_to_pybytes(py, &vals)))
+    }
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = (bytes_as_u32, bytes_as_u16);
@@ -798,6 +1159,14 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_merge_hi_lo_to_int4, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_int4_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_2p1p1_g64_mse, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dequant_2p1p1_tier, m)?)?;
+    m.add_function(wrap_pyfunction!(py_merge_2p1p1_to_int4, m)?)?;
+    m.add_function(wrap_pyfunction!(py_merge_mid_lo1_to_lo2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dequantize_ggml_tensor, m)?)?;
+    m.add_function(wrap_pyfunction!(py_parse_gguf_header, m)?)?;
+    m.add_class::<PyPacked2P1P1Result>()?;
+    m.add_class::<PyStreamingGgufIngester>()?;
     m.add_class::<PyAlignedArena>()?;
     m.add_class::<PyStageBankPacker>()?;
     m.add_class::<PyNvmeSlabReader>()?;
