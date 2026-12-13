@@ -1497,6 +1497,31 @@ class DFlashRunner:
         cat = torch.cat(captured_layers, dim=-1)
         return cat[:t_len]
 
+    def _select_tensors_from_logits(
+        self,
+        logits: Any,
+        h_out: Any,
+        *,
+        anchor_token: int,
+        top_b: int,
+    ) -> tuple[Any, Any]:
+        """GPU-native PyTorch selection returning `(cand_ids_dev [K, B], cand_probs_dev [K, B])` with 0 CPU syncs."""
+        id_lut = self.fr_head._active_ids_np
+        if self.candidate_selector is not None:
+            return self.candidate_selector.select_topk_tensors(
+                logits,
+                h_out,
+                anchor_token=anchor_token,
+                top_b=top_b,
+                active_ids=id_lut,
+            )
+        lf = logits.to(torch.float32)
+        p_all = torch.softmax(lf, dim=-1)
+        b_eff = min(top_b, int(p_all.shape[-1]))
+        probs, idx = torch.topk(p_all, k=b_eff, dim=-1)
+        lut_t = torch.as_tensor(id_lut, device=idx.device, dtype=torch.int32)
+        return lut_t[idx], probs
+
     def _select_from_logits(
         self,
         logits: Any,
@@ -1506,6 +1531,14 @@ class DFlashRunner:
         top_b: int,
     ) -> tuple[list[list[int]], list[list[float]]]:
         id_lut = self.fr_head._active_ids_np
+        if self.backend != "mlx":
+            ids_t, probs_t = self._select_tensors_from_logits(
+                logits,
+                h_out,
+                anchor_token=anchor_token,
+                top_b=top_b,
+            )
+            return ids_t.detach().cpu().tolist(), probs_t.detach().cpu().tolist()
         if self.candidate_selector is not None:
             return self.candidate_selector.select_topk(
                 logits,
@@ -1514,31 +1547,23 @@ class DFlashRunner:
                 top_b=top_b,
                 active_ids=id_lut,
             )
-        if self.backend == "mlx":
-            lf = logits.astype(mx.float32)
-            lse = mx.logsumexp(lf, axis=-1, keepdims=True)
-            probs_all = mx.exp(lf - lse)
-            mx.eval(probs_all)
-            p_np = np.asarray(probs_all, dtype=np.float32)
-            b_eff = min(top_b, p_np.shape[-1])
-            part = np.argpartition(-p_np, b_eff - 1, axis=-1)[:, :b_eff]
-            row_idx = np.arange(p_np.shape[0])[:, None]
-            order = np.argsort(-p_np[row_idx, part], axis=-1)
-            top_ids = part[row_idx, order]
-            top_ps = p_np[row_idx, top_ids]
-            return (
-                [[int(id_lut[i]) for i in row] for row in top_ids.tolist()],
-                [[float(p) for p in row] for row in top_ps.tolist()],
-            )
-        lf = logits.to(torch.float32)
-        p_all = torch.softmax(lf, dim=-1)
-        b_eff = min(top_b, int(p_all.shape[-1]))
-        probs, idx = torch.topk(p_all, k=b_eff, dim=-1)
-        sub_ids = idx.detach().cpu().tolist()
-        p_list = probs.detach().cpu().tolist()
-        return [[int(id_lut[i]) for i in row] for row in sub_ids], [[float(p) for p in row] for row in p_list]
+        lf = logits.astype(mx.float32)
+        lse = mx.logsumexp(lf, axis=-1, keepdims=True)
+        probs_all = mx.exp(lf - lse)
+        mx.eval(probs_all)
+        p_np = np.asarray(probs_all, dtype=np.float32)
+        b_eff = min(top_b, p_np.shape[-1])
+        part = np.argpartition(-p_np, b_eff - 1, axis=-1)[:, :b_eff]
+        row_idx = np.arange(p_np.shape[0])[:, None]
+        order = np.argsort(-p_np[row_idx, part], axis=-1)
+        top_ids = part[row_idx, order]
+        top_ps = p_np[row_idx, top_ids]
+        return (
+            [[int(id_lut[i]) for i in row] for row in top_ids.tolist()],
+            [[float(p) for p in row] for row in top_ps.tolist()],
+        )
 
-    def step_and_draft_topk(
+    def step_and_draft_topk_gpu(
         self,
         captured_layers: list[Any],
         n_valid: int,
@@ -1547,8 +1572,8 @@ class DFlashRunner:
         max_k: int | None = None,
         top_b: int = 4,
         path_indices: list[int] | None = None,
-    ) -> tuple[list[list[int]], list[list[float]]]:
-        """Fused `ingest_target_features` + `draft_block` returning `[K, B]` top-B candidates."""
+    ) -> tuple[Any, Any]:
+        """Fused Torch/CUDA `ingest` + `draft_block` returning `(cand_ids_dev [K, B], cand_probs_dev [K, B])`."""
         max_cg_k = min(11, self.cfg.block_size - 1) if self._cg_enabled else (self.cfg.block_size - 1)
         k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
         max_b = max(4, self.cfg.selector_top_k or 16)
@@ -1593,17 +1618,56 @@ class DFlashRunner:
             for layer in self.layers:
                 layer._ctx_len = min(self._ctx_pos, self._cg_max_ctx)
             if self.candidate_selector is not None:
-                return self.candidate_selector.select_topk(
+                return self.candidate_selector.select_topk_tensors(
                     self._cg_step_out_logits[:k_want],
                     self._cg_step_out_h[:k_want],
                     anchor_token=anchor_token,
                     top_b=b_use,
                     active_ids=self.fr_head._active_ids_np,
                 )
-            sub_ids = self._cg_step_out_idx[:k_want, :b_use].detach().cpu().tolist()
-            p_list = self._cg_step_out_probs[:k_want, :b_use].detach().cpu().tolist()
-            id_lut = self.fr_head._active_ids_np
-            return [[int(id_lut[i]) for i in row] for row in sub_ids], [[float(p) for p in row] for row in p_list]
+            lut_t = torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            return (
+                lut_t[self._cg_step_out_idx[:k_want, :b_use]],
+                self._cg_step_out_probs[:k_want, :b_use],
+            )
+
+        if path_indices is not None and captured_layers and path_indices != list(range(eff_n)):
+            idx_t = torch.tensor(path_indices, device=captured_layers[0].device, dtype=torch.int64)
+            sel_caps = [t.index_select(0, idx_t) for t in captured_layers]
+            self.ingest_target_features(sel_caps, n_valid=eff_n)
+        else:
+            self.ingest_target_features(captured_layers, n_valid=eff_n)
+        return self.draft_block_topk_gpu(anchor_token, max_k=max_k, top_b=b_use)
+
+    def step_and_draft_topk(
+        self,
+        captured_layers: list[Any],
+        n_valid: int,
+        anchor_token: int,
+        *,
+        max_k: int | None = None,
+        top_b: int = 4,
+        path_indices: list[int] | None = None,
+    ) -> tuple[list[list[int]], list[list[float]]]:
+        """Fused `ingest_target_features` + `draft_block` returning `[K, B]` top-B candidates."""
+        max_cg_k = min(11, self.cfg.block_size - 1) if self._cg_enabled else (self.cfg.block_size - 1)
+        k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
+        max_b = max(4, self.cfg.selector_top_k or 16)
+        b_use = max(1, min(max_b, int(top_b)))
+        eff_n = len(path_indices) if path_indices is not None else int(n_valid)
+        if self.backend != "mlx":
+            if k_want <= 0:
+                self.ingest_target_features(captured_layers, n_valid=eff_n)
+                return [], []
+            ids_t, probs_t = self.step_and_draft_topk_gpu(
+                captured_layers,
+                n_valid,
+                anchor_token,
+                max_k=max_k,
+                top_b=b_use,
+                path_indices=path_indices,
+            )
+            return ids_t.detach().cpu().tolist(), probs_t.detach().cpu().tolist()
 
         if self.backend == "mlx" and captured_layers and eff_n > 0:
             max_cg_k = self.cfg.block_size - 1
@@ -1649,12 +1713,6 @@ class DFlashRunner:
             logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
             return self._select_from_logits(logits, h_out, anchor_token=anchor_token, top_b=b_use)
 
-        if path_indices is not None and captured_layers and path_indices != list(range(eff_n)):
-            idx_t = torch.tensor(path_indices, device=captured_layers[0].device, dtype=torch.int64)
-            sel_caps = [t.index_select(0, idx_t) for t in captured_layers]
-            self.ingest_target_features(sel_caps, n_valid=eff_n)
-        else:
-            self.ingest_target_features(captured_layers, n_valid=eff_n)
         return self.draft_block_topk(anchor_token, max_k=max_k, top_b=b_use)
 
     def step_and_draft(
@@ -1772,6 +1830,58 @@ class DFlashRunner:
         self._ctx_pos += t_len
         self._update_static_mask()
 
+    def draft_block_topk_gpu(
+        self,
+        anchor_token: int,
+        *,
+        max_k: int | None = None,
+        top_b: int = 4,
+    ) -> tuple[Any, Any]:
+        """Run 1 Torch/CUDA block-diffusion pass returning `(cand_ids_dev [K, B], cand_probs_dev [K, B])`."""
+        max_cg_k = min(11, self.cfg.block_size - 1) if self._cg_enabled else (self.cfg.block_size - 1)
+        k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
+        max_b = max(4, self.cfg.selector_top_k or 16)
+        b_use = max(1, min(max_b, int(top_b)))
+        if k_want <= 0:
+            return (
+                torch.empty((0, b_use), device=self.device, dtype=torch.int32),
+                torch.empty((0, b_use), device=self.device, dtype=torch.float32),
+            )
+
+        if self._cg_enabled and (self._ctx_pos + self.cfg.block_size) <= self._cg_rope_cos.shape[0]:
+            b_sz = self.cfg.block_size
+            anchor_emb = self.model.lookup_token_embeddings([int(anchor_token)])[0]
+            self._cg_blk_emb[0].copy_(anchor_emb)
+            self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
+            self._cg_cos_b.copy_(self._cg_rope_cos[self._ctx_pos : self._ctx_pos + b_sz])
+            self._cg_sin_b.copy_(self._cg_rope_sin[self._ctx_pos : self._ctx_pos + b_sz])
+            if self._cg_graph is None:
+                self._capture_draft_graph()
+            self._cg_graph.replay()
+            if self.candidate_selector is not None:
+                return self.candidate_selector.select_topk_tensors(
+                    self._cg_out_logits[:k_want],
+                    self._cg_out_h[:k_want],
+                    anchor_token=anchor_token,
+                    top_b=b_use,
+                    active_ids=self.fr_head._active_ids_np,
+                )
+            lut_t = torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            return lut_t[self._cg_out_idx[:k_want, :b_use]], self._cg_out_probs[:k_want, :b_use]
+
+        b_len = k_want + 1
+        blk_ids = [int(anchor_token)] + [self.cfg.mask_token_id] * k_want
+        lookup_fn = getattr(self.model, "lookup_token_embeddings", self.model.embed_tokens)
+        h = lookup_fn(blk_ids)
+        cos_b, sin_b = _rope_cos_sin(
+            self._ctx_pos, b_len, self.cfg.head_dim, self.cfg.rope_theta, backend=self.backend, device=self.device
+        )
+        for layer in self.layers:
+            h = layer.forward_block(h, cos_b, sin_b)
+        h_out = self.norm(h[1:])
+        logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
+        return self._select_tensors_from_logits(logits, h_out, anchor_token=anchor_token, top_b=b_use)
+
     def draft_block_topk(
         self,
         anchor_token: int,
@@ -1787,28 +1897,9 @@ class DFlashRunner:
         if k_want <= 0:
             return [], []
 
-        id_lut = self.fr_head._active_ids_np
-        if self._cg_enabled and (self._ctx_pos + self.cfg.block_size) <= self._cg_rope_cos.shape[0]:
-            b_sz = self.cfg.block_size
-            anchor_emb = self.model.lookup_token_embeddings([int(anchor_token)])[0]
-            self._cg_blk_emb[0].copy_(anchor_emb)
-            self._cg_blk_emb[1:].copy_(self._cg_mask_emb.unsqueeze(0).expand(b_sz - 1, -1))
-            self._cg_cos_b.copy_(self._cg_rope_cos[self._ctx_pos : self._ctx_pos + b_sz])
-            self._cg_sin_b.copy_(self._cg_rope_sin[self._ctx_pos : self._ctx_pos + b_sz])
-            if self._cg_graph is None:
-                self._capture_draft_graph()
-            self._cg_graph.replay()
-            if self.candidate_selector is not None:
-                return self.candidate_selector.select_topk(
-                    self._cg_out_logits[:k_want],
-                    self._cg_out_h[:k_want],
-                    anchor_token=anchor_token,
-                    top_b=b_use,
-                    active_ids=id_lut,
-                )
-            sub_ids = self._cg_out_idx[:k_want, :b_use].detach().cpu().tolist()
-            p_list = self._cg_out_probs[:k_want, :b_use].detach().cpu().tolist()
-            return [[int(id_lut[i]) for i in row] for row in sub_ids], [[float(p) for p in row] for row in p_list]
+        if self.backend != "mlx":
+            ids_t, probs_t = self.draft_block_topk_gpu(anchor_token, max_k=max_k, top_b=b_use)
+            return ids_t.detach().cpu().tolist(), probs_t.detach().cpu().tolist()
 
         b_len = k_want + 1
         blk_ids = [int(anchor_token)] + [self.cfg.mask_token_id] * k_want

@@ -31,7 +31,7 @@ from zeromoe.speculate.dflash_runner import (
     GroupedDynamicCausalConv,
 )
 from zeromoe.speculate.engine import MoESpecEngine
-from zeromoe.speculate.expert_tree import KFlashExpertTreeBuilder, compile_tree_metadata
+from zeromoe.speculate.expert_tree import KFlashExpertTreeBuilder, Layer0ExpertOracle, compile_tree_metadata
 
 
 def _write_synthetic_dflash2_hf_dir(
@@ -1024,3 +1024,147 @@ def test_dflash2_candidate_selector_torch_select_topk_tensors_zero_cpu_sync() ->
     assert toks_t.shape == (2, 4)
     assert probs_t.shape == (2, 4)
     assert toks_t[:, 0].tolist() == [21, 42]
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")
+def test_gpu_kflash_spec_tree_plan_populates_device_tensors_and_replays_without_pinned_h2d(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-H2D pipeline: `build_tree_from_device` populates device tensors & CUDAGraph skips `pinned_cpu`."""
+    import torch
+
+    from zeromoe.models.cuda_graph import CUDAGraphDecodeMixin
+
+    vocab_size, h_dim, num_experts, top_k = 64, 32, 64, 4
+
+    class _FakeRouter:
+        def __init__(self) -> None:
+            self.top_k = top_k
+            self.draft_mask = None
+
+        def predict_top_m(self, rin: Any, *, top_m: int = 4) -> Any:
+            # Deterministic experts per token embedding norm bucket
+            idx = torch.arange(top_m, device=rin.device, dtype=torch.int32).unsqueeze(0).expand(rin.shape[0], -1)
+            # Offset cold tokens (> 31) when rin[:, 0] < 0
+            cold_shift = (rin[:, 0:1] < 0).to(torch.int32) * 40
+            return idx + cold_shift
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.tier_map = [np.array([0] * 32 + [-2] * 32, dtype=np.int32)]
+            self.lfu = type("_Lfu", (), {"step_and_maybe_decay": lambda self: None})()
+
+    class _FakeMoE:
+        def __init__(self, pool: Any) -> None:
+            self.pool = pool
+            self.num_experts = num_experts
+            self.router = _FakeRouter()
+            self.is_mode_a = True
+            self.use_cuda_uva_for_warm = True
+            self.cuda_bank = None
+
+    class _FakeBlock:
+        def __init__(self, pool: Any) -> None:
+            self.moe = _FakeMoE(pool)
+            self.post_attn_norm = lambda x: x
+            self.input_norm = None
+            self.skip_moe_in_draft = False
+            self.mixer = type("_M", (), {"_pos": 0})()
+
+    class _FakeCGModel(CUDAGraphDecodeMixin):
+        def __init__(self) -> None:
+            self.backend = "torch"
+            self.device = "cpu"
+            self.vocab_size = vocab_size
+            self.hidden_dim = h_dim
+            self.pool = _FakePool()
+            self.blocks = [_FakeBlock(self.pool)]
+            self.ple_layer = None
+            self.q38_ple_layer = None
+            self._mtp_observer = None
+            self._spec_hist_len = 0
+            self._spec_last_bucket_m = 0
+            self._spec_verify_tokens = None
+            self._spec_verify_hidden = None
+            self._cg_enabled = True
+            self._cg_max_seq_len = 128
+            self._cg_max_spec_m = 8
+            self._cg_qsa_budget = 0
+            self.embed_w = torch.randn((vocab_size, h_dim), dtype=torch.float32)
+            # Mark anchor 5 & token 20 positive -> resident [0..3], token 10 negative -> cold experts [40..43]
+            self.embed_w[5, 0] = 2.0
+            self.embed_w[10, 0] = -2.0
+            self.embed_w[20, 0] = 2.0
+
+            m_b = 4
+            packed_dev = torch.zeros((7 * m_b,), dtype=torch.int32)
+
+            class _PoisonedPinned:
+                def copy_(self, *args: Any, **kwargs: Any) -> None:
+                    raise AssertionError("pinned_cpu.copy_ must NOT be called when packed_tree_dev is present!")
+
+            self._cg_tree_bufs = {
+                (m_b, True, 0): {
+                    "packed_dev": packed_dev,
+                    "pinned_cpu": _PoisonedPinned(),
+                }
+            }
+            self._in_h = torch.zeros((m_b, h_dim), dtype=torch.float32)
+            out_l = torch.zeros((m_b, vocab_size), dtype=torch.float32)
+            out_h = torch.zeros((m_b, h_dim), dtype=torch.float32)
+            fake_g = type("_G", (), {"replay": lambda self: None})()
+            self._cg_graphs = {(m_b, True, 0): (fake_g, self._in_h, out_l, out_h)}
+
+        def seq_len(self) -> int:
+            return 4
+
+        def lookup_token_embeddings_from_dev(self, ids_dev: Any) -> Any:
+            return self.embed_w.index_select(0, ids_dev.to(torch.int64))
+
+        def embed_tokens(self, ids_list: list[int]) -> Any:
+            raise AssertionError("CPU embed_tokens(list) must NOT be called when tokens_dev is present!")
+
+    model = _FakeCGModel()
+    oracle = Layer0ExpertOracle(model)
+    gpu_kf = GpuKFlashExpertTreeBuilder(max_m=8, cold_miss_penalty=0.18, device="cpu")
+    kf = KFlashExpertTreeBuilder(oracle=oracle, max_m=8, cold_miss_penalty=0.18)
+    kf.gpu_builder = gpu_kf
+
+    cand_ids_dev = torch.tensor([[10, 20, 30, 40], [21, 11, 31, 41], [22, 12, 32, 42]], dtype=torch.int32)
+    cand_probs_dev = torch.tensor(
+        [[0.72, 0.68, 0.15, 0.05], [0.80, 0.20, 0.05, 0.02], [0.75, 0.10, 0.05, 0.02]],
+        dtype=torch.float32,
+    )
+
+    # Forbid CPU NumPy tree argmax inside `build_tree_from_device`!
+    orig_np_argmax = np.argmax
+
+    def _forbid_np_argmax(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("CPU np.argmax tree builder must NOT run on build_tree_from_device!")
+
+    monkeypatch.setattr(np, "argmax", _forbid_np_argmax)
+    try:
+        plan = kf.build_tree_from_device(
+            anchor_token=5,
+            cand_ids_dev=cand_ids_dev,
+            cand_probs_dev=cand_probs_dev,
+            target_m=4,
+        )
+    finally:
+        monkeypatch.setattr(np, "argmax", orig_np_argmax)
+
+    assert plan.tokens == []  # Deferred until post-verify materialization!
+    assert plan.num_nodes == 4
+    assert plan.packed_tree_dev is not None
+    assert plan.tokens_dev is not None
+    assert int(plan.packed_tree_dev.numel()) == 7 * 4
+    assert int(plan.tokens_dev.numel()) == 4
+
+    # Replay CUDAGraph directly from `plan.packed_tree_dev` & `plan.tokens_dev` (zero pinned_cpu, zero embed_tokens)
+    _ = model._try_replay_cuda_graph([], tree_plan=plan)
+    assert model._cg_tree_bufs[(4, True, 0)]["packed_dev"].tolist() == plan.packed_tree_dev.tolist()
+    torch.testing.assert_close(model._in_h, model.embed_w.index_select(0, plan.tokens_dev.to(torch.int64)))
+
+    plan.materialize_from_device()
+    assert plan.tokens[0] == 5
+    assert plan.tokens[1] == 20  # Resident token 20 beats cold token 10!

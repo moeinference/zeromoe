@@ -596,25 +596,53 @@ class MoESpecEngine:
                             )
                             else 4
                         )
-                        if pending_df_caps is not None:
-                            p_caps, p_nv, p_path = pending_df_caps
-                            pending_df_caps = None
-                            df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
-                                p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
+                        if (
+                            self.gpu_kflash_builder is not None
+                            and self.kflash_builder is not None
+                            and self.tree_builder is self.kflash_builder
+                            and isinstance(self.dflash_runner, DFlashRunner)
+                            and self.model.backend == "torch"
+                            and getattr(self.model, "_cg_enabled", False)
+                        ):
+                            if pending_df_caps is not None:
+                                p_caps, p_nv, p_path = pending_df_caps
+                                pending_df_caps = None
+                                df_ids_dev, df_probs_dev = self.dflash_runner.step_and_draft_topk_gpu(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
+                                )
+                            else:
+                                df_ids_dev, df_probs_dev = self.dflash_runner.draft_block_topk_gpu(
+                                    cur_tok, max_k=df_cap_k, top_b=df_top_b
+                                )
+                            active_tree = self.kflash_builder.build_optimal_for_buckets_gpu(
+                                cur_tok,
+                                df_ids_dev,
+                                df_probs_dev,
+                                eco_gate=self.eco_gate,
+                                max_k=df_cap_k,
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
                             )
                         else:
-                            df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
-                                cur_tok, max_k=df_cap_k, top_b=df_top_b
+                            if pending_df_caps is not None:
+                                p_caps, p_nv, p_path = pending_df_caps
+                                pending_df_caps = None
+                                df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
+                                )
+                            else:
+                                df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
+                                    cur_tok, max_k=df_cap_k, top_b=df_top_b
+                                )
+                            active_tree = self.tree_builder.build_optimal_for_buckets(
+                                cur_tok,
+                                df_toks_2d,
+                                df_probs_2d,
+                                eco_gate=self.eco_gate,
+                                max_k=df_cap_k,
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
                             )
-                        active_tree = self.tree_builder.build_optimal_for_buckets(
-                            cur_tok,
-                            df_toks_2d,
-                            df_probs_2d,
-                            eco_gate=self.eco_gate,
-                            max_k=df_cap_k,
-                            allowed_m_buckets=cg_buckets,
-                            prob_gamma=df_gamma,
-                        )
                         if active_tree is not None:
                             draft_src = "mtp"
                             mtp_drafted += max(0, active_tree.num_nodes - 1)
@@ -759,6 +787,7 @@ class MoESpecEngine:
                     self.model.has_selective_cold_cache
                     or (bool(early_cold) and (not self.model.is_mode_a) and self.enable_ssd_prefetch)
                 ):
+                    active_tree.materialize_from_device()
                     self.elb.arm_belady_pins_and_prefetch(
                         active_tree.tokens[1:],
                         extra_hints=early_cold,
@@ -827,6 +856,8 @@ class MoESpecEngine:
                         n_emit = len(emitted_tree)
                         commit_path = acc_path[:n_emit]
                         if commit_path:
+                            if getattr(self.model, "_spec_verify_tokens", None) == [] and active_tree.tokens:
+                                self.model._spec_verify_tokens = list(active_tree.tokens)
                             self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
                             if (
                                 self.rebalance_interval > 0
@@ -887,6 +918,8 @@ class MoESpecEngine:
                         for nd in commit_path[1:]
                     ):
                         tree_rescues += 1
+                    if getattr(self.model, "_spec_verify_tokens", None) == [] and active_tree.tokens:
+                        self.model._spec_verify_tokens = list(active_tree.tokens)
                     self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
                     if (
                         self.rebalance_interval > 0
@@ -907,10 +940,30 @@ class MoESpecEngine:
                         acc_set = set(commit_path)
                         d_logits = self.kflash_builder._last_node_depth_logits
                         obs_kf: list[tuple[int, float, int]] = []
-                        for nd_i in range(1, min(active_tree.num_nodes, len(d_logits))):
-                            if active_tree.parent_idx[nd_i] in acc_set:
-                                d_obs, l_obs = d_logits[nd_i]
-                                obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
+                        if d_logits:
+                            for nd_i in range(1, min(active_tree.num_nodes, len(d_logits))):
+                                if active_tree.parent_idx[nd_i] in acc_set:
+                                    d_obs, l_obs = d_logits[nd_i]
+                                    obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
+                        elif (
+                            self.kflash_builder._last_gpu_ids_dev is not None
+                            and self.kflash_builder._last_gpu_logits_dev is not None
+                        ):
+                            g_ids = self.kflash_builder._last_gpu_ids_dev.detach().cpu().tolist()
+                            g_lgs = self.kflash_builder._last_gpu_logits_dev.detach().cpu().tolist()
+                            tok_lut = [
+                                {int(tid): float(lg) for tid, lg in zip(r_id, r_lg, strict=True)}
+                                for r_id, r_lg in zip(g_ids, g_lgs, strict=True)
+                            ]
+                            for nd_i in range(1, active_tree.num_nodes):
+                                if active_tree.parent_idx[nd_i] in acc_set:
+                                    d_obs = max(0, active_tree.depth[nd_i] - 1)
+                                    l_obs = (
+                                        tok_lut[d_obs].get(active_tree.tokens[nd_i], 0.0)
+                                        if d_obs < len(tok_lut)
+                                        else 0.0
+                                    )
+                                    obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
                         self.kflash_builder.record_cycle(obs_kf, selected_m=active_tree.num_nodes)
                     if self.dflash_runner is not None:
                         pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)

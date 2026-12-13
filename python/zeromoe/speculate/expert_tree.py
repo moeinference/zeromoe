@@ -67,7 +67,7 @@ def default_tier_costs(regime: str, *, is_mix_hbm: bool = False) -> TierCostWeig
 class SpecTreePlan:
     """Compiled `M`-node speculative tree ready for hybrid `GatedDeltaNet` + `GQA` verification."""
 
-    tokens: list[int]  # length M; tokens[0] is anchor_token
+    tokens: list[int]  # length M; tokens[0] is anchor_token (empty until materialized on GPU path)
     parent_idx: list[int]  # length M; parent_idx[0] == -1, parent_idx[i] < i
     depth: list[int]  # length M; depth[0] == 0, depth[i] == depth[parent[i]] + 1
     anc_mask: list[int]  # length M; bit j set iff j is ancestor of i or j == i
@@ -76,14 +76,49 @@ class SpecTreePlan:
     expected_tokens: float
     predicted_unique_experts: int
     predicted_cold_experts: int
+    packed_tree_dev: Any = None
+    tokens_dev: Any = None
+    device_m_nodes: int = 0
 
     @property
     def num_nodes(self) -> int:
-        return len(self.tokens)
+        if self.tokens:
+            return len(self.tokens)
+        if self.device_m_nodes > 0:
+            return self.device_m_nodes
+        if self.tokens_dev is not None:
+            return int(self.tokens_dev.shape[0])
+        return 0
 
     @property
     def is_linear(self) -> bool:
+        if not self.parent_idx and self.tokens_dev is not None:
+            return False
         return all(self.parent_idx[i] == i - 1 for i in range(len(self.tokens)))
+
+    def materialize_from_device(self) -> None:
+        """Lazy post-verify D2H sync populating CPU lists from `tokens_dev` and `packed_tree_dev`."""
+        if self.tokens or self.tokens_dev is None or self.packed_tree_dev is None:
+            return
+        m = self.device_m_nodes if self.device_m_nodes > 0 else int(self.tokens_dev.shape[0])
+        toks = [int(x) for x in self.tokens_dev[:m].detach().cpu().tolist()]
+        packed = [int(x) for x in self.packed_tree_dev[: 7 * m].detach().cpu().tolist()]
+        p_idx = packed[0:m]
+        depth = packed[m : 2 * m]
+        anc_mask = packed[2 * m : 3 * m]
+        c_flat = packed[3 * m : 7 * m]
+        conv_src = [c_flat[i * 4 : (i + 1) * 4] for i in range(m)]
+        children: list[list[int]] = [[] for _ in range(m)]
+        for i in range(1, m):
+            p = p_idx[i]
+            if 0 <= p < m:
+                children[p].append(i)
+        object.__setattr__(self, "tokens", toks)
+        object.__setattr__(self, "parent_idx", p_idx)
+        object.__setattr__(self, "depth", depth)
+        object.__setattr__(self, "anc_mask", anc_mask)
+        object.__setattr__(self, "conv_src", conv_src)
+        object.__setattr__(self, "children", children)
 
 
 def compile_tree_metadata(
@@ -170,6 +205,7 @@ def verify_tree_greedy(
         - `accepted_path` is `[0, c_1, ..., c_a]` (node indices in `0..M-1` whose KV/GDN state is kept)
         - `emitted_tokens` has length `len(accepted_path)` (`a` accepted draft tokens + 1 bonus token)
     """
+    tree.materialize_from_device()
     m = tree.num_nodes
     if backend == "mlx":
         lf = logits[:m].astype(mx.float32)
@@ -229,6 +265,7 @@ def verify_tree_greedy_with_margin(
         acc, em = verify_tree_greedy(tree, logits, backend=backend, allowed_token_ids=allowed_token_ids)
         return acc, em, False
 
+    tree.materialize_from_device()
     m = tree.num_nodes
     if backend == "mlx":
         lf = logits[:m].astype(mx.float32)
@@ -886,13 +923,17 @@ class KFlashExpertTreeBuilder:
             lockout_cycles=lockout_cycles,
         )
         self._resident_bitmask_cache: np.ndarray | None = None
+        self._resident_bitmask_dev_cache: Any = None
         self._num_experts_total: int = int(getattr(oracle, "num_experts", 0) or 0)
         self._last_node_depth_logits: list[tuple[int, float]] = []
         self._last_built_plan: SpecTreePlan | None = None
+        self._last_gpu_ids_dev: Any = None
+        self._last_gpu_logits_dev: Any = None
         self.gpu_builder: Any = None
 
     def invalidate_resident_cache(self) -> None:
         self._resident_bitmask_cache = None
+        self._resident_bitmask_dev_cache = None
 
     def record_cycle(self, observations: list[tuple[int, float, int]], *, selected_m: int) -> bool:
         updated = self.calibrator.record_cycle(observations, selected_m=selected_m)
@@ -1054,32 +1095,9 @@ class KFlashExpertTreeBuilder:
                 avail[nxt_d, :] = True
 
         self._last_node_depth_logits = node_depth_logits
+        self._last_gpu_logits_dev = None
         n_uniq = int(_popcount_words_np(e_all_tree)) if pred_expert_bitmasks is not None else 0
         n_cold = int(_popcount_words_np(e_cold_tree)) if pred_expert_bitmasks is not None else 0
-        if (
-            self.gpu_builder is not None
-            and HAS_TORCH
-            and str(getattr(self.gpu_builder, "device", "")).startswith("cuda")
-            and len(tokens) >= 2
-        ):
-            dev = self.gpu_builder.device
-            m_gpu = len(tokens)
-            packed_dev = torch.empty((7 * m_gpu,), device=dev, dtype=torch.int32)
-            out_toks_dev = torch.empty((m_gpu,), device=dev, dtype=torch.int32)
-            self.gpu_builder.build_tree_into_device_buffers(
-                anchor_token=int(anchor_token),
-                cand_ids_dev=torch.as_tensor(ids_arr, device=dev, dtype=torch.int32),
-                cand_logits_dev=torch.as_tensor(logits_arr, device=dev, dtype=torch.float32),
-                pred_cold_masks_dev=torch.as_tensor(cold_masks, device=dev, dtype=torch.int32),
-                packed_tree_dev=packed_dev,
-                out_tokens_dev=out_toks_dev,
-                m_bucket=m_gpu,
-                anchor_cold_mask_dev=(
-                    torch.as_tensor(anchor_cold_init, device=dev, dtype=torch.int32)
-                    if pred_expert_bitmasks is not None
-                    else None
-                ),
-            )
         plan = compile_tree_metadata(
             tokens,
             parent_idx,
@@ -1090,6 +1108,181 @@ class KFlashExpertTreeBuilder:
         )
         self._last_built_plan = plan
         return plan
+
+    def _predict_cold_masks_dev(self, *, anchor_token: int, cand_ids_dev: Any) -> tuple[Any, Any]:
+        """Compute `[D, B, W]` and `[W]` cold expert bitmasks strictly on PyTorch device (0 `.item()` syncs)."""
+        dev = cand_ids_dev.device
+        d_cnt, b_cnt = int(cand_ids_dev.shape[0]), int(cand_ids_dev.shape[1])
+        res_np = self._get_resident_bitmask()
+        w_cnt = int(res_np.shape[0])
+        if self._resident_bitmask_dev_cache is None or self._resident_bitmask_dev_cache.device != dev:
+            self._resident_bitmask_dev_cache = torch.as_tensor(res_np, device=dev, dtype=torch.int32)
+        res_dev = self._resident_bitmask_dev_cache
+
+        model = getattr(self.oracle, "model", None) if self.oracle is not None else None
+        blocks = getattr(model, "blocks", ()) if model is not None else ()
+        if not self.expert_aware or model is None or not blocks:
+            return (
+                torch.zeros((d_cnt, b_cnt, w_cnt), device=dev, dtype=torch.int32),
+                torch.zeros((w_cnt,), device=dev, dtype=torch.int32),
+            )
+
+        blk0 = blocks[0]
+        top_k = int(blk0.moe.router.top_k)
+        anc_t = torch.tensor([int(anchor_token)], device=dev, dtype=torch.int64)
+        all_ids_dev = torch.cat([anc_t, cand_ids_dev.reshape(-1).to(torch.int64)], dim=0)
+        lookup_dev = getattr(model, "lookup_token_embeddings_from_dev", None)
+        if lookup_dev is not None:
+            emb = lookup_dev(all_ids_dev)
+        else:
+            emb = model.lookup_token_embeddings(all_ids_dev.detach().cpu().tolist())
+        if blk0.post_attn_norm is not None:
+            rin = blk0.post_attn_norm(emb)
+        elif blk0.input_norm is not None:
+            rin = blk0.input_norm(emb)
+        else:
+            rin = emb
+        eids = blk0.moe.router.predict_top_m(rin, top_m=top_k).to(torch.int64)
+        n_rows = int(eids.shape[0])
+        masks = torch.zeros((n_rows, w_cnt), device=dev, dtype=torch.int32)
+        w_idx = (eids >> 5).clamp(0, w_cnt - 1)
+        bit_val = torch.ones((1, 1), device=dev, dtype=torch.int32) << (eids.to(torch.int32) & 31)
+        for k_i in range(int(eids.shape[1])):
+            ki_w = w_idx[:, k_i : k_i + 1]
+            ki_b = bit_val[:, k_i : k_i + 1]
+            masks.scatter_(1, ki_w, torch.gather(masks, 1, ki_w) | ki_b)
+        cold_all = masks & (~res_dev.unsqueeze(0))
+        return cold_all[1:].view(d_cnt, b_cnt, w_cnt), cold_all[0]
+
+    def build_tree_from_device(
+        self,
+        *,
+        anchor_token: int,
+        cand_ids_dev: Any,
+        cand_probs_dev: Any | None = None,
+        cand_logits_dev: Any | None = None,
+        target_m: int | None = None,
+    ) -> SpecTreePlan:
+        """Build `target_m`-node tree strictly on GPU via `GpuKFlashExpertTreeBuilder` (0 CPU NumPy tree ops)."""
+        if self.gpu_builder is None:
+            raise RuntimeError("GpuKFlashExpertTreeBuilder is required for build_tree_from_device")
+        d_cnt, b_cnt = int(cand_ids_dev.shape[0]), int(cand_ids_dev.shape[1])
+        m_cap = min(max(2, int(target_m if target_m is not None else self.max_m)), 1 + d_cnt * b_cnt)
+        dev = cand_ids_dev.device
+        if cand_logits_dev is None:
+            assert cand_probs_dev is not None
+            p_c = cand_probs_dev.to(torch.float32).clamp(1e-6, 1.0 - 1e-6)
+            logits_dev = torch.log(p_c / (1.0 - p_c))
+        else:
+            logits_dev = cand_logits_dev.to(torch.float32)
+
+        pred_cold_dev, anchor_cold_dev = self._predict_cold_masks_dev(
+            anchor_token=int(anchor_token), cand_ids_dev=cand_ids_dev
+        )
+        packed_dev = torch.empty((7 * m_cap,), device=dev, dtype=torch.int32)
+        out_tokens_dev = torch.empty((m_cap,), device=dev, dtype=torch.int32)
+        self.gpu_builder.build_tree_into_device_buffers(
+            anchor_token=int(anchor_token),
+            cand_ids_dev=cand_ids_dev.to(torch.int32),
+            cand_logits_dev=logits_dev,
+            pred_cold_masks_dev=pred_cold_dev,
+            packed_tree_dev=packed_dev,
+            out_tokens_dev=out_tokens_dev,
+            m_bucket=m_cap,
+            anchor_cold_mask_dev=anchor_cold_dev,
+        )
+        self._last_node_depth_logits = []
+        self._last_gpu_ids_dev = cand_ids_dev
+        self._last_gpu_logits_dev = logits_dev
+        plan = SpecTreePlan(
+            tokens=[],
+            parent_idx=[],
+            depth=[],
+            anc_mask=[],
+            conv_src=[],
+            children=[],
+            expected_tokens=float(m_cap),
+            predicted_unique_experts=0,
+            predicted_cold_experts=0,
+            packed_tree_dev=packed_dev,
+            tokens_dev=out_tokens_dev,
+            device_m_nodes=m_cap,
+        )
+        self._last_built_plan = plan
+        return plan
+
+    def build_optimal_for_buckets_gpu(
+        self,
+        anchor_token: int,
+        cand_ids_dev: Any,
+        cand_probs_dev: Any,
+        *,
+        eco_gate: Any,
+        max_k: int,
+        allowed_m_buckets: tuple[int, ...] | None = None,
+        prob_gamma: float | None = None,
+    ) -> SpecTreePlan | None:
+        """GPU bucketed `KFlash x ExpertTree` builder returning device `SpecTreePlan`."""
+        d_cnt, b_cnt = int(cand_ids_dev.shape[0]), int(cand_ids_dev.shape[1])
+        if d_cnt == 0 or b_cnt == 0 or max_k <= 0:
+            return None
+        max_pos = min(d_cnt, int(max_k))
+        ids_sub = cand_ids_dev[:max_pos]
+        probs_sub = cand_probs_dev[:max_pos].to(torch.float32)
+        eff_g = float(getattr(eco_gate, "prob_gamma", 1.0)) if prob_gamma is None else float(prob_gamma)
+        if eff_g != 1.0:
+            probs_sub = probs_sub.clone()
+            probs_sub[:, 0] = probs_sub[:, 0].clamp(1e-6, 1.0) ** eff_g
+
+        max_m = min(1 + max_pos * b_cnt, int(max_k) + 1)
+        if allowed_m_buckets:
+            valid_buckets = tuple(sorted(b for b in allowed_m_buckets if 2 <= b <= max_m))
+            if not valid_buckets:
+                return None
+            m_cap = valid_buckets[-1]
+        else:
+            valid_buckets = tuple(range(2, max_m + 1))
+            m_cap = max_m
+
+        if self.calibrator.consume_full_probe_flag() or len(valid_buckets) == 1:
+            return self.build_tree_from_device(
+                anchor_token=anchor_token,
+                cand_ids_dev=ids_sub,
+                cand_probs_dev=probs_sub,
+                target_m=m_cap,
+            )
+
+        p_col0 = probs_sub[:, 0].clamp(1e-6, 1.0 - 1e-6)
+        logits_col0 = torch.log(p_col0 / (1.0 - p_col0)).detach().cpu().tolist()
+        cum_exp = [0.0] * (m_cap + 1)
+        cum_exp[1] = 1.0
+        cum_p = 1.0
+        for d in range(1, m_cap):
+            if d - 1 < len(logits_col0):
+                cum_p *= self.calibrator.predict_prob(d - 1, float(logits_col0[d - 1]))
+            else:
+                cum_p *= 0.25
+            cum_exp[d + 1] = cum_exp[d] + cum_p
+
+        baseline_rate = 1.0 / max(1e-6, eco_gate.verify_cost(1))
+        best_rate = baseline_rate * float(getattr(eco_gate, "min_gain_over_1tok", 1.02))
+        best_m = 0
+        draft_cost = float(getattr(eco_gate, "draft_cost_ratio", 0.25))
+        for m_cand in valid_buckets:
+            if m_cand > m_cap:
+                continue
+            rate = cum_exp[m_cand] / max(1e-6, draft_cost + eco_gate.verify_cost(m_cand))
+            if rate > best_rate:
+                best_rate = rate
+                best_m = m_cand
+        if best_m < 2:
+            return None
+        return self.build_tree_from_device(
+            anchor_token=anchor_token,
+            cand_ids_dev=ids_sub,
+            cand_probs_dev=probs_sub,
+            target_m=best_m,
+        )
 
     def _oracle_bitmasks_for_cands(
         self,
