@@ -253,6 +253,102 @@ if HAS_FUSED_TRITON:
         tl.store(out_ptr + t * (H * DV) + h * DV + offs, res_out)
 
     @triton.jit
+    def _hc_rmsnorm_kernel(
+        hyper_ptr,  # [S, C, H]
+        w_ptr,  # [C, H]
+        out_ptr,  # [S, C, H]
+        eps,
+        C: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        s = tl.program_id(0)
+        c = tl.program_id(1)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        base = (s * C + c) * H
+        x = tl.load(hyper_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + c * H + offs, mask=mask, other=0.0)
+        inv = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+        normed = (x * inv).to(tl.bfloat16) if USE_BF16 else (x * inv).to(tl.float16)
+        tl.store(out_ptr + base + offs, normed * w, mask=mask)
+
+    @triton.jit
+    def _hc_silu_inj_kernel(
+        di_ptr,  # [S, R + C]
+        low_ptr,  # [S, R]
+        inj_ptr,  # [S, C]
+        R: tl.constexpr,
+        C: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        s = tl.program_id(0)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_r = offs_r < R
+        base = s * (R + C)
+        x = tl.load(di_ptr + base + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+        y = x * tl.sigmoid(x)
+        y_out = y.to(tl.bfloat16) if USE_BF16 else y.to(tl.float16)
+        tl.store(low_ptr + s * R + offs_r, y_out, mask=mask_r)
+
+        offs_c = tl.arange(0, 8)
+        mask_c = offs_c < C
+        xc = tl.load(di_ptr + base + R + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        yc = 2.0 * tl.sigmoid(xc)
+        yc_out = yc.to(tl.bfloat16) if USE_BF16 else yc.to(tl.float16)
+        tl.store(inj_ptr + s * C + offs_c, yc_out, mask=mask_c)
+
+    @triton.jit
+    def _hc_mix_mean_kernel(
+        mix_ptr,  # [S, C, H]
+        norm_ptr,  # [S, C, H]
+        out_ptr,  # [S, H]
+        C: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for ci in tl.static_range(C):
+            base = (s * C + ci) * H
+            m = tl.load(mix_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            n = tl.load(norm_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            acc += tl.sigmoid(m) * n
+        res = acc * (1.0 / C)
+        res_out = res.to(tl.bfloat16) if USE_BF16 else res.to(tl.float16)
+        tl.store(out_ptr + s * H + offs, res_out, mask=mask)
+
+    @triton.jit
+    def _hc_apply_kernel(
+        hyper_ptr,  # [S, C, H]
+        blk_ptr,  # [S, H]
+        inj_ptr,  # [S, C]
+        out_ptr,  # [S, C, H]
+        C: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        b = tl.load(blk_ptr + s * H + offs, mask=mask, other=0.0).to(tl.float32)
+        for ci in tl.static_range(C):
+            base = (s * C + ci) * H
+            h = tl.load(hyper_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(inj_ptr + s * C + ci).to(tl.float32)
+            y = h + g * b
+            y_out = y.to(tl.bfloat16) if USE_BF16 else y.to(tl.float16)
+            tl.store(out_ptr + base + offs, y_out, mask=mask)
+
+    @triton.jit
     def _gqa_qk_norm_rope_kv_write_kernel(
         q_raw_ptr,  # [T, Hq * (2*D if HAS_GATE else D)]
         k_raw_ptr,  # [T, Hkv * D]
@@ -688,3 +784,72 @@ def triton_router_softmax_topk(
         num_warps=4,
     )
     return ids, weights
+
+
+def triton_hc_rmsnorm(hyper: Any, hc_norm_w: Any, eps: float) -> Any:
+    s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
+    out = torch.empty_like(hyper)
+    block_h = triton.next_power_of_2(h)
+    _hc_rmsnorm_kernel[(s_len, c)](
+        hyper.contiguous(),
+        hc_norm_w.contiguous(),
+        out,
+        float(eps),
+        C=c,
+        H=h,
+        BLOCK_H=block_h,
+        USE_BF16=hyper.dtype == torch.bfloat16,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_hc_silu_inj(di: Any, c: int) -> tuple[Any, Any]:
+    s_len, tot = int(di.shape[0]), int(di.shape[1])
+    r_dim = tot - c
+    low = torch.empty((s_len, r_dim), device=di.device, dtype=di.dtype)
+    inj = torch.empty((s_len, c), device=di.device, dtype=di.dtype)
+    _hc_silu_inj_kernel[(s_len,)](
+        di.contiguous(),
+        low,
+        inj,
+        R=r_dim,
+        C=c,
+        BLOCK_R=triton.next_power_of_2(r_dim),
+        USE_BF16=di.dtype == torch.bfloat16,
+        num_warps=2,
+    )
+    return low, inj
+
+
+def triton_hc_mix_mean(mix: Any, norm: Any) -> Any:
+    s_len, c, h = int(norm.shape[0]), int(norm.shape[1]), int(norm.shape[2])
+    out = torch.empty((s_len, h), device=norm.device, dtype=norm.dtype)
+    _hc_mix_mean_kernel[(s_len, triton.cdiv(h, 256))](
+        mix.contiguous(),
+        norm.contiguous(),
+        out,
+        C=c,
+        H=h,
+        BLOCK_H=256,
+        USE_BF16=norm.dtype == torch.bfloat16,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_hc_apply(hyper: Any, block_out: Any, inject: Any) -> Any:
+    s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
+    out = torch.empty_like(hyper)
+    _hc_apply_kernel[(s_len, triton.cdiv(h, 256))](
+        hyper.contiguous(),
+        block_out.contiguous(),
+        inject.contiguous(),
+        out,
+        C=c,
+        H=h,
+        BLOCK_H=256,
+        USE_BF16=hyper.dtype == torch.bfloat16,
+        num_warps=4,
+    )
+    return out

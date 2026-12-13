@@ -54,6 +54,10 @@ if HAS_TORCH:
 try:
     from zeromoe.kernels.cuda_fused_ops import (
         HAS_FUSED_TRITON,
+        triton_hc_apply,
+        triton_hc_mix_mean,
+        triton_hc_rmsnorm,
+        triton_hc_silu_inj,
         triton_router_softmax_topk,
         triton_shared_gate_add,
         triton_swiglu_mul,
@@ -381,6 +385,23 @@ class FourStreamGatedResidual:
 
         s_len = int(hyper.shape[0])
         c, h = self.num_streams, self.hidden_dim
+        if HAS_FUSED_TRITON and hyper.is_cuda and c <= 8 and h <= 4096:
+            norm = triton_hc_rmsnorm(hyper, self.hc_norm_w, self.eps)
+            norm_flat = norm.reshape(s_len, c * h)
+            if self._down_inj_wt is not None:
+                di = norm_flat @ self._down_inj_wt
+                low, inj = triton_hc_silu_inj(di, c)
+                mix = (low @ self.up_wt).reshape(s_len, c, h)
+                mixed = triton_hc_mix_mean(mix, norm)
+                return mixed, inj
+            low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(hyper.dtype)
+            mix = (low @ self.up_wt).reshape(s_len, c, h)
+            mixed = triton_hc_mix_mean(mix, norm)
+            if self.inj_wt is None:
+                return mixed, None
+            inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
+            return mixed, inj
+
         hf = hyper.to(torch.float32)
         r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         norm = (hf * r).to(hyper.dtype) * self.hc_norm_w.unsqueeze(0)
@@ -404,6 +425,8 @@ class FourStreamGatedResidual:
         """Update `hyper [S, 4, H] += inject[:, :, None] * block_out[:, None, :]`."""
         if self.backend == "mlx":
             return _mlx_hc_apply(hyper, block_out, inject)
+        if HAS_FUSED_TRITON and hyper.is_cuda and self.num_streams <= 8:
+            return triton_hc_apply(hyper, block_out, inject)
         return hyper + inject[:, :, None] * block_out[:, None, :]
 
 

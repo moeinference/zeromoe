@@ -567,7 +567,7 @@ def load_hybrid_moe_from_zmoe(
     dense.clear()
     gc.collect()
 
-    return cls(
+    model = cls(
         spec=spec,
         manifest=manifest,
         budget_plan=budget_plan,
@@ -584,3 +584,6 @@ def load_hybrid_moe_from_zmoe(
         backend=backend,
         device=device,
     )
+    if eff_uva and backend == "torch" and str(device).startswith("cuda") and budget_plan.warm_2bit_slots_per_layer > 0:
+        model.enable_selective_cold_cache(cache_cap=min(24, budget_plan.warm_2bit_slots_per_layer))
+    return model
