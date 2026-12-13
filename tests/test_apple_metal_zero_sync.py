@@ -642,3 +642,64 @@ def test_simdgroup_matrix_in_kernel_2plus2_lo_slot_map(
     orig_eval(y_mx)
     rel_err = float(np.max(np.abs(np.asarray(y_mx, dtype=np.float32) - ref))) / max(1.0, float(np.max(np.abs(ref))))
     assert rel_err < 1e-3
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="Apple Silicon MLX Metal required")
+@pytest.mark.parametrize("m_tok", [600, 1025])
+def test_direct_arena_multichunk_prefill_does_not_overwrite_metadata_ring(
+    tmp_path: Path,
+    m_tok: int,
+) -> None:
+    """Verify `m_tok > 512` cold-miss `DirectArena` prefill on `layer_idx=1` matches reference (`max_diff < 1e-3`)."""
+    import mlx.core as mx
+
+    slab_dir = _build_tiny_multilayer_hf_zmoe(tmp_path, num_layers=3, num_e=8)
+    k_dim, n_dim, top_k = 128, 64, 4
+    rng = np.random.default_rng(600 + m_tok)
+
+    pool_ref = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=2,
+        warm_slots_per_layer=2,
+        use_direct_arena=False,
+        nocache_ssd=True,
+    )
+    pool_dir = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=2,
+        warm_slots_per_layer=2,
+        use_direct_arena=True,
+        direct_arena_slots=32,
+        nocache_ssd=True,
+    )
+    arena_mx = mx.from_dlpack(pool_dir.direct_arena_u32_view)
+
+    rw = (rng.standard_normal((8, k_dim)) * 0.25).astype(np.float32)
+    sw13 = (rng.standard_normal((2 * n_dim, k_dim)) * 0.05).astype(np.float16)
+    sw2 = (rng.standard_normal((k_dim, n_dim)) * 0.05).astype(np.float16)
+
+    lyr_ref = TieredMoELayer(
+        layer_idx=1,
+        router=MoERouter(rw, top_k=top_k, backend="mlx"),
+        pool=pool_ref,
+        shared_expert=SharedExpertFFN(sw13, sw2, backend="mlx"),
+        backend="mlx",
+    )
+    lyr_dir = TieredMoELayer(
+        layer_idx=1,
+        router=MoERouter(rw, top_k=top_k, backend="mlx"),
+        pool=pool_dir,
+        shared_expert=SharedExpertFFN(sw13, sw2, backend="mlx"),
+        backend="mlx",
+        direct_arena_mx=arena_mx,
+    )
+
+    x_in = mx.array((rng.standard_normal((m_tok, k_dim)) * 0.4).astype(np.float16))
+    mx.eval(x_in)
+
+    y_ref = lyr_ref.forward(x_in)
+    y_dir = lyr_dir.forward(x_in)
+    mx.eval(y_ref, y_dir)
+
+    max_diff = float(np.max(np.abs(np.asarray(y_dir, dtype=np.float32) - np.asarray(y_ref, dtype=np.float32))))
+    assert max_diff < 1e-3, f"Multi-chunk m_tok={m_tok} DirectArena mismatch on layer_idx=1: max_diff={max_diff}"

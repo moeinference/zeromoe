@@ -668,9 +668,6 @@ class TieredMoELayer:
                 self.metal_bank,
                 self._direct_arena_mx,
                 stride_u32,
-                meta_ring=self.pool.arena_meta_ring,
-                meta_ring_mx=self._meta_ring_mx,
-                layer_idx=self.layer_idx,
                 shared_out=sh_raw[s : s + 512] if sh_raw is not None else None,
                 shared_gate_logit=sh_gate[s : s + 512] if sh_gate is not None else None,
             )
