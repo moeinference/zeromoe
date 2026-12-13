@@ -21,11 +21,14 @@ def apply_expert_budget_torch(
     resident_mask: Any | None = None,
     resident_bonus: float = 0.25,
     min_verify_tokens: int = 2,
+    preserve_token_alpha: bool = True,
 ) -> tuple[Any, Any]:
     """Enforce a zero-sync layer-wise top-`budget` expert cap during `M >= 2` speculative verification.
 
     Strictly zero-sync (no `.item()`, no dynamic control flow) so it captures inside `FULL CUDA Graph`.
     Dropped slots receive sentinel ID `-1` and weight `0.0`; each token keeps at least its argmax expert.
+    When `preserve_token_alpha=True` (Watch Your Norms, arXiv:2612.13386), kept weights retain their
+    original full-top-k router normalization (`sum(kept) = token-alpha <= 1.0`) without post-drop inflation.
     """
     m, _k = topk_ids.shape
     if m < min_verify_tokens or budget <= 0 or budget >= num_experts:
@@ -59,11 +62,14 @@ def apply_expert_budget_torch(
     fallback_mask = torch.zeros_like(slot_keep).scatter_(1, argmax_col, True) & valid
     final_keep = torch.where(zero_mass, fallback_mask, slot_keep)
     final_w_raw = torch.where(final_keep, w_f32, torch.zeros_like(w_f32))
-    final_sum = final_w_raw.sum(dim=-1, keepdim=True).clamp(min=1e-9)
-    renorm_w = torch.where(final_keep, final_w_raw / final_sum, torch.zeros_like(final_w_raw))
+    if preserve_token_alpha:
+        out_w = final_w_raw
+    else:
+        final_sum = final_w_raw.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+        out_w = torch.where(final_keep, final_w_raw / final_sum, torch.zeros_like(final_w_raw))
 
     masked_ids = torch.where(final_keep, topk_ids, torch.full_like(topk_ids, -1))
-    return masked_ids, renorm_w.to(orig_w_dtype)
+    return masked_ids, out_w.to(orig_w_dtype)
 
 
 def score_draft_overlap_torch(draft_expert_ids: Any, base_expert_mask: Any) -> Any:

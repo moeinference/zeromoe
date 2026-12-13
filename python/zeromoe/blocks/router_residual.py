@@ -154,10 +154,11 @@ class MoERouter:
                 masked = mx.where(self.draft_mask[None, :], sel_scores, mx.array(-1e9, dtype=mx.float32))
                 topk_ids = mx.argpartition(-masked, self.top_k - 1, axis=-1)[:, : self.top_k].astype(mx.int32)
             topk_w = mx.take_along_axis(probs, topk_ids, axis=-1)
-            if self.draft_mask is not None and self.draft_mode == "drop":
-                topk_w = topk_w * self.draft_mask[topk_ids].astype(topk_w.dtype)
             if self.renormalize:
                 topk_w = topk_w / (mx.sum(topk_w, axis=-1, keepdims=True) + 1e-9)
+            if self.draft_mask is not None and self.draft_mode == "drop":
+                # Watch Your Norms (arXiv:2612.13386): preserve token-alpha < 1.0 instead of inflating kept experts
+                topk_w = topk_w * self.draft_mask[topk_ids].astype(topk_w.dtype)
             if self.routed_scaling_factor != 1.0:
                 topk_w = topk_w * self.routed_scaling_factor
             return topk_ids, topk_w.astype(x.dtype)
@@ -228,10 +229,11 @@ class MoERouter:
             masked = sel_scores.masked_fill(~self.draft_mask[None, :], -1e9)
             topk_ids = torch.topk(masked, k=self.top_k, dim=-1).indices.to(torch.int32)
         topk_w = torch.gather(probs, dim=-1, index=topk_ids.to(torch.int64))
-        if self.draft_mask is not None and self.draft_mode == "drop":
-            topk_w = topk_w * self.draft_mask[topk_ids.to(torch.int64)].to(topk_w.dtype)
         if self.renormalize:
             topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-9)
+        if self.draft_mask is not None and self.draft_mode == "drop":
+            # Watch Your Norms (arXiv:2612.13386): preserve token-alpha < 1.0 instead of inflating kept experts
+            topk_w = topk_w * self.draft_mask[topk_ids.to(torch.int64)].to(topk_w.dtype)
         if self.routed_scaling_factor != 1.0:
             topk_w = topk_w * self.routed_scaling_factor
         return topk_ids, topk_w.to(x.dtype)

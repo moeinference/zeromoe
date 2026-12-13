@@ -176,3 +176,57 @@ def test_mlx_dflash_fused_kv_matches_sequential_and_keeps_token_history(tmp_path
     mx.eval(out_seq, out_fus)
     diff = float(np.max(np.abs(np.asarray(out_seq, dtype=np.float32) - np.asarray(out_fus, dtype=np.float32))))
     assert diff < 2e-3
+
+
+def test_token_alpha_preserves_sub_unit_norm_on_dropped_experts() -> None:
+    import torch
+
+    from zeromoe.blocks.router_residual import MoERouter
+    from zeromoe.speculate.expert_budget import apply_expert_budget_torch
+
+    # Give experts 0..7 equal positive weight so top-8 is deterministically {0..7} with equal probs
+    w_eq = np.zeros((16, 32), dtype=np.float32)
+    w_eq[:8, 0] = 2.0
+    w_eq[8:, 0] = -5.0
+    router_pt = MoERouter(
+        w_eq,
+        top_k=8,
+        scoring="softmax",
+        renormalize=True,
+        backend="torch",
+        device="cpu",
+    )
+    mask_np = np.zeros((16,), dtype=bool)
+    mask_np[:2] = True
+    router_pt.draft_mask = torch.from_numpy(mask_np)
+    router_pt.draft_mode = "drop"
+    x_pt = torch.zeros((2, 32), dtype=router_pt.wt.dtype)
+    x_pt[:, 0] = 1.0
+    _, topk_w_pt = router_pt(x_pt)
+    row_sums_pt = topk_w_pt.to(torch.float32).sum(dim=-1)
+    assert torch.allclose(row_sums_pt, torch.full_like(row_sums_pt, 0.25), atol=1e-3)
+
+    if HAS_MLX:
+        import mlx.core as mx
+
+        router_mx = MoERouter(
+            w_eq,
+            top_k=8,
+            scoring="softmax",
+            renormalize=True,
+            backend="mlx",
+        )
+        router_mx.draft_mask = mx.array(mask_np)
+        router_mx.draft_mode = "drop"
+        x_mx = np.zeros((2, 32), dtype=np.float32)
+        x_mx[:, 0] = 1.0
+        _, topk_w_mx = router_mx(mx.array(x_mx))
+        mx.eval(topk_w_mx)
+        row_sums_mx = np.asarray(mx.sum(topk_w_mx, axis=-1), dtype=np.float32)
+        assert np.allclose(row_sums_mx, 0.25, atol=1e-3)
+
+    # Budgeted verification: 4 tokens, each selecting {0..7} with normalized weight 0.125; budget=2 keeps {0, 1}
+    ids_b = torch.arange(8, dtype=torch.int32).unsqueeze(0).expand(4, 8).clone()
+    w_b = torch.full((4, 8), 0.125, dtype=torch.float32)
+    _, w_out = apply_expert_budget_torch(ids_b, w_b, num_experts=16, budget=2)
+    assert torch.allclose(w_out.sum(dim=-1), torch.full((4,), 0.25), atol=1e-4)

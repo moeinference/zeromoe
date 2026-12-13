@@ -172,7 +172,13 @@ def test_specmoe_expert_budget_and_overlap_scorer() -> None:
     m_ids, m_w = apply_expert_budget_torch(ids, weights, num_experts=16, budget=4, resident_mask=res_mask)
     active_unique = {int(x) for x in m_ids.reshape(-1).tolist() if int(x) >= 0}
     assert len(active_unique) <= 4
-    assert torch.allclose(m_w.sum(dim=-1), torch.ones(4), atol=1e-5)
+    row_sums = m_w.sum(dim=-1)
+    assert torch.all(row_sums > 0.0) and torch.all(row_sums <= 1.0 + 1e-5)
+    assert torch.any(row_sums < 0.99)
+    _, m_w_legacy = apply_expert_budget_torch(
+        ids, weights, num_experts=16, budget=4, resident_mask=res_mask, preserve_token_alpha=False
+    )
+    assert torch.allclose(m_w_legacy.sum(dim=-1), torch.ones(4), atol=1e-5)
 
     base = torch.zeros(16, dtype=torch.bool)
     base[[0, 1]] = True
