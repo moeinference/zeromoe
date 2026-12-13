@@ -447,14 +447,22 @@ impl DoorbellCpuMoePool {
         let mut all_paused = true;
         if with_probe {
             let burst_done = AtomicBool::new(false);
+            let probe_ready = AtomicBool::new(false);
             let probe_all_paused = AtomicBool::new(true);
             let probe_samples = AtomicU64::new(0);
             thread::scope(|s| {
                 let sh_ref = &self.shared;
                 let done_ref = &burst_done;
+                let ready_ref = &probe_ready;
                 let paused_ref = &probe_all_paused;
                 let samples_ref = &probe_samples;
                 s.spawn(move || {
+                    let p0 = sh_ref.dma_paused.load(Ordering::SeqCst);
+                    if !p0 {
+                        paused_ref.store(false, Ordering::SeqCst);
+                    }
+                    samples_ref.fetch_add(1, Ordering::Relaxed);
+                    ready_ref.store(true, Ordering::Release);
                     while !done_ref.load(Ordering::Acquire) {
                         let p = sh_ref.dma_paused.load(Ordering::SeqCst);
                         if !p {
@@ -465,6 +473,9 @@ impl DoorbellCpuMoePool {
                     }
                 });
 
+                while !probe_ready.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
                 self.dispatch_phase(&job_p1);
                 compute_mid_group_sums(&mid_act, &mut mid_gsums, n_assign, inter_dim);
                 self.dispatch_phase(&job_p2);

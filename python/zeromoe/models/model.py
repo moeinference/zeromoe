@@ -330,7 +330,22 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
     def set_deterministic(self, enabled: bool = True) -> None:
         """Enable/disable bit-exact batch-invariant deterministic mode across Dense, MoE, GDN, and Attention."""
         det = bool(enabled)
-        changed = False
+        changed = bool(getattr(self, "_deterministic", False)) != det
+        self._deterministic = det
+        try:
+            from zeromoe.blocks.linear_norm import set_mlx_dense_deterministic
+
+            if set_mlx_dense_deterministic(det):
+                changed = True
+        except ImportError:
+            pass
+        try:
+            from zeromoe.kernels.apple_metal_moe import set_metal_allow_simdmat
+
+            if set_metal_allow_simdmat(not det):
+                changed = True
+        except ImportError:
+            pass
         try:
             from zeromoe.kernels.cuda_dense_int4 import set_dense_deterministic_fp32
 

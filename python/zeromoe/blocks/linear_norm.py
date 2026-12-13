@@ -34,6 +34,18 @@ def preferred_torch_dtype(device: Any = None) -> Any:
     return torch.float16
 
 
+_MLX_DENSE_DETERMINISTIC: bool = False
+
+
+def set_mlx_dense_deterministic(enabled: bool = True) -> bool:
+    """Force row-invariant `M=1` GEMV dispatch for `1 < M <= 16` on MLX under deterministic mode."""
+    global _MLX_DENSE_DETERMINISTIC
+    val = bool(enabled)
+    changed = _MLX_DENSE_DETERMINISTIC != val
+    _MLX_DENSE_DETERMINISTIC = val
+    return changed
+
+
 class MLXDenseLinear:
     """Fast MLX linear layer auto-using 4-bit `mx.quantized_matmul` on real models (`in_dim >= 512`)."""
 
@@ -93,6 +105,15 @@ class MLXDenseLinear:
             self.qw = self.scales = self.biases = None
 
     def __call__(self, x: Any) -> Any:
+        if _MLX_DENSE_DETERMINISTIC and x.ndim >= 2:
+            x_2d = x.reshape(-1, x.shape[-1])
+            m = int(x_2d.shape[0])
+            if 1 < m <= 16:
+                rows = [self._forward_raw(x_2d[i : i + 1]) for i in range(m)]
+                return mx.concatenate(rows, axis=0).reshape(*x.shape[:-1], rows[0].shape[-1])
+        return self._forward_raw(x)
+
+    def _forward_raw(self, x: Any) -> Any:
         if self.is_quant:
             return mx.quantized_matmul(
                 x,
