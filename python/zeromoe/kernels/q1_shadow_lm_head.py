@@ -193,7 +193,8 @@ _METAL_Q1_STAGE1_UB_SOURCE = r"""
             size_t idx = (size_t)m * V + v;
             approx_out[idx] = tot;
             float xn = (float)x_norm[m];
-            ub_out[idx] = fma(r_l2, xn, tot) + 1e-5f * abs(tot) + 1e-6f * xn + 1e-6f;
+            float cs_term = (xn > 0.0f) ? (r_l2 * xn) : 0.0f;
+            ub_out[idx] = tot + cs_term + 1e-5f * abs(tot) + 1e-6f * xn + 1e-6f;
         }
     }
 """
@@ -612,7 +613,8 @@ if HAS_TRITON:
 
         r_l2 = tl.load(rl2_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         xn = tl.load(xnorm_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
-        ub = acc + xn[:, None] * r_l2[None, :] + 1e-5 * tl.abs(acc) + 1e-6 * xn[:, None] + 1e-6
+        cs_term = tl.where(xn[:, None] > 0.0, xn[:, None] * r_l2[None, :], 0.0)
+        ub = acc + cs_term + 1e-5 * tl.abs(acc) + 1e-6 * xn[:, None] + 1e-6
         tl.store(ub_ptr + offs_m[:, None] * N + offs_n[None, :], ub, mask=mask_m[:, None] & mask_n[None, :])
         if WRITE_APPROX:
             tl.store(
@@ -823,7 +825,7 @@ def triton_q1_shortlist_and_exact_int4_lm_head(
 
     n_g64 = hidden_dim // 64
     gstep_q4 = 4 if n_g64 % 4 == 0 else (2 if n_g64 % 2 == 0 else 1)
-    block_c = 16 if k_eff >= 16 else k_eff
+    block_c = 16
     _q1_stage2_exact_int4_kernel[(triton.cdiv(k_eff, block_c), m_tok)](
         x_2d,
         cand_ids_sorted,
@@ -912,6 +914,7 @@ class Q1ShadowLmHead:
         self.default_shortlist_k = int(default_shortlist_k)
         self._source_q4 = source_q4
         self._default_exact_head = default_exact_head
+        self.calls: int = 0
 
         if self.backend == "numpy":
             self.sign_u32 = np.ascontiguousarray(sign_u32_np, dtype=np.uint32)
@@ -1140,7 +1143,8 @@ class Q1ShadowLmHead:
             scaled_signs = (signs * self.scales_f32[v0:v1, :, None]).reshape(n_c, hidden_dim)
             approx[:, v0:v1] = mu_term + (x_f32 @ scaled_signs.T)
 
-        ub = approx + x_norm * self.row_res_l2_f32[None, :] + 1e-5 * np.abs(approx) + 1e-6 * x_norm + 1e-6
+        cs_term = np.where(x_norm > 0.0, x_norm * self.row_res_l2_f32[None, :], 0.0)
+        ub = approx + cs_term + 1e-5 * np.abs(approx) + 1e-6 * x_norm + 1e-6
         return approx, ub
 
     def _approx_and_ub_mlx(self, x: Any) -> tuple[Any, Any]:
@@ -1238,7 +1242,8 @@ class Q1ShadowLmHead:
             scaled_signs = (signs * scales_f32[v0:v1].unsqueeze(-1)).reshape(n_c, hidden_dim)
             approx[:, v0:v1] = mu_term + (x_f32 @ scaled_signs.t())
 
-        ub = approx + x_norm * rl2_f32.unsqueeze(0) + 1e-5 * approx.abs() + 1e-6 * x_norm + 1e-6
+        cs_term = torch.where(x_norm > 0.0, x_norm * rl2_f32.unsqueeze(0), 0.0)
+        ub = approx + cs_term + 1e-5 * approx.abs() + 1e-6 * x_norm + 1e-6
         return approx, ub
 
     def approx_logits_and_upper_bound(self, x: Any) -> tuple[Any, Any]:
@@ -1590,6 +1595,7 @@ class Q1ShadowLmHead:
         exact_head = self._resolve_exact_head(exact_int4_head)
         if exact_head is None:
             raise ValueError("exact_int4_head must be provided or attached at initialization")
+        self.calls += 1
         if self.backend == "numpy":
             return self._argmax_numpy(np.asarray(x), exact_head, k_eff)
         if self.backend == "mlx":

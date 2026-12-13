@@ -472,3 +472,139 @@ def test_q1_shadow_project_greedy_or_topk_and_float_weights(backend: str) -> Non
         mx.eval(flt_ids)
     flt_np = np.asarray(flt_ids, dtype=np.int64) if backend != "torch" else flt_ids.detach().cpu().numpy()
     np.testing.assert_array_equal(flt_np, np.argmax(x_np @ w_f32.T, axis=-1))
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "numpy",
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="MLX unavailable")),
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="PyTorch unavailable")),
+    ],
+)
+def test_q1_shadow_non_pow2_shortlist_and_zero_norm_inf_guard(backend: str) -> None:
+    import inspect
+
+    from zeromoe.kernels.q1_shadow_lm_head import (
+        Q1ShadowLmHead,
+        triton_q1_shortlist_and_exact_int4_lm_head,
+    )
+
+    # Verify Triton Stage-2 uses fixed power-of-2 BLOCK_C=16 and guards x_norm > 0.0 against 0.0 * inf -> NaN
+    src = inspect.getsource(triton_q1_shortlist_and_exact_int4_lm_head)
+    assert "block_c = 16\n" in src or "block_c = 16 " in src
+    assert "if k_eff >= 16 else k_eff" not in src
+
+    rng = np.random.default_rng(314)
+    vocab_size, hidden_dim = 512, 256
+    w_f32 = (rng.standard_normal((vocab_size, hidden_dim)) * 0.05).astype(np.float32)
+    # Row 0 overflows FP16 residual norm (`||r_0||_2 > 65504 -> inf`) to test `0.0 * inf -> NaN` guard
+    w_f32[0, ::2] = 5000.0
+    w_f32[0, 1::2] = -5000.0
+    w_exact_dev: Any
+    if backend == "numpy":
+        w_exact_dev = w_f32
+    elif backend == "mlx":
+        import mlx.core as mx
+
+        w_exact_dev = mx.array(w_f32)
+        mx.eval(w_exact_dev)
+    else:
+        import torch
+
+        w_exact_dev = torch.as_tensor(w_f32, dtype=torch.float32)
+
+    sh = Q1ShadowLmHead.from_float_weights(w_f32, backend=backend, default_exact_head=w_exact_dev)
+
+    # Zero-norm row + non-zero rows evaluated across non-power-of-2 shortlists (k = 3, 5, 7)
+    x_np = np.zeros((3, hidden_dim), dtype=np.float32)
+    x_np[1] = rng.standard_normal((hidden_dim,), dtype=np.float32)
+    x_np[2] = w_f32[123] / max(float(np.linalg.norm(w_f32[123])), 1e-6)
+    x_dev: Any = (
+        x_np
+        if backend == "numpy"
+        else (mx.array(x_np) if backend == "mlx" else torch.as_tensor(x_np, dtype=torch.float32))
+    )
+    if backend == "mlx":
+        mx.eval(x_dev)
+
+    approx, ub = sh.approx_logits_and_upper_bound(x_dev)
+    if backend == "mlx":
+        mx.eval(approx, ub)
+    ub_np = np.asarray(ub, dtype=np.float32) if backend != "torch" else ub.detach().cpu().numpy()
+    assert not np.any(np.isnan(ub_np)), "0.0 * inf produced NaN in upper bound!"
+
+    ref_ids = np.argmax(x_np @ w_f32.T, axis=-1)
+    for k_short in (3, 5, 7):
+        got = sh.argmax_certified(x_dev, shortlist_k=k_short)
+        if backend == "mlx":
+            mx.eval(got)
+        got_np = np.asarray(got, dtype=np.int64) if backend != "torch" else got.detach().cpu().numpy()
+        np.testing.assert_array_equal(got_np, ref_ids)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="MLX unavailable")),
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="PyTorch unavailable")),
+    ],
+)
+def test_spec_engine_generate_greedy_uses_q1_shadow_and_matches_exact(backend: str) -> None:
+    from zeromoe.speculate.engine import MoESpecEngine
+
+    vocab_size, hidden_dim = 65536, 512
+    model_q1 = _make_minimal_model_for_lm_head(vocab_size=vocab_size, hidden_dim=hidden_dim, backend=backend)
+    model_ref = _make_minimal_model_for_lm_head(vocab_size=vocab_size, hidden_dim=hidden_dim, backend=backend)
+
+    # Synthetic drafter proposing 3 tokens so speculative verify (`M=4`) and 1-tok (`M=1`) both execute
+    def _dummy_drafter(_h: Any, cur_tok: int, _seq: list[int], k: int) -> list[int]:
+        return [(cur_tok + 1 + i) % vocab_size for i in range(k)]
+
+    eng_q1 = MoESpecEngine(
+        model_q1,
+        max_draft_tokens=3,
+        enable_suffix_automaton=True,
+        enable_dflash=False,
+        enable_native_mtp=False,
+        enable_rss_fallback=False,
+        external_drafter=_dummy_drafter,
+        tree_mode="off",
+        use_q1_shadow=True,
+    )
+    eng_ref = MoESpecEngine(
+        model_ref,
+        max_draft_tokens=3,
+        enable_suffix_automaton=True,
+        enable_dflash=False,
+        enable_native_mtp=False,
+        enable_rss_fallback=False,
+        external_drafter=_dummy_drafter,
+        tree_mode="off",
+        use_q1_shadow=False,
+    )
+
+    prompt = [10, 25, 100, 10, 25]
+    res_q1 = eng_q1.generate(prompt, max_new_tokens=8, temperature=0.0, use_radix_cache=False)
+    res_ref = eng_ref.generate(prompt, max_new_tokens=8, temperature=0.0, use_radix_cache=False)
+
+    assert model_ref.q1_shadow_lm_head is None
+    assert model_q1.q1_shadow_lm_head is not None
+    assert model_q1.q1_shadow_lm_head.calls >= 2
+    assert res_q1.output_tokens == res_ref.output_tokens
+    assert len(res_q1.output_tokens) == 8
+
+    # Sampling (`temperature > 0.0`) must keep full [M, V] logits and never allocate/call Q1 shadow
+    model_sample = _make_minimal_model_for_lm_head(vocab_size=vocab_size, hidden_dim=hidden_dim, backend=backend)
+    eng_sample = MoESpecEngine(
+        model_sample,
+        max_draft_tokens=0,
+        enable_suffix_automaton=False,
+        enable_dflash=False,
+        enable_native_mtp=False,
+        enable_rss_fallback=False,
+        tree_mode="off",
+    )
+    res_sample = eng_sample.generate(prompt, max_new_tokens=4, temperature=0.7, use_radix_cache=False)
+    assert len(res_sample.output_tokens) == 4
+    assert model_sample.q1_shadow_lm_head is None
