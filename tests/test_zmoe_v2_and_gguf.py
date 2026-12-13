@@ -36,6 +36,7 @@ def _build_synthetic_gguf_v3(
     vocab_size: int = 64,
     num_heads: int = 4,
     num_kv_heads: int = 2,
+    include_qwen4_gdn_qsa: bool = False,
 ) -> dict[str, np.ndarray]:
     """Construct a valid GGUF v3 binary file with mixed Q4_K / Q6_K / Q8_0 / F16 / BF16 / MXFP4 / IQ4_XS tensors."""
     rng = np.random.default_rng(1337)
@@ -186,6 +187,25 @@ def _build_synthetic_gguf_v3(
         _add(f"{pfx}attn_output.weight", o_w, 8, _enc_q8_0(o_w))
         _add(f"{pfx}attn_q_norm.weight", np.ones((head_dim,), dtype=np.float32), 1, _enc_f16(np.ones(head_dim)))
         _add(f"{pfx}attn_k_norm.weight", np.ones((head_dim,), dtype=np.float32), 1, _enc_f16(np.ones(head_dim)))
+
+        if include_qwen4_gdn_qsa and l_i == 0:
+            qkv_w = np.full((32, hidden_dim), 0.1, dtype=np.float32)
+            z_w = np.full((16, hidden_dim), 0.2, dtype=np.float32)
+            a_w = np.full((4, hidden_dim), 0.3, dtype=np.float32)
+            b_w = np.full((4, hidden_dim), 0.4, dtype=np.float32)
+            _add(f"{pfx}attn_qkv.weight", qkv_w, 1, _enc_f16(qkv_w))
+            _add(f"{pfx}attn_qkv_gate.weight", z_w, 1, _enc_f16(z_w))
+            _add(f"{pfx}ssm_alpha.weight", a_w, 1, _enc_f16(a_w))
+            _add(f"{pfx}ssm_beta.weight", b_w, 1, _enc_f16(b_w))
+            _add(f"{pfx}ssm_conv1d.weight", np.ones((32, 4), dtype=np.float32), 1, _enc_f16(np.ones((32, 4))))
+            _add(f"{pfx}ssm_dt.bias", np.ones((4,), dtype=np.float32), 0, np.ones((4,), dtype=np.float32).tobytes())
+            _add(f"{pfx}ssm_a", np.zeros((4,), dtype=np.float32), 0, np.zeros((4,), dtype=np.float32).tobytes())
+            _add(f"{pfx}ssm_norm.weight", np.ones((16,), dtype=np.float32), 1, _enc_f16(np.ones((16,))))
+            out_m = np.full((hidden_dim, 64), 0.05, dtype=np.float32)
+            _add(f"{pfx}ssm_out.weight", out_m, 1, _enc_f16(out_m))
+            idx_ones = np.ones((32, hidden_dim), dtype=np.float32)
+            _add(f"{pfx}attn_idx_q.weight", idx_ones, 1, _enc_f16(idx_ones))
+            _add(f"{pfx}attn_idx_k.weight", idx_ones, 1, _enc_f16(idx_ones))
 
         r_w = (rng.standard_normal((num_experts, hidden_dim)) * 0.1).astype(np.float32)
         _add(f"{pfx}ffn_gate_inp.weight", r_w, 1, _enc_f16(r_w))
@@ -585,3 +605,396 @@ def test_streaming_gguf_v3_to_zmoe_v2_ingest(tmp_path: Path) -> None:
             logits = mod.forward([1, 4, 7])
             arr = logits.detach().cpu().float().numpy() if hasattr(logits, "detach") else np.asarray(logits, np.float32)
             assert arr.shape == (3, 64) and np.all(np.isfinite(arr))
+
+
+def test_pack_2p1p1_zero_outliers_k_out_zero() -> None:
+    """Finding 1: `k_out == 0` (`max_outliers=0` or uniform Gaussian without >4.5*median cols) must not zero output."""
+    from zeromoe.checkpoints.manifest import pack_2p1p1_g64_mse
+
+    rng = np.random.default_rng(77)
+    w_uniform = rng.normal(0.0, 0.25, size=(64, 128)).astype(np.float32)
+
+    for max_out in (0, 8):
+        p = pack_2p1p1_g64_mse(w_uniform, max_outliers=max_out)
+        assert p.outlier_idx.size == 0
+        assert p.outlier_w.size == 0
+        assert np.all(p.scales.astype(np.float32) > 0.0)
+        recon = p.dequant_full_4b()
+        rel_err = float(np.linalg.norm(recon - w_uniform) / np.linalg.norm(w_uniform))
+        assert rel_err < 0.12, f"Expected accurate 4-bit reconstruction for k_out=0, got rel_err={rel_err}"
+
+
+def _ref_qwen3moe_forward_f32(
+    token_ids: list[int],
+    dense: dict[str, np.ndarray],
+    experts: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    *,
+    num_layers: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    top_k: int,
+    rms_eps: float = 1e-6,
+    rope_theta: float = 1000000.0,
+) -> np.ndarray:
+    def _rms(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+        ms = np.mean(x * x, axis=-1, keepdims=True)
+        return (x / np.sqrt(ms + rms_eps)) * w[None, :]
+
+    def _rope(x: np.ndarray, pos: np.ndarray) -> np.ndarray:
+        # x: [T, H, D]
+        half = head_dim // 2
+        inv_freq = 1.0 / (rope_theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / float(head_dim)))
+        ang = pos[:, None] * inv_freq[None, :]
+        cos = np.cos(ang)[:, None, :]
+        sin = np.sin(ang)[:, None, :]
+        x1, x2 = x[..., :half], x[..., half:]
+        return np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
+
+    t_len = len(token_ids)
+    pos = np.arange(t_len, dtype=np.float32)
+    h = dense["embed_tokens.weight"][token_ids].astype(np.float32)
+    kv_rep = num_heads // num_kv_heads
+    inv_sqrt_d = 1.0 / np.sqrt(float(head_dim))
+
+    for l_idx in range(num_layers):
+        p = f"layers.{l_idx}."
+        x_norm = _rms(h, dense[f"{p}input_layernorm.weight"].astype(np.float32))
+        q = (x_norm @ dense[f"{p}attn.q_proj.weight"].astype(np.float32).T).reshape(t_len, num_heads, head_dim)
+        k = (x_norm @ dense[f"{p}attn.k_proj.weight"].astype(np.float32).T).reshape(t_len, num_kv_heads, head_dim)
+        v = (x_norm @ dense[f"{p}attn.v_proj.weight"].astype(np.float32).T).reshape(t_len, num_kv_heads, head_dim)
+        if f"{p}attn.q_norm.weight" in dense:
+            qn = dense[f"{p}attn.q_norm.weight"].astype(np.float32)
+            kn = dense[f"{p}attn.k_norm.weight"].astype(np.float32)
+            q = (q / np.sqrt(np.mean(q * q, axis=-1, keepdims=True) + rms_eps)) * qn
+            k = (k / np.sqrt(np.mean(k * k, axis=-1, keepdims=True) + rms_eps)) * kn
+        q = _rope(q, pos)
+        k = _rope(k, pos)
+        k_full = np.repeat(k, kv_rep, axis=1)
+        v_full = np.repeat(v, kv_rep, axis=1)
+        att_heads = []
+        mask = np.triu(np.full((t_len, t_len), -1e9, dtype=np.float32), k=1)
+        for hh in range(num_heads):
+            sc = (q[:, hh, :] @ k_full[:, hh, :].T) * inv_sqrt_d + mask
+            sc = sc - sc.max(axis=-1, keepdims=True)
+            probs = np.exp(sc)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            att_heads.append(probs @ v_full[:, hh, :])
+        att_cat = np.concatenate(att_heads, axis=-1)
+        h = h + att_cat @ dense[f"{p}attn.o_proj.weight"].astype(np.float32).T
+
+        m_in = _rms(h, dense[f"{p}post_attention_layernorm.weight"].astype(np.float32))
+        r_logits = m_in @ dense[f"{p}moe.router.weight"].astype(np.float32).T
+        e_ids = np.argsort(-r_logits, axis=-1, kind="stable")[:, :top_k]
+        e_logits = np.take_along_axis(r_logits, e_ids, axis=-1)
+        e_logits = e_logits - e_logits.max(axis=-1, keepdims=True)
+        e_sc = np.exp(e_logits)
+        e_sc /= e_sc.sum(axis=-1, keepdims=True)
+
+        moe_out = np.zeros_like(m_in)
+        inter_d = dense[f"{p}attn.o_proj.weight"].shape[0]
+        for t in range(t_len):
+            for s in range(top_k):
+                eid = int(e_ids[t, s])
+                w13, w2 = experts[(l_idx, eid)]
+                gu = m_in[t] @ w13.T
+                gate, up = gu[: w13.shape[0] // 2], gu[w13.shape[0] // 2 :]
+                act = (gate * (1.0 / (1.0 + np.exp(-gate)))) * up
+                moe_out[t] += float(e_sc[t, s]) * (act @ w2.T)
+        _ = inter_d
+        h = h + moe_out
+
+    h_final = _rms(h, dense["norm.weight"].astype(np.float32))
+    lm_w = dense.get("lm_head.weight", dense["embed_tokens.weight"]).astype(np.float32)
+    return h_final @ lm_w.T
+
+
+def test_zmoe_v2_forward_numerical_parity_profiles(tmp_path: Path) -> None:
+    """Finding 2: `HybridMoEModel.forward()` parity across `.zmoe v2` `L`, `N-FAST`, `M3`, `S` with 18x outlier cols."""
+    rng = np.random.default_rng(2026)
+    num_l, num_e, top_k = 2, 4, 2
+    k_dim, n_dim, vocab = 128, 128, 64
+    num_heads, num_kv_heads = 4, 2
+    head_dim = k_dim // num_heads
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "num_hidden_layers": num_l,
+                "num_experts": num_e,
+                "num_experts_per_tok": top_k,
+                "hidden_size": k_dim,
+                "moe_intermediate_size": n_dim,
+                "num_attention_heads": num_heads,
+                "num_key_value_heads": num_kv_heads,
+                "head_dim": head_dim,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dense: dict[str, np.ndarray] = {
+        "embed_tokens.weight": rng.normal(0.0, 1.0, size=(vocab, k_dim)).astype(np.float32),
+        "norm.weight": np.ones((k_dim,), dtype=np.float32),
+        "lm_head.weight": rng.normal(0.0, 0.25, size=(vocab, k_dim)).astype(np.float32),
+    }
+    for l_idx in range(num_l):
+        p = f"layers.{l_idx}."
+        dense[f"{p}input_layernorm.weight"] = np.ones((k_dim,), dtype=np.float32)
+        dense[f"{p}post_attention_layernorm.weight"] = np.ones((k_dim,), dtype=np.float32)
+        kv_proj_rows = num_kv_heads * head_dim
+        dense[f"{p}attn.q_proj.weight"] = rng.normal(0.0, 0.08, size=(k_dim, k_dim)).astype(np.float32)
+        dense[f"{p}attn.k_proj.weight"] = rng.normal(0.0, 0.08, size=(kv_proj_rows, k_dim)).astype(np.float32)
+        dense[f"{p}attn.v_proj.weight"] = rng.normal(0.0, 0.08, size=(kv_proj_rows, k_dim)).astype(np.float32)
+        dense[f"{p}attn.o_proj.weight"] = rng.normal(0.0, 0.08, size=(k_dim, k_dim)).astype(np.float32)
+        dense[f"{p}attn.q_norm.weight"] = np.ones((head_dim,), dtype=np.float32)
+        dense[f"{p}attn.k_norm.weight"] = np.ones((head_dim,), dtype=np.float32)
+        dense[f"{p}moe.router.weight"] = rng.normal(0.0, 0.5, size=(num_e, k_dim)).astype(np.float32)
+
+    experts: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+    for l_idx in range(num_l):
+        for e_idx in range(num_e):
+            w13 = rng.normal(0.0, 0.03, size=(2 * n_dim, k_dim)).astype(np.float32)
+            w2 = rng.normal(0.0, 0.025, size=(k_dim, n_dim)).astype(np.float32)
+            # Inject 3 strong 18x outlier columns into BOTH w13 and w2
+            w13[:, [5, 37, 91]] = rng.normal(0.0, 0.03 * 18.0, size=(2 * n_dim, 3)).astype(np.float32)
+            w2[:, [7, 45, 103]] = rng.normal(0.0, 0.025 * 18.0, size=(k_dim, 3)).astype(np.float32)
+            experts[(l_idx, e_idx)] = (w13, w2)
+
+    def _iter_exp():
+        for l_idx in range(num_l):
+            for e_idx in range(num_e):
+                w13, w2 = experts[(l_idx, e_idx)]
+                yield (l_idx, e_idx, w13, w2)
+
+    v2_dir = tmp_path / "v2_parity.zmoe"
+    build_zmoe_slab_from_experts(
+        v2_dir,
+        model_id="test/v2-parity",
+        model_type="qwen3_moe",
+        num_layers=num_l,
+        num_experts=num_e,
+        top_k=top_k,
+        hidden_dim=k_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_iter_exp(),
+        dense_tensors=dense,
+        profile="M3",
+        format_version=2,
+        kld_dense=True,
+        max_outliers=8,
+    )
+    (v2_dir / "config.json").write_text((tmp_path / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    assert (v2_dir / "outliers.safetensors").exists()
+
+    tokens = [1, 5, 11]
+    ref_logits = _ref_qwen3moe_forward_f32(
+        tokens,
+        dense,
+        experts,
+        num_layers=num_l,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        top_k=top_k,
+    )
+    ref_norm = float(np.linalg.norm(ref_logits))
+
+    backends: list[str] = []
+    if HAS_MLX:
+        backends.append("mlx")
+    if HAS_TORCH:
+        backends.append("torch")
+    assert backends, "At least one runtime backend (mlx or torch) must be present"
+
+    for bk in backends:
+        logits_by_prof: dict[str, np.ndarray] = {}
+        for prof in ("L", "N-FAST", "M3", "S"):
+            mod = HybridMoEModel.from_zmoe(v2_dir, profile=prof, backend=bk, memory_budget_gb=16.0)
+            mod.reset_cache()
+            out = mod.forward(tokens)
+            logits_by_prof[prof] = (
+                out.detach().cpu().float().numpy() if hasattr(out, "detach") else np.asarray(out, dtype=np.float32)
+            )
+            assert logits_by_prof[prof].shape == ref_logits.shape
+
+        diff_l_nfast = float(np.max(np.abs(logits_by_prof["L"] - logits_by_prof["N-FAST"])))
+        err_m3 = float(np.linalg.norm(logits_by_prof["M3"] - ref_logits) / ref_norm)
+        err_s = float(np.linalg.norm(logits_by_prof["S"] - ref_logits) / ref_norm)
+        err_l = float(np.linalg.norm(logits_by_prof["L"] - ref_logits) / ref_norm)
+
+        assert diff_l_nfast < 1e-4, f"[{bk}] L vs N-FAST mismatch: {diff_l_nfast}"
+        assert err_l < 0.03, f"[{bk}] Profile L relative error too high: {err_l}"
+        assert err_m3 < 0.05, f"[{bk}] Profile M3 relative error too high: {err_m3}"
+        assert err_m3 < err_s, f"[{bk}] Expected M3 (3.5b) err ({err_m3}) < S (2.5b) err ({err_s})"
+
+
+def test_gguf_row_chunked_streaming_and_qwen4_gdn_qsa_mapping(tmp_path: Path) -> None:
+    """Finding 3: `read_tensor_rows_f32` streams large 2D tensors chunked + maps Qwen4 GDN/QSA/HC GGUF names."""
+    from safetensors import safe_open
+
+    from zeromoe._rs import StreamingGgufIngester
+    from zeromoe.checkpoints.converter import _map_gguf_dense_name, convert_gguf_to_zmoe
+    from zeromoe.checkpoints.manifest import pack_matrix_int8_g32
+
+    # Verify comprehensive Qwen4 / Qwen3.6 GDN + QSA + HC + PLE GGUF dense mappings
+    expected_maps = {
+        "token_embd.weight": "embed_tokens.weight",
+        "output_norm.weight": "norm.weight",
+        "output.weight": "lm_head.weight",
+        "blk.0.ssm_conv1d.weight": "layers.0.mixer.conv1d.weight",
+        "blk.0.ssm_dt.bias": "layers.0.mixer.dt_bias",
+        "blk.0.ssm_a": "layers.0.mixer.A_log",
+        "blk.0.ssm_norm.weight": "layers.0.mixer.norm.weight",
+        "blk.0.ssm_out.weight": "layers.0.mixer.out_proj.weight",
+        "blk.1.attn_q.weight": "layers.1.attn.q_proj.weight",
+        "blk.1.attn_idx_q.weight": "layers.1.attn.idx_q.weight",
+        "blk.1.attn_idx_k.weight": "layers.1.attn.idx_k.weight",
+        "blk.1.attn_indexer_qk.weight": "layers.1.attn.indexer.index_qk_proj.weight",
+        "blk.1.attn_indexer_q_norm.weight": "layers.1.attn.indexer.q_layernorm.weight",
+        "blk.1.attn_indexer_k_norm.weight": "layers.1.attn.indexer.k_layernorm.weight",
+        "blk.0.attn_hc_norm.weight": "layers.0.attn_hyper_connection.hc_norm.weight",
+        "blk.0.mlp_hc_inject.weight": "layers.0.mlp_hyper_connection.block_inject_weight.weight",
+        "blk.0.ple_conv1d.weight": "layers.0.ple.conv1d.weight",
+    }
+    for src_k, exp_k in expected_maps.items():
+        assert _map_gguf_dense_name(src_k) == exp_k
+
+    # Build a synthetic Qwen4 GGUF v3 file with split GDN tensors + row-chunkable embedding
+    gguf_file = tmp_path / "qwen4_chunked.gguf"
+    _build_synthetic_gguf_v3(
+        gguf_file,
+        num_layers=1,
+        num_experts=2,
+        top_k=1,
+        hidden_dim=256,
+        inter_dim=256,
+        vocab_size=96,
+        include_qwen4_gdn_qsa=True,
+    )
+
+    # Also test read_tensor_rows_f32 directly on token_embd.weight
+    ing = StreamingGgufIngester([str(gguf_file)])
+    full_shape, full_raw = ing.read_tensor_f32("token_embd.weight")
+    full_arr = np.frombuffer(full_raw, dtype=np.float32).reshape(tuple(full_shape))
+    s_chunk0, raw_c0 = ing.read_tensor_rows_f32("token_embd.weight", 0, 32)
+    s_chunk1, raw_c1 = ing.read_tensor_rows_f32("token_embd.weight", 32, 64)
+    assert s_chunk0 == [32, 256] and s_chunk1 == [64, 256]
+    c0 = np.frombuffer(raw_c0, dtype=np.float32).reshape(32, 256)
+    c1 = np.frombuffer(raw_c1, dtype=np.float32).reshape(64, 256)
+    np.testing.assert_allclose(np.concatenate([c0, c1], axis=0), full_arr, rtol=1e-6, atol=1e-6)
+
+    # Force tight max_buffer_bytes so token_embd.weight (`96 * 256 * 4 = 98304` > `max_chunk_bytes=4096`) row-chunks!
+    out_dir = tmp_path / "chunked.zmoe"
+    convert_gguf_to_zmoe(gguf_file, out_dir, profile="M3", max_buffer_bytes=16384, kld_dense=True)
+    ref_i8 = pack_matrix_int8_g32(full_arr)
+    with safe_open(str(out_dir / "dense.safetensors"), framework="numpy", device="cpu") as sf:
+        got_qw = sf.get_tensor("embed_tokens.qweight_i8")
+        got_sc = sf.get_tensor("embed_tokens.scales_i8")
+        got_bi = sf.get_tensor("embed_tokens.biases_i8")
+        keys = set(sf.keys())
+        assert "layers.0.mixer.in_proj.weight" in keys
+        assert "layers.0.mixer.conv1d.weight" in keys
+        assert "layers.0.mixer.dt_bias" in keys
+        assert "layers.0.mixer.A_log" in keys
+        assert "layers.0.mixer.norm.weight" in keys
+        assert "layers.0.mixer.out_proj.qweight_i8" in keys
+        assert "layers.0.attn.idx_q.weight" in keys
+        assert "layers.0.attn.idx_k.weight" in keys
+        in_proj_saved = sf.get_tensor("layers.0.mixer.in_proj.weight").astype(np.float32)
+        assert in_proj_saved.shape == (56, 256)
+        np.testing.assert_allclose(in_proj_saved[:32], 0.1, atol=1e-3)
+        np.testing.assert_allclose(in_proj_saved[32:48], 0.2, atol=1e-3)
+        np.testing.assert_allclose(in_proj_saved[48:52], 0.3, atol=1e-3)
+        np.testing.assert_allclose(in_proj_saved[52:56], 0.4, atol=1e-3)
+    np.testing.assert_array_equal(got_qw, ref_i8.qweight_i8)
+    np.testing.assert_array_equal(got_sc, ref_i8.scales)
+    np.testing.assert_array_equal(got_bi, ref_i8.biases)
+
+
+def test_tied_embed_lm_head_shares_prepacked_int8_buffers(tmp_path: Path) -> None:
+    """Finding 4: When `lm_head_w is embed_w` and `PrepackedInt8Weight`, `lm_head_lin` shares `model._embed_q8`."""
+    rng = np.random.default_rng(99)
+    num_l, num_e, top_k = 1, 4, 2
+    k_dim, n_dim, vocab = 64, 64, 64
+    head_dim = 32
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "num_hidden_layers": num_l,
+                "num_experts": num_e,
+                "num_experts_per_tok": top_k,
+                "hidden_size": k_dim,
+                "moe_intermediate_size": n_dim,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": head_dim,
+                "tie_word_embeddings": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    emb_f32 = rng.normal(0.0, 0.2, size=(vocab, k_dim)).astype(np.float32)
+    dense: dict[str, np.ndarray] = {
+        "embed_tokens.weight": emb_f32,
+        "norm.weight": np.ones((k_dim,), dtype=np.float16),
+        "layers.0.input_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+        "layers.0.post_attention_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+        "layers.0.attn.q_proj.weight": rng.normal(0.0, 0.05, size=(k_dim, k_dim)).astype(np.float16),
+        "layers.0.attn.k_proj.weight": rng.normal(0.0, 0.05, size=(k_dim, k_dim)).astype(np.float16),
+        "layers.0.attn.v_proj.weight": rng.normal(0.0, 0.05, size=(k_dim, k_dim)).astype(np.float16),
+        "layers.0.attn.o_proj.weight": rng.normal(0.0, 0.05, size=(k_dim, k_dim)).astype(np.float16),
+        "layers.0.moe.router.weight": rng.normal(0.0, 0.2, size=(num_e, k_dim)).astype(np.float32),
+    }
+
+    def _gen_exp():
+        for e in range(num_e):
+            yield (
+                0,
+                e,
+                rng.normal(0.0, 0.1, size=(2 * n_dim, k_dim)).astype(np.float32),
+                rng.normal(0.0, 0.1, size=(k_dim, n_dim)).astype(np.float32),
+            )
+
+    tied_dir = tmp_path / "tied_i8.zmoe"
+    build_zmoe_slab_from_experts(
+        tied_dir,
+        model_id="test/tied-i8",
+        model_type="qwen3_moe",
+        num_layers=num_l,
+        num_experts=num_e,
+        top_k=top_k,
+        hidden_dim=k_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_gen_exp(),
+        dense_tensors=dense,
+        profile="M3",
+        format_version=2,
+        kld_dense=True,
+    )
+    (tied_dir / "config.json").write_text((tmp_path / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    if HAS_MLX:
+        m_mlx = HybridMoEModel.from_zmoe(tied_dir, profile="M3", backend="mlx")
+        assert m_mlx._embed_q8 is not None and m_mlx.lm_head_lin is not None
+        assert m_mlx.lm_head_lin.qw is m_mlx._embed_q8[0]
+        assert m_mlx.lm_head_lin.scales is m_mlx._embed_q8[1]
+        assert m_mlx.lm_head_lin.biases is m_mlx._embed_q8[2]
+        m_mlx.reset_cache()
+        out_mlx = np.asarray(m_mlx.forward([1, 2]), dtype=np.float32)
+        assert out_mlx.shape == (2, vocab) and np.all(np.isfinite(out_mlx))
+
+    if HAS_TORCH:
+        m_th = HybridMoEModel.from_zmoe(tied_dir, profile="M3", backend="torch", device="cpu")
+        assert m_th._embed_q8 is not None and m_th.lm_head_lin is not None
+        assert m_th.lm_head_lin._i8_tuple[0] is m_th._embed_q8[0]
+        assert m_th.lm_head_lin._i8_tuple[1] is m_th._embed_q8[1]
+        assert m_th.lm_head_lin._i8_tuple[2] is m_th._embed_q8[2]
+        m_th.reset_cache()
+        out_th = m_th.forward([1, 2]).detach().cpu().float().numpy()
+        assert out_th.shape == (2, vocab) and np.all(np.isfinite(out_th))
+

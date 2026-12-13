@@ -1147,6 +1147,19 @@ impl PyStreamingGgufIngester {
             .map_err(PyIOError::new_err)?;
         Ok((shape, slice_to_pybytes(py, &vals)))
     }
+
+    fn read_tensor_rows_f32<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+    ) -> PyResult<(Vec<u64>, Bound<'py, PyBytes>)> {
+        let (shape, vals) = py
+            .allow_threads(|| self.inner.read_tensor_rows_f32(name, row_start, row_count))
+            .map_err(PyIOError::new_err)?;
+        Ok((shape, slice_to_pybytes(py, &vals)))
+    }
 }
 
 #[pymodule]

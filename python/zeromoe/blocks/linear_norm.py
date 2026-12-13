@@ -63,17 +63,18 @@ class MLXDenseLinear:
             self.wt = None
             return
         if isinstance(weight, PrepackedInt8Weight):
-            arr = weight.dequantize_f32()
-            out_d, in_d = arr.shape
+            out_d, in_d = weight.shape
             if in_d >= 64 and (in_d % 32 == 0) and out_d >= 64:
                 self.is_quant = True
                 self.group_size = 32
                 self.bits = 8
-                w_mx = mx.array(arr.astype(np.float16))
-                self.qw, self.scales, self.biases = mx.quantize(w_mx, group_size=32, bits=8)
+                self.qw = mx.array(np.ascontiguousarray(weight.qweight_i8).view(np.uint32))
+                self.scales = mx.array(weight.scales)
+                self.biases = mx.array(weight.biases)
                 mx.eval(self.qw, self.scales, self.biases)
                 self.wt = None
             else:
+                arr = weight.dequantize_f32()
                 self.is_quant = False
                 self.wt = mx.array(arr.T.astype(np.float16))
                 self.qw = self.scales = self.biases = None
@@ -129,9 +130,11 @@ class TorchDenseLinear:
         *,
         device: Any = None,
         prepacked: tuple[Any, Any, Any] | None = None,
+        prepacked_i8: tuple[Any, Any, Any] | None = None,
         allow_auto_int4: bool = True,
     ) -> None:
         self.device = device
+        self._i8_tuple: tuple[Any, Any, Any] | None = prepacked_i8
         use_cuda_int4 = (
             HAS_TORCH
             and HAS_TRITON
@@ -144,6 +147,12 @@ class TorchDenseLinear:
             self.qw, self.scales, self.biases = prepacked
             self.wt = None
             self.wt_nk: Any = None
+            return
+        if prepacked_i8 is not None:
+            self.is_quant = False
+            self.qw = self.scales = self.biases = None
+            self.wt = None
+            self.wt_nk = None
             return
         if isinstance(weight, PrepackedInt8Weight):
             arr = weight.dequantize_f32()
@@ -196,6 +205,24 @@ class TorchDenseLinear:
             self.qw = self.scales = self.biases = None
 
     def __call__(self, x: Any) -> Any:
+        if self._i8_tuple is not None:
+            eq_u8, es, eb = self._i8_tuple
+            out_d, in_d = int(eq_u8.shape[0]), int(eq_u8.shape[1])
+            n_grp = in_d // 32
+            x_f = x.to(torch.float32)
+            orig_shp = x_f.shape[:-1]
+            x_2d = x_f.reshape(-1, in_d)
+            chunks: list[Any] = []
+            step = 16384
+            for s0 in range(0, out_d, step):
+                s1 = min(out_d, s0 + step)
+                w_blk = (
+                    eb[s0:s1].to(torch.float32).unsqueeze(-1)
+                    + es[s0:s1].to(torch.float32).unsqueeze(-1)
+                    * eq_u8[s0:s1].reshape(s1 - s0, n_grp, 32).to(torch.float32)
+                ).reshape(s1 - s0, in_d)
+                chunks.append(x_2d @ w_blk.t())
+            return torch.cat(chunks, dim=-1).reshape(*orig_shp, out_d).to(x.dtype)
         if self.is_quant:
             return triton_int4_g64_matmul(x, self.qw, self.scales, self.biases)
         if HAS_FUSED_TRITON and x.is_cuda:
@@ -217,6 +244,16 @@ class TorchDenseLinear:
         return x @ self.wt
 
     def take_rows(self, row_ids: Any) -> TorchDenseLinear:
+        if self._i8_tuple is not None:
+            eq_u8, es, eb = self._i8_tuple
+            return TorchDenseLinear(
+                prepacked_i8=(
+                    eq_u8.index_select(0, row_ids),
+                    es.index_select(0, row_ids),
+                    eb.index_select(0, row_ids),
+                ),
+                device=self.device,
+            )
         if self.is_quant:
             return TorchDenseLinear(
                 prepacked=(
@@ -229,6 +266,7 @@ class TorchDenseLinear:
         inst = TorchDenseLinear.__new__(TorchDenseLinear)
         inst.device = self.device
         inst.is_quant = False
+        inst._i8_tuple = None
         inst.wt = self.wt.index_select(1, row_ids)
         inst.wt_nk = inst.wt.t().contiguous() if inst.wt.is_cuda else None
         inst.qw = inst.scales = inst.biases = None

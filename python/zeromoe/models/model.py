@@ -188,6 +188,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
 
         self._embed_q4: tuple[Any, Any, Any] | None = None
         self._embed_q8: tuple[Any, Any, Any] | None = None
+        self._embed_q8_u32: bool = False
         self._embed_shifts_th: Any = None
         if backend == "mlx":
             self._torch_dtype = None
@@ -199,7 +200,13 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self._embed_q4 = (eq, es, eb)
                 self.embed_w = None
             elif isinstance(embed_w, PrepackedInt8Weight):
-                eq = mx.array(embed_w.qweight_i8)
+                out_d, in_d = embed_w.shape
+                if in_d >= 64 and (in_d % 32 == 0) and out_d >= 64:
+                    eq = mx.array(np.ascontiguousarray(embed_w.qweight_i8).view(np.uint32))
+                    self._embed_q8_u32 = True
+                else:
+                    eq = mx.array(embed_w.qweight_i8)
+                    self._embed_q8_u32 = False
                 es = mx.array(embed_w.scales)
                 eb = mx.array(embed_w.biases)
                 mx.eval(eq, es, eb)
@@ -209,6 +216,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self.embed_w = mx.array(embed_w.astype(np.float16))
             if lm_head_w is embed_w and self._embed_q4 is not None:
                 self.lm_head_lin: Any = MLXDenseLinear(prepacked=self._embed_q4)
+            elif lm_head_w is embed_w and self._embed_q8 is not None and self._embed_q8_u32:
+                self.lm_head_lin = MLXDenseLinear(prepacked=self._embed_q8, group_size=32, bits=8)
             else:
                 self.lm_head_lin = MLXDenseLinear(lm_head_w)
             self.lm_head_wt = self.lm_head_lin
@@ -237,6 +246,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self.embed_w = torch.as_tensor(embed_w, device=emb_dev, dtype=dt)
             if lm_head_w is embed_w and self._embed_q4 is not None and str(device).startswith("cuda"):
                 self.lm_head_lin = TorchDenseLinear(prepacked=self._embed_q4, device=device)
+            elif lm_head_w is embed_w and self._embed_q8 is not None:
+                self.lm_head_lin = TorchDenseLinear(prepacked_i8=self._embed_q8, device=device)
             else:
                 self.lm_head_lin = TorchDenseLinear(lm_head_w, device=device)
             self.lm_head_wt = self.lm_head_lin
@@ -676,6 +687,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 return mx.dequantize(eq[idx_mx], es[idx_mx], eb[idx_mx], group_size=64, bits=4).astype(mx.float16)
             if self._embed_q8 is not None:
                 eq, es, eb = self._embed_q8
+                if self._embed_q8_u32:
+                    return mx.dequantize(eq[idx_mx], es[idx_mx], eb[idx_mx], group_size=32, bits=8).astype(mx.float16)
                 q_g = eq[idx_mx].reshape(len(ids_list), self.hidden_dim // 32, 32).astype(mx.float16)
                 w = eb[idx_mx][:, :, None] + es[idx_mx][:, :, None] * q_g
                 return w.reshape(len(ids_list), self.hidden_dim)

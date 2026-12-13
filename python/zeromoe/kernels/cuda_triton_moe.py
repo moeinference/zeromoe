@@ -2904,7 +2904,7 @@ class CudaTwoStreamMoERunner:
         force_per_slot: bool | None = None,
         return_slots: bool = False,
     ) -> Any:
-        if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
+        if not (HAS_TORCH and HAS_TRITON and x.is_cuda) or getattr(bank, "is_v2", False):
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
 
         use_det = self.deterministic if deterministic is None else deterministic

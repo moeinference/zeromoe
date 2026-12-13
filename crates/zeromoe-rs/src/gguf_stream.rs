@@ -866,6 +866,57 @@ impl StreamingGgufIngester {
         let f32_vals = dequantize_ggml_bytes(info.ggml_type, &raw, slice_elems)?;
         Ok((vec![info.dims[1], info.dims[0]], f32_vals))
     }
+
+    /// Streams `[row_start .. row_start + row_count)` of a 2D GGUF tensor (`dims = [in_dim, out_dim]`)
+    /// without reading or dequantizing the entire tensor (`O(row_count)` temporary memory).
+    pub fn read_tensor_rows_f32(
+        &self,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+    ) -> Result<(Vec<u64>, Vec<f32>), String> {
+        let info = self
+            .tensor_index
+            .get(name)
+            .ok_or_else(|| format!("Tensor {name:?} not found in GGUF"))?;
+        if info.dims.len() != 2 {
+            return Err(format!(
+                "read_tensor_rows_f32 requires 2D tensor, got {:?} for {name}",
+                info.dims
+            ));
+        }
+        let in_dim = info.dims[0] as usize;
+        let out_dim = info.dims[1] as usize;
+        if row_start >= out_dim || row_count == 0 || row_start + row_count > out_dim {
+            return Err(format!(
+                "row range [{row_start}..{}) out of bounds for {name} with {out_dim} rows",
+                row_start + row_count
+            ));
+        }
+        let gtype = GgmlType::from_u32(info.ggml_type)?;
+        let (bs, tsize, _) = gtype.block_size_and_bytes();
+
+        let elem_start = row_start * in_dim;
+        let elem_end = (row_start + row_count) * in_dim;
+        let blk_start = elem_start / bs;
+        let blk_end = (elem_end + bs - 1) / bs;
+        let n_blocks = blk_end - blk_start;
+        let byte_off = info.abs_offset + (blk_start as u64) * (tsize as u64);
+        let byte_len = n_blocks * tsize;
+
+        let path = &self.paths[info.shard_idx];
+        let mut f = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        f.seek(SeekFrom::Start(byte_off)).map_err(|e| e.to_string())?;
+        let mut raw = vec![0u8; byte_len];
+        f.read_exact(&mut raw).map_err(|e| format!("Failed reading rows of {name}: {e}"))?;
+        let decoded = dequantize_ggml_bytes(info.ggml_type, &raw, n_blocks * bs)?;
+        let local_start = elem_start - blk_start * bs;
+        let local_end = local_start + row_count * in_dim;
+        Ok((
+            vec![row_count as u64, in_dim as u64],
+            decoded[local_start..local_end].to_vec(),
+        ))
+    }
 }
 
 #[cfg(test)]

@@ -650,3 +650,20 @@ def physically_reorder_slab_experts(slab_dir: str | Path, zipf_order: list[list[
     tmp_d = dense_p.with_suffix(".safetensors.tmp")
     save_file(raw_dense, str(tmp_d))
     os.replace(tmp_d, dense_p)
+
+    # Keep manifest metadata aligned with the new physical expert slot layout
+    if manifest.gemq_hot_mask is not None and len(manifest.gemq_hot_mask) == num_l:
+        manifest.gemq_hot_mask = [
+            [bool(manifest.gemq_hot_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    if manifest.rco_w2_mid_mask is not None and len(manifest.rco_w2_mid_mask) == num_l:
+        manifest.rco_w2_mid_mask = [
+            [bool(manifest.rco_w2_mid_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    if manifest.rco_w13_mid_mask is not None and len(manifest.rco_w13_mid_mask) == num_l:
+        manifest.rco_w13_mid_mask = [
+            [bool(manifest.rco_w13_mid_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(num_l)
+        ]
+    manifest.zipf_order = [list(range(num_e)) for _ in range(num_l)]
+    manifest.physically_zipf_sorted = True
+    manifest.save(sdir)

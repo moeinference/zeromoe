@@ -842,162 +842,188 @@ pub fn pack_2p1p1_g64_mse(
         col_to_out_slot[col as usize] = k_i;
     }
 
-    let row_stats: Vec<(f32, f64, f64, f64)> = hi_words
-        .par_chunks_mut(words2_per_row)
-        .zip(mid_words.par_chunks_mut(words1_per_row))
-        .zip(lo1_words.par_chunks_mut(words1_per_row))
-        .zip(scales_f16.par_chunks_mut(groups_per_row))
-        .zip(zeros_f16.par_chunks_mut(groups_per_row))
-        .zip(outlier_w_f16.par_chunks_mut(k_out.max(1)))
-        .enumerate()
-        .map(
-            |(row_idx, (((((hi_row, mid_row), lo1_row), sc_row), zr_row), out_w_row))| {
-                let src_row = &weights[row_idx * in_dim..(row_idx + 1) * in_dim];
-                let mut row_gamma_sum = 0.0f32;
-                let mut sse_hi = 0.0f64;
-                let mut sse_m3 = 0.0f64;
-                let mut sse_4b = 0.0f64;
+    let pack_row = |row_idx: usize,
+                    hi_row: &mut [u32],
+                    mid_row: &mut [u32],
+                    lo1_row: &mut [u32],
+                    sc_row: &mut [u16],
+                    zr_row: &mut [u16],
+                    mut out_w_row: Option<&mut [u16]>|
+     -> (f32, f64, f64, f64) {
+        let src_row = &weights[row_idx * in_dim..(row_idx + 1) * in_dim];
+        let mut row_gamma_sum = 0.0f32;
+        let mut sse_hi = 0.0f64;
+        let mut sse_m3 = 0.0f64;
+        let mut sse_4b = 0.0f64;
 
-                let mut grp_w = [0.0f32; GROUP_SIZE];
-                let mut grp_a2 = [0.0f32; GROUP_SIZE];
-                let mut best_q4 = [0u32; GROUP_SIZE];
+        let mut grp_w = [0.0f32; GROUP_SIZE];
+        let mut grp_a2 = [0.0f32; GROUP_SIZE];
+        let mut best_q4 = [0u32; GROUP_SIZE];
 
-                for g in 0..groups_per_row {
-                    let col_base = g * GROUP_SIZE;
-                    let mut w_min = f32::INFINITY;
-                    let mut w_max = f32::NEG_INFINITY;
-                    for j in 0..GROUP_SIZE {
-                        let col = col_base + j;
-                        let w_val = if is_outlier[col] { 0.0 } else { src_row[col] };
-                        grp_w[j] = w_val;
-                        let a_val = if is_outlier[col] {
-                            0.0
-                        } else if act_scales.is_empty() {
-                            1.0
-                        } else {
-                            act_scales[col].abs().max(1e-6)
-                        };
-                        grp_a2[j] = a_val * a_val;
-                        if w_val < w_min {
-                            w_min = w_val;
-                        }
-                        if w_val > w_max {
-                            w_max = w_val;
-                        }
-                    }
+        for g in 0..groups_per_row {
+            let col_base = g * GROUP_SIZE;
+            let mut w_min = f32::INFINITY;
+            let mut w_max = f32::NEG_INFINITY;
+            for j in 0..GROUP_SIZE {
+                let col = col_base + j;
+                let w_val = if is_outlier[col] { 0.0 } else { src_row[col] };
+                grp_w[j] = w_val;
+                let a_val = if is_outlier[col] {
+                    0.0
+                } else if act_scales.is_empty() {
+                    1.0
+                } else {
+                    act_scales[col].abs().max(1e-6)
+                };
+                grp_a2[j] = a_val * a_val;
+                if w_val < w_min {
+                    w_min = w_val;
+                }
+                if w_val > w_max {
+                    w_max = w_val;
+                }
+            }
 
-                    let mid_val = 0.5 * (w_min + w_max);
-                    let half_span = 0.5 * (w_max - w_min);
+            let mid_val = 0.5 * (w_min + w_max);
+            let half_span = 0.5 * (w_max - w_min);
 
-                    let mut best_loss = f64::INFINITY;
-                    let mut best_gamma = 1.0f32;
-                    let mut best_s_bits = 0u16;
-                    let mut best_z_bits = 0u16;
-                    let mut best_s = 1e-6f32;
-                    let mut best_z = 0.0f32;
+            let mut best_loss = f64::INFINITY;
+            let mut best_gamma = 1.0f32;
+            let mut best_s_bits = 0u16;
+            let mut best_z_bits = 0u16;
+            let mut best_s = 1e-6f32;
+            let mut best_z = 0.0f32;
 
-                    for &gamma in &CLIP_RATIOS_13 {
-                        let c_min = mid_val - gamma * half_span;
-                        let c_max = mid_val + gamma * half_span;
-                        let raw_scale = ((c_max - c_min) / 15.0).max(1e-6);
-                        let s_h = f16::from_f32(raw_scale);
-                        let z_h = f16::from_f32(c_min);
-                        let s_val = s_h.to_f32().max(1e-7);
-                        let z_val = z_h.to_f32();
-                        let inv_s = 1.0 / s_val;
+            for &gamma in &CLIP_RATIOS_13 {
+                let c_min = mid_val - gamma * half_span;
+                let c_max = mid_val + gamma * half_span;
+                let raw_scale = ((c_max - c_min) / 15.0).max(1e-6);
+                let s_h = f16::from_f32(raw_scale);
+                let z_h = f16::from_f32(c_min);
+                let s_val = s_h.to_f32().max(1e-7);
+                let z_val = z_h.to_f32();
+                let inv_s = 1.0 / s_val;
 
-                        let mut loss = 0.0f64;
-                        for j in 0..GROUP_SIZE {
-                            let w_j = grp_w[j];
-                            let q = ((w_j - z_val) * inv_s).round().clamp(0.0, 15.0) as u32;
-                            let w4 = z_val + s_val * (q as f32);
-                            let q3 = ((q >> 1) as f32) * 2.0 + 0.5;
-                            let w3 = z_val + s_val * q3;
-                            let d4 = (w_j - w4) as f64;
-                            let d3 = (w_j - w3) as f64;
-                            loss += (grp_a2[j] as f64) * (d4 * d4 + 0.5 * d3 * d3);
-                        }
+                let mut loss = 0.0f64;
+                for j in 0..GROUP_SIZE {
+                    let w_j = grp_w[j];
+                    let q = ((w_j - z_val) * inv_s).round().clamp(0.0, 15.0) as u32;
+                    let w4 = z_val + s_val * (q as f32);
+                    let q3 = ((q >> 1) as f32) * 2.0 + 0.5;
+                    let w3 = z_val + s_val * q3;
+                    let d4 = (w_j - w4) as f64;
+                    let d3 = (w_j - w3) as f64;
+                    loss += (grp_a2[j] as f64) * (d4 * d4 + 0.5 * d3 * d3);
+                }
 
-                        if loss < best_loss {
-                            best_loss = loss;
-                            best_gamma = gamma;
-                            best_s_bits = s_h.to_bits();
-                            best_z_bits = z_h.to_bits();
-                            best_s = s_val;
-                            best_z = z_val;
-                        }
-                    }
+                if loss < best_loss {
+                    best_loss = loss;
+                    best_gamma = gamma;
+                    best_s_bits = s_h.to_bits();
+                    best_z_bits = z_h.to_bits();
+                    best_s = s_val;
+                    best_z = z_val;
+                }
+            }
 
-                    row_gamma_sum += best_gamma;
-                    sc_row[g] = best_s_bits;
-                    zr_row[g] = best_z_bits;
-                    let inv_s = 1.0 / best_s;
-                    for j in 0..GROUP_SIZE {
-                        best_q4[j] = ((grp_w[j] - best_z) * inv_s).round().clamp(0.0, 15.0) as u32;
-                    }
+            row_gamma_sum += best_gamma;
+            sc_row[g] = best_s_bits;
+            zr_row[g] = best_z_bits;
+            let inv_s = 1.0 / best_s;
+            for j in 0..GROUP_SIZE {
+                best_q4[j] = ((grp_w[j] - best_z) * inv_s).round().clamp(0.0, 15.0) as u32;
+            }
 
-                    // Extract exact FP16 outlier residuals for columns in this group
-                    if k_out > 0 {
-                        for j in 0..GROUP_SIZE {
-                            let col = col_base + j;
-                            let slot = col_to_out_slot[col];
-                            if slot != usize::MAX {
-                                let w_hat_zero = best_z + best_s * (best_q4[j] as f32);
-                                out_w_row[slot] = f16::from_f32(src_row[col] - w_hat_zero).to_bits();
-                            }
-                        }
-                    }
-
-                    // Pack Hi (2b), Mid (1b), Lo1 (1b) and accumulate tier SSEs vs original `src_row`
-                    for w_idx in 0..4 {
-                        let mut h_acc = 0u32;
-                        let base = w_idx * 16;
-                        for j in 0..16 {
-                            let q = best_q4[base + j];
-                            let q_hi = (q >> 2) & 0x3;
-                            h_acc |= q_hi << (2 * j);
-                        }
-                        hi_row[g * 4 + w_idx] = h_acc;
-                    }
-                    for w1_idx in 0..2 {
-                        let mut m_acc = 0u32;
-                        let mut l1_acc = 0u32;
-                        let base = w1_idx * 32;
-                        for j in 0..32 {
-                            let q = best_q4[base + j];
-                            m_acc |= ((q >> 1) & 0x1) << j;
-                            l1_acc |= (q & 0x1) << j;
-                        }
-                        mid_row[g * 2 + w1_idx] = m_acc;
-                        lo1_row[g * 2 + w1_idx] = l1_acc;
-                    }
-
-                    for j in 0..GROUP_SIZE {
-                        let col = col_base + j;
-                        let q = best_q4[j];
-                        let q_hi = ((q >> 2) & 0x3) as usize;
-                        let q_mid = ((q >> 1) & 0x1) as usize;
-                        let out_add = if k_out > 0 && col_to_out_slot[col] != usize::MAX {
-                            f16::from_bits(out_w_row[col_to_out_slot[col]]).to_f32()
-                        } else {
-                            0.0
-                        };
-                        let w_hi = best_z + best_s * GAUSSIAN_HI2_LUT[q_hi] + out_add;
-                        let w_m3 = best_z + best_s * (2.0 * ((2 * q_hi + q_mid) as f32) + 0.5) + out_add;
-                        let w_4b = best_z + best_s * (q as f32) + out_add;
-                        let orig = src_row[col];
-                        let e_hi = (orig - w_hi) as f64;
-                        let e_m3 = (orig - w_m3) as f64;
-                        let e_4b = (orig - w_4b) as f64;
-                        sse_hi += e_hi * e_hi;
-                        sse_m3 += e_m3 * e_m3;
-                        sse_4b += e_4b * e_4b;
+            // Extract exact FP16 outlier residuals for columns in this group
+            if let Some(ref mut ow_slice) = out_w_row {
+                for j in 0..GROUP_SIZE {
+                    let col = col_base + j;
+                    let slot = col_to_out_slot[col];
+                    if slot != usize::MAX {
+                        let w_hat_zero = best_z + best_s * (best_q4[j] as f32);
+                        ow_slice[slot] = f16::from_f32(src_row[col] - w_hat_zero).to_bits();
                     }
                 }
-                (row_gamma_sum / (groups_per_row as f32), sse_hi, sse_m3, sse_4b)
-            },
-        )
-        .collect();
+            }
+
+            // Pack Hi (2b), Mid (1b), Lo1 (1b) and accumulate tier SSEs vs original `src_row`
+            for w_idx in 0..4 {
+                let mut h_acc = 0u32;
+                let base = w_idx * 16;
+                for j in 0..16 {
+                    let q = best_q4[base + j];
+                    let q_hi = (q >> 2) & 0x3;
+                    h_acc |= q_hi << (2 * j);
+                }
+                hi_row[g * 4 + w_idx] = h_acc;
+            }
+            for w1_idx in 0..2 {
+                let mut m_acc = 0u32;
+                let mut l1_acc = 0u32;
+                let base = w1_idx * 32;
+                for j in 0..32 {
+                    let q = best_q4[base + j];
+                    m_acc |= ((q >> 1) & 0x1) << j;
+                    l1_acc |= (q & 0x1) << j;
+                }
+                mid_row[g * 2 + w1_idx] = m_acc;
+                lo1_row[g * 2 + w1_idx] = l1_acc;
+            }
+
+            for j in 0..GROUP_SIZE {
+                let col = col_base + j;
+                let q = best_q4[j];
+                let q_hi = ((q >> 2) & 0x3) as usize;
+                let q_mid = ((q >> 1) & 0x1) as usize;
+                let out_add = match out_w_row.as_ref() {
+                    Some(ow_slice) if col_to_out_slot[col] != usize::MAX => {
+                        f16::from_bits(ow_slice[col_to_out_slot[col]]).to_f32()
+                    }
+                    _ => 0.0,
+                };
+                let w_hi = best_z + best_s * GAUSSIAN_HI2_LUT[q_hi] + out_add;
+                let w_m3 = best_z + best_s * (2.0 * ((2 * q_hi + q_mid) as f32) + 0.5) + out_add;
+                let w_4b = best_z + best_s * (q as f32) + out_add;
+                let orig = src_row[col];
+                let e_hi = (orig - w_hi) as f64;
+                let e_m3 = (orig - w_m3) as f64;
+                let e_4b = (orig - w_4b) as f64;
+                sse_hi += e_hi * e_hi;
+                sse_m3 += e_m3 * e_m3;
+                sse_4b += e_4b * e_4b;
+            }
+        }
+        (row_gamma_sum / (groups_per_row as f32), sse_hi, sse_m3, sse_4b)
+    };
+
+    let row_stats: Vec<(f32, f64, f64, f64)> = if k_out > 0 {
+        hi_words
+            .par_chunks_mut(words2_per_row)
+            .zip(mid_words.par_chunks_mut(words1_per_row))
+            .zip(lo1_words.par_chunks_mut(words1_per_row))
+            .zip(scales_f16.par_chunks_mut(groups_per_row))
+            .zip(zeros_f16.par_chunks_mut(groups_per_row))
+            .zip(outlier_w_f16.par_chunks_mut(k_out))
+            .enumerate()
+            .map(
+                |(row_idx, (((((hi_row, mid_row), lo1_row), sc_row), zr_row), out_w_row))| {
+                    pack_row(row_idx, hi_row, mid_row, lo1_row, sc_row, zr_row, Some(out_w_row))
+                },
+            )
+            .collect()
+    } else {
+        hi_words
+            .par_chunks_mut(words2_per_row)
+            .zip(mid_words.par_chunks_mut(words1_per_row))
+            .zip(lo1_words.par_chunks_mut(words1_per_row))
+            .zip(scales_f16.par_chunks_mut(groups_per_row))
+            .zip(zeros_f16.par_chunks_mut(groups_per_row))
+            .enumerate()
+            .map(|(row_idx, ((((hi_row, mid_row), lo1_row), sc_row), zr_row))| {
+                pack_row(row_idx, hi_row, mid_row, lo1_row, sc_row, zr_row, None)
+            })
+            .collect()
+    };
 
     let n_elem = (num_rows * in_dim).max(1) as f64;
     let mut sum_gamma = 0.0f32;
@@ -1137,6 +1163,45 @@ mod tests {
         }
         for i in 0..rec_4b.len() {
             assert!((rec_4b[i] - rec_merged[i]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_2p1p1_zero_outliers_k_out_zero_packs_all_rows() {
+        let num_rows = 16;
+        let in_dim = 128;
+        let mut weights = vec![0.0f32; num_rows * in_dim];
+        let mut state = 0xDEAD_BEEFu64;
+        for v in weights.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((state >> 32) as f32) / (u32::MAX as f32) - 0.5;
+            *v = u * 0.16;
+        }
+        let act = vec![1.0f32; in_dim];
+        // Both max_outliers=0 and uniform weights (k_out == 0) must pack every row accurately
+        for max_out in [0usize, 8usize] {
+            let v2 = pack_2p1p1_g64_mse(&weights, &act, num_rows, in_dim, max_out);
+            assert!(v2.outlier_idx.is_empty());
+            assert!(v2.scales_f16.iter().any(|&s| s != 0));
+            let rec4 = dequant_2p1p1_tier(
+                &v2.hi_words,
+                Some(&v2.mid_words),
+                Some(&v2.lo1_words),
+                &v2.scales_f16,
+                &v2.zeros_f16,
+                &v2.outlier_idx,
+                &v2.outlier_w_f16,
+                num_rows,
+                in_dim,
+                2,
+            );
+            let max_err = weights
+                .iter()
+                .zip(rec4.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.015, "max_err too large for k_out==0: {max_err}");
+            assert!(v2.mse_4b_tier > 0.0 && v2.mse_4b_tier < 1e-4);
         }
     }
 }

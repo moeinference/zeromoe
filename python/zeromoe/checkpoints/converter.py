@@ -17,6 +17,7 @@ from zeromoe.checkpoints.manifest import (
     GROUP_SIZE,
     ExpertRecordLayout,
     PrepackedInt4Weight,
+    PrepackedInt8Weight,
     ZMoeManifest,
     classify_dense_kld_tier,
     dequantize_block_fp8,
@@ -718,26 +719,126 @@ def _map_gguf_dense_name(gguf_name: str) -> str | None:
         "attn_norm.weight": "input_layernorm.weight",
         "post_attention_norm.weight": "post_attention_layernorm.weight",
         "ffn_norm.weight": "post_attention_layernorm.weight",
+        # Attention / QSA (Sparse Indexer)
         "attn_q.weight": "attn.q_proj.weight",
         "attn_k.weight": "attn.k_proj.weight",
         "attn_v.weight": "attn.v_proj.weight",
         "attn_output.weight": "attn.o_proj.weight",
         "attn_q_norm.weight": "attn.q_norm.weight",
         "attn_k_norm.weight": "attn.k_norm.weight",
+        "attn_idx_q.weight": "attn.idx_q.weight",
+        "attn_idx_k.weight": "attn.idx_k.weight",
+        "idx_q.weight": "attn.idx_q.weight",
+        "idx_k.weight": "attn.idx_k.weight",
+        "attn_indexer_qk.weight": "attn.indexer.index_qk_proj.weight",
+        "idx_qk.weight": "attn.indexer.index_qk_proj.weight",
+        "attn_indexer_q_norm.weight": "attn.indexer.q_layernorm.weight",
+        "idx_q_norm.weight": "attn.indexer.q_layernorm.weight",
+        "attn_indexer_k_norm.weight": "attn.indexer.k_layernorm.weight",
+        "idx_k_norm.weight": "attn.indexer.k_layernorm.weight",
+        # GDN (GatedDeltaNet)
         "ssm_in.weight": "mixer.in_proj.weight",
         "ssm_conv1d.weight": "mixer.conv1d.weight",
         "ssm_norm.weight": "mixer.norm.weight",
         "ssm_out.weight": "mixer.out_proj.weight",
         "ssm_dt.bias": "mixer.dt_bias",
         "ssm_a": "mixer.A_log",
+        "ssm_a.weight": "mixer.A_log",
+        # MoE dense
         "ffn_gate_inp.weight": "moe.router.weight",
         "ffn_exp_probs_b.bias": "moe.router.score_bias",
         "ffn_down_shexp.weight": "moe.shared_w2.weight",
         "ffn_gate_inp_shexp.weight": "moe.shared_gate.weight",
+        # HyperConnections
+        "attn_hc_norm.weight": "attn_hyper_connection.hc_norm.weight",
+        "attn_hc_mix_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hc_mix_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hc_inject.weight": "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hc_norm.weight": "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hc_mix_down.weight": "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hc_mix_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hc_inject.weight": "mlp_hyper_connection.block_inject_weight.weight",
+        # Per-Layer Embeddings (PLE)
+        "ple_conv1d.weight": "ple.conv1d.weight",
+        "ple_key_proj.weight": "ple.key_proj.weight",
+        "ple_value_proj.weight": "ple.value_proj.weight",
+        "ple_norm_conv.weight": "ple.norm_conv.weight",
+        "ple_norm_key.weight": "ple.norm_key.weight",
+        "ple_norm_query.weight": "ple.norm_query.weight",
+        "ple_proj.weight": "ple.proj.weight",
     }
     if rest in layer_map:
         return f"layers.{l_idx}.{layer_map[rest]}"
     return None
+
+
+def _concat_packed_dense(chunks: list[Any]) -> Any:
+    if len(chunks) == 1:
+        return chunks[0]
+    first = chunks[0]
+    if isinstance(first, PrepackedInt8Weight):
+        return PrepackedInt8Weight(
+            qweight_i8=np.ascontiguousarray(np.concatenate([c.qweight_i8 for c in chunks], axis=0)),
+            scales=np.ascontiguousarray(np.concatenate([c.scales for c in chunks], axis=0)),
+            biases=np.ascontiguousarray(np.concatenate([c.biases for c in chunks], axis=0)),
+        )
+    if isinstance(first, PrepackedInt4Weight):
+        return PrepackedInt4Weight(
+            qweight=np.ascontiguousarray(np.concatenate([c.qweight for c in chunks], axis=0)),
+            scales=np.ascontiguousarray(np.concatenate([c.scales for c in chunks], axis=0)),
+            biases=np.ascontiguousarray(np.concatenate([c.biases for c in chunks], axis=0)),
+        )
+    return np.ascontiguousarray(np.concatenate(chunks, axis=0))
+
+
+def _pack_dense_with_tier(canon: str, arr_f32: np.ndarray, *, tier: str, quant_int4: bool) -> Any:
+    if tier == "int8_g32" and arr_f32.ndim == 2:
+        return pack_matrix_int8_g32(arr_f32)
+    if tier == "int4_g64" and arr_f32.ndim == 2 and quant_int4:
+        return pack_matrix_int4_g64(arr_f32)
+    if tier == "fp32":
+        return np.ascontiguousarray(arr_f32, dtype=np.float32)
+    return np.ascontiguousarray(arr_f32, dtype=np.float16)
+
+
+def _stream_pack_gguf_dense(
+    ingester: StreamingGgufIngester,
+    t_name: str,
+    canon: str,
+    info_map: dict[str, dict[str, Any]],
+    *,
+    kld_dense: bool,
+    max_chunk_bytes: int,
+) -> Any:
+    """Pack a GGUF dense tensor using bounded row-chunked streaming for large 2D matrices."""
+    t_info = info_map.get(t_name)
+    if t_info is not None and len(t_info.get("dims", ())) == 2:
+        in_d = int(t_info["dims"][0])
+        out_d = int(t_info["dims"][1])
+        if out_d * in_d * 4 > max_chunk_bytes and out_d > 1:
+            chunk_rows = max(1, max_chunk_bytes // max(1, in_d * 4))
+            if chunk_rows < out_d:
+                if kld_dense:
+                    tier = classify_dense_kld_tier(canon, out_d, in_d)
+                    q4_ok = tier == "int4_g64" and should_quantize_dense_int4(canon, out_d, in_d)
+                else:
+                    q4_ok = should_quantize_dense_int4(canon, out_d, in_d)
+                    if q4_ok:
+                        tier = "int4_g64"
+                    elif canon.endswith(("dt_bias", "A_log", "score_bias")):
+                        tier = "fp32"
+                    else:
+                        tier = "fp16"
+                chunks: list[Any] = []
+                for row_start in range(0, out_d, chunk_rows):
+                    cnt = min(chunk_rows, out_d - row_start)
+                    c_shape, c_raw = ingester.read_tensor_rows_f32(t_name, row_start, cnt)
+                    c_arr = np.frombuffer(c_raw, dtype=np.float32).reshape(tuple(c_shape))
+                    chunks.append(_pack_dense_with_tier(canon, c_arr, tier=tier, quant_int4=q4_ok))
+                return _concat_packed_dense(chunks)
+    shape, raw_f32 = ingester.read_tensor_f32(t_name)
+    arr = np.frombuffer(raw_f32, dtype=np.float32).reshape(tuple(shape))
+    return _pack_dense_tensor_bounded(canon, arr, kld_dense=kld_dense)
 
 
 def _pack_dense_tensor_bounded(canon: str, arr_f32: np.ndarray, *, kld_dense: bool) -> Any:
@@ -837,7 +938,9 @@ def convert_gguf_to_zmoe(
     (odir / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
 
     layout = ExpertRecordLayout.from_dims(hidden_dim, moe_inter_dim)
-    tensor_names = set(ingester.tensor_names())
+    info_map = {str(it["name"]): it for it in ingester.tensor_infos()}
+    tensor_names = set(info_map.keys())
+    max_chunk_bytes = max(1024, min(int(max_buffer_bytes) // 4, 64 * 1024 * 1024))
     dense_tensors: dict[str, Any] = {}
     outlier_tensors: dict[str, np.ndarray] = {}
     total_outlier_cols = 0
@@ -847,13 +950,14 @@ def convert_gguf_to_zmoe(
         shape, raw_f32 = ingester.read_tensor_f32(t_name)
         return np.frombuffer(raw_f32, dtype=np.float32).reshape(tuple(shape)).copy()
 
-    # 1) Stream global non-layer dense tensors
+    # 1) Stream global non-layer dense tensors (row-chunked if large 2D matrix)
     for t_name in ("token_embd.weight", "output_norm.weight", "output.weight"):
         if t_name in tensor_names:
             canon = _map_gguf_dense_name(t_name)
             assert canon is not None
-            arr = _read_2d_or_nd(t_name)
-            dense_tensors[canon] = _pack_dense_tensor_bounded(canon, arr, kld_dense=kld_dense)
+            dense_tensors[canon] = _stream_pack_gguf_dense(
+                ingester, t_name, canon, info_map, kld_dense=kld_dense, max_chunk_bytes=max_chunk_bytes
+            )
             classified_count += 1
 
     hi_path = odir / "experts_hi.bin"
@@ -880,6 +984,7 @@ def convert_gguf_to_zmoe(
             pfx = f"blk.{l_idx}."
             layer_names = sorted(n for n in tensor_names if n.startswith(pfx))
             pending_sh: dict[str, np.ndarray] = {}
+            pending_gdn: dict[str, np.ndarray] = {}
 
             for t_name in layer_names:
                 rest = t_name[len(pfx) :]
@@ -898,11 +1003,39 @@ def convert_gguf_to_zmoe(
                         c_key = f"layers.{l_idx}.moe.shared_w13.weight"
                         dense_tensors[c_key] = _pack_dense_tensor_bounded(c_key, w13_s, kld_dense=kld_dense)
                     continue
+                gdn_part = {
+                    "attn_qkv.weight": "qkv",
+                    "ssm_qkv.weight": "qkv",
+                    "attn_qkv_gate.weight": "z",
+                    "attn_gate.weight": "z",
+                    "ssm_z.weight": "z",
+                    "ssm_alpha.weight": "a",
+                    "ssm_beta.weight": "b",
+                }.get(rest)
+                if gdn_part is not None:
+                    pending_gdn[gdn_part] = _read_2d_or_nd(t_name)
+                    classified_count += 1
+                elif rest == "ssm_beta_alpha.weight":
+                    ba_arr = _read_2d_or_nd(t_name)
+                    half_r = int(ba_arr.shape[0]) // 2
+                    pending_gdn["b"] = np.ascontiguousarray(ba_arr[:half_r])
+                    pending_gdn["a"] = np.ascontiguousarray(ba_arr[half_r:])
+                    classified_count += 1
+                if gdn_part is not None or rest == "ssm_beta_alpha.weight":
+                    if all(k in pending_gdn for k in ("qkv", "z", "a", "b")):
+                        in_proj_w = np.concatenate(
+                            [pending_gdn.pop("qkv"), pending_gdn.pop("z"), pending_gdn.pop("a"), pending_gdn.pop("b")],
+                            axis=0,
+                        )
+                        c_key = f"layers.{l_idx}.mixer.in_proj.weight"
+                        dense_tensors[c_key] = _pack_dense_tensor_bounded(c_key, in_proj_w, kld_dense=kld_dense)
+                    continue
                 canon = _map_gguf_dense_name(t_name)
                 if canon is None:
                     continue
-                arr = _read_2d_or_nd(t_name)
-                dense_tensors[canon] = _pack_dense_tensor_bounded(canon, arr, kld_dense=kld_dense)
+                dense_tensors[canon] = _stream_pack_gguf_dense(
+                    ingester, t_name, canon, info_map, kld_dense=kld_dense, max_chunk_bytes=max_chunk_bytes
+                )
                 classified_count += 1
 
             has_3d = all(

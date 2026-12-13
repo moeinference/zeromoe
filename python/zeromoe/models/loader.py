@@ -93,6 +93,8 @@ def resolve_effective_mix_hbm_ratio(
         return None
     if eff_prof == "L":
         return 1.0
+    if eff_prof == "M3":
+        return 0.25 if int(manifest.num_experts) >= 4 else 1.0
     full_4b_bytes = int(manifest.num_layers) * int(manifest.num_experts) * int(manifest.layout["hot_4bit_expert_bytes"])
     safe_hbm_bytes = int(max(0, int(free_hbm_bytes)) * 0.85)
     if int(manifest.num_experts) < MIN_AUTO_MIXMOE_EXPERTS:
@@ -191,6 +193,7 @@ def load_hybrid_moe_from_zmoe(
         ratio_prof = "N" if eff_policy == "nested-4bit" else ("L" if eff_policy == "strict-int4" else eff_prof)
         eff_mix_ratio = resolve_effective_mix_hbm_ratio(manifest, ratio_prof, mix_hbm_hot_ratio, free_hbm_bytes)
 
+    eff_hi_only = bool(manifest.hi_only or eff_prof == "S")
     budget_plan = plan_tier_allocation(
         hw,
         num_layers=manifest.num_layers,
@@ -202,9 +205,9 @@ def load_hybrid_moe_from_zmoe(
         memory_budget_gb=memory_budget_gb,
         vram_budget_gb=vram_budget_gb,
         kv_reserve_gb=kv_res,
-        strict_int4=(eff_policy == "strict-int4") and not manifest.hi_only,
-        nested_4bit=(eff_policy == "nested-4bit") and not manifest.hi_only,
-        hi_only=manifest.hi_only,
+        strict_int4=(eff_policy == "strict-int4") and not eff_hi_only,
+        nested_4bit=(eff_policy == "nested-4bit") and not eff_hi_only,
+        hi_only=eff_hi_only,
         reclaimable_bytes=pre_load_reclaim,
         mix_hbm_hot_ratio=eff_mix_ratio,
     )
@@ -291,6 +294,7 @@ def load_hybrid_moe_from_zmoe(
         direct_arena_slots=direct_arena_slots,
         layer_hot_masks=eff_gemq_masks,
         use_entropy_budgets=eff_entropy_budgets,
+        profile=eff_prof,
     )
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None
     if direct_arena_mx is not None:
@@ -586,6 +590,8 @@ def load_hybrid_moe_from_zmoe(
         )
         if defer_warm and free_numpy_warm:
             pool.warm_bank[l_idx] = [None] * pool.layer_warm_cap(l_idx)
+            if hasattr(pool, "warm_mid_bank"):
+                pool.warm_mid_bank[l_idx] = [None] * pool.layer_warm_cap(l_idx)
 
         attn_res = HyperConnectionResidual(dense.get(f"{pfx}attn_res_scale.weight"), backend=backend, device=device)
         moe_res = HyperConnectionResidual(dense.get(f"{pfx}moe_res_scale.weight"), backend=backend, device=device)

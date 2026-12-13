@@ -26,6 +26,7 @@ from zeromoe.slab_format import (
     UnpackedLoExpert,
     ZMoeManifest,
     merge_v2_mid_lo1_record_to_lo2,
+    normalize_checkpoint_profile,
     parse_bit1_record,
     parse_hi_record,
     parse_lo_record,
@@ -79,11 +80,17 @@ class TieredExpertPool:
         layer_warm_budgets: list[int] | None = None,
         layer_hot_masks: list[list[bool]] | None = None,
         use_entropy_budgets: bool = False,
+        profile: str | None = None,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
         self.slab_dir = Path(slab_dir)
         self.manifest = ZMoeManifest.load(self.slab_dir)
+        self.profile: str = normalize_checkpoint_profile(
+            profile or self.manifest.profile,
+            hi_only=self.manifest.hi_only,
+        )
+        self._eff_hi_only: bool = bool(self.manifest.hi_only or self.profile == "S")
         self.layout = ExpertRecordLayout.from_dims(self.manifest.hidden_dim, self.manifest.moe_inter_dim)
         self.num_layers = self.manifest.num_layers
         self.num_experts = self.manifest.num_experts
@@ -119,10 +126,10 @@ class TieredExpertPool:
         )
         adj_warm = raw_warm - self.ssd_lru_cap
 
-        self.hot_cap = 0 if self.manifest.hi_only else min(self.num_experts, max(0, hot_slots_per_layer))
+        self.hot_cap = 0 if self._eff_hi_only else min(self.num_experts, max(0, hot_slots_per_layer))
         self.warm_cap = (
             min(self.num_experts, max(0, hot_slots_per_layer) + adj_warm)
-            if self.manifest.hi_only
+            if self._eff_hi_only
             else min(self.num_experts - self.hot_cap, adj_warm)
         )
         self._layer_hot_masks: list[list[bool]] | None = layer_hot_masks
@@ -223,8 +230,17 @@ class TieredExpertPool:
             if self.use_direct_arena
             else max(self.stage_cap, self.num_experts)
         )
-        need_lo_arena = (not self.manifest.hi_only) and (
-            max(self.layer_hot_caps, default=0) > 0 or self.policy in ("strict-int4", "nested-4bit")
+        need_v2_mid = (
+            self.is_v2
+            and (not self._eff_hi_only)
+            and self.profile in ("M3", "N-FAST")
+            and (self.slab_dir / "experts_mid.bin").exists()
+            and (self.slab_dir / "experts_mid.bin").stat().st_size > 0
+        )
+        need_lo_arena = (not self._eff_hi_only) and (
+            max(self.layer_hot_caps, default=0) > 0
+            or self.policy in ("strict-int4", "nested-4bit")
+            or need_v2_mid
         )
         lo_slots = max(self.stage_cap, self.num_experts) if need_lo_arena else 1
         self.hi_arena = PyAlignedArena(hi_slots, self.layout.hi_record_bytes)
@@ -371,6 +387,9 @@ class TieredExpertPool:
             [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
         ]
         self.warm_lo_bank: list[list[UnpackedLoExpert | None]] = [
+            [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
+        ]
+        self.warm_mid_bank: list[list[UnpackedBit1Expert | None]] = [
             [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
         ]
         self.hot_slot_owner: list[list[int]] = [[-1] * self.layer_hot_caps[l_i] for l_i in range(self.num_layers)]
@@ -574,19 +593,81 @@ class TieredExpertPool:
             warm_eids = order[h_cap : h_cap + w_cap]
         w_tasks = [(l_idx, int(eid), u) for u, eid in enumerate(warm_eids)]
         self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, w_tasks)
-        load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self.manifest.hi_only
+        load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self._eff_hi_only
+        load_v2_mid = (
+            self.is_v2
+            and (not self._eff_hi_only)
+            and self.profile in ("M3", "N-FAST")
+            and self.mid_reader is not None
+            and self.mid_arena is not None
+            and (self.slab_dir / "experts_mid.bin").exists()
+            and (self.slab_dir / "experts_mid.bin").stat().st_size > 0
+        )
         if load_nested_lo:
             self._batch_read_lo_planes(w_tasks)
+        elif load_v2_mid:
+            assert self.mid_reader is not None and self.mid_arena is not None
+            self.telemetry.nvme_bytes_read += self.mid_reader.pread_batch(self.mid_arena, w_tasks)
         for u, eid in enumerate(warm_eids):
             eid_i = int(eid)
             hi_exp = self._unpack_hi_from_row(self._hi_arena_view[u], copy=True)
             self.warm_bank[l_idx][u] = hi_exp
             if load_nested_lo:
                 self.warm_lo_bank[l_idx][u] = self._parse_slot_lo2(u)
+            if load_v2_mid:
+                assert self.mid_arena is not None
+                raw_mid = self.mid_arena.read_slot_bytes(u, self.layout.mid_record_bytes)
+                self.warm_mid_bank[l_idx][u] = parse_bit1_record(raw_mid, self.layout, copy=True)
             self.warm_slot_owner[l_idx][u] = eid_i
             self.tier_map[l_idx, eid_i] = -(u + 2)
         if self.use_direct_arena:
             self.invalidate_direct_arena_cache()
+
+    def get_layer_outlier_tables(
+        self, layer_idx: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return padded per-expert `FP16` outlier tables for `layer_idx`, or `None` if no outliers."""
+        if not self.is_v2 or not self.outliers:
+            return None
+        k, n = self.layout.hidden_dim, self.layout.inter_dim
+        k13_max = 0
+        k2_max = 0
+        for e_i in range(self.num_experts):
+            i13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_idx")
+            if i13 is not None:
+                k13_max = max(k13_max, int(i13.size))
+            i2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_idx")
+            if i2 is not None:
+                k2_max = max(k2_max, int(i2.size))
+        if k13_max == 0 and k2_max == 0:
+            return None
+
+        p13 = max(1, k13_max)
+        p2 = max(1, k2_max)
+        out13_idx = np.zeros((self.num_experts, p13), dtype=np.int32)
+        out13_w = np.zeros((self.num_experts, 2 * n, p13), dtype=np.float16)
+        out13_cnt = np.zeros((self.num_experts,), dtype=np.int32)
+        out2_idx = np.zeros((self.num_experts, p2), dtype=np.int32)
+        out2_w = np.zeros((self.num_experts, k, p2), dtype=np.float16)
+        out2_cnt = np.zeros((self.num_experts,), dtype=np.int32)
+
+        for e_i in range(self.num_experts):
+            i13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_idx")
+            w13 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w13_outlier_w")
+            if i13 is not None and w13 is not None and i13.size > 0:
+                c13 = int(i13.size)
+                out13_idx[e_i, :c13] = i13.astype(np.int32)
+                out13_w[e_i, :, :c13] = w13.astype(np.float16)
+                out13_cnt[e_i] = c13
+            i2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_idx")
+            w2 = self.outliers.get(f"layers.{layer_idx}.experts.{e_i}.w2_outlier_w")
+            if i2 is not None and w2 is not None and i2.size > 0:
+                c2 = int(i2.size)
+                out2_idx[e_i, :c2] = i2.astype(np.int32)
+                out2_w[e_i, :, :c2] = w2.astype(np.float16)
+                out2_cnt[e_i] = c2
+
+        return out13_idx, out13_w, out13_cnt, out2_idx, out2_w, out2_cnt
 
     def _populate_initial_resident_tiers(self, *, load_warm: bool = True) -> None:
         has_zipf_prior = self.manifest.zipf_order is not None or self.manifest.physically_zipf_sorted
