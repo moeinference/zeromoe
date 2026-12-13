@@ -427,15 +427,30 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
             and need_ik <= self._static_kv_cap
         )
         if self.backend == "mlx":
+            from zeromoe.blocks import linear_norm as _ln
+
+            det_mx = bool(_ln._MLX_DENSE_DETERMINISTIC and 1 < t_len <= 16)
             if self.is_q38_indexer:
                 if use_full_dense_window:
-                    ik_new = mx.matmul(x, self.idx_k_only_wt)
+                    ik_new = (
+                        mx.concatenate([mx.matmul(x[i : i + 1], self.idx_k_only_wt) for i in range(t_len)], axis=0)
+                        if det_mx
+                        else mx.matmul(x, self.idx_k_only_wt)
+                    )
                 else:
-                    ip = mx.matmul(x, self.idx_qk_wt)
+                    ip = (
+                        mx.concatenate([mx.matmul(x[i : i + 1], self.idx_qk_wt) for i in range(t_len)], axis=0)
+                        if det_mx
+                        else mx.matmul(x, self.idx_qk_wt)
+                    )
                     iq_proj = ip[:, : self.idx_q_heads * self.index_dim]
                     ik_new = ip[:, self.idx_q_heads * self.index_dim :]
             else:
-                ik_new = mx.matmul(x, self.idx_k_wt)
+                ik_new = (
+                    mx.concatenate([mx.matmul(x[i : i + 1], self.idx_k_wt) for i in range(t_len)], axis=0)
+                    if det_mx
+                    else mx.matmul(x, self.idx_k_wt)
+                )
             if self._idx_k_cache is None or int(self._idx_k_cache.shape[0]) < need_ik:
                 cur_c = 0 if self._idx_k_cache is None else int(self._idx_k_cache.shape[0])
                 cap_ik = max(need_ik + 64, 256 if cur_c == 0 else cur_c * 2)

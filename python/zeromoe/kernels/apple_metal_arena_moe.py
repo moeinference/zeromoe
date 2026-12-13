@@ -659,6 +659,30 @@ def metal_moe_2plus2_arena_forward(
     n_tg_w13 = (inter_dim + 7) // 8
     n_tg_w2 = (k_dim + 15) // 16
 
+    from zeromoe.blocks import linear_norm as _ln
+
+    if _ln._MLX_DENSE_DETERMINISTIC and 1 < num_tok <= 16:
+        e_mat = encoded_ids.reshape(num_tok, top_k)
+        s_mat = scores.reshape(num_tok, top_k)
+        sh_mat = shared_out.reshape(num_tok, k_dim) if shared_out is not None else None
+        g_mat = shared_gate_logit.reshape(num_tok, -1) if shared_gate_logit is not None else None
+        r_mat = residual.reshape(num_tok, k_dim) if residual is not None else None
+        parts = [
+            metal_moe_2plus2_arena_forward(
+                x_2d[s : s + 1],
+                e_mat[s : s + 1],
+                s_mat[s : s + 1],
+                bank,
+                arena_u32,
+                arena_stride_u32,
+                shared_out=sh_mat[s : s + 1] if sh_mat is not None else None,
+                shared_gate_logit=g_mat[s : s + 1] if g_mat is not None else None,
+                residual=r_mat[s : s + 1] if r_mat is not None else None,
+            )
+            for s in range(num_tok)
+        ]
+        return mx.concatenate(parts, axis=0).reshape(*orig_prefix, k_dim)
+
     if not isinstance(encoded_ids, np.ndarray):
         if num_slots > 1024:
             chunk_tok = max(1, 1024 // max(1, top_k))

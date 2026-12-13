@@ -1104,7 +1104,7 @@ def triton_gqa_qk_norm_rope_kv_write(
 
 def triton_gqa_sigmoid_gate(out: Any, gate: Any) -> Any:
     n_tot = int(out.numel())
-    res = torch.empty_like(out)
+    res = torch.empty_like(out, memory_format=torch.contiguous_format)
     _gqa_sigmoid_gate_kernel[(triton.cdiv(n_tot, 512),)](
         out.contiguous(), gate.contiguous(), res, n_tot, BLOCK=512, USE_BF16=out.dtype == torch.bfloat16, num_warps=4
     )
@@ -1122,7 +1122,7 @@ def triton_swiglu_mul(gu: Any, inter_dim: int) -> Any:
 
 def triton_shared_gate_add(routed: Any, shared: Any, gate_logit: Any) -> Any:
     m, h = int(routed.shape[0]), int(routed.shape[1])
-    out = torch.empty_like(routed)
+    out = torch.empty_like(routed, memory_format=torch.contiguous_format)
     _shared_gate_add_kernel[(m, triton.cdiv(h, 256))](
         routed.contiguous(),
         shared.contiguous(),
@@ -1160,7 +1160,7 @@ def triton_router_softmax_topk(
 
 def triton_hc_rmsnorm(hyper: Any, hc_norm_w: Any, eps: float) -> Any:
     s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
-    out = torch.empty_like(hyper)
+    out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     block_h = triton.next_power_of_2(h)
     _hc_rmsnorm_kernel[(s_len, c)](
         hyper.contiguous(),
@@ -1212,7 +1212,7 @@ def triton_hc_mix_mean(mix: Any, norm: Any) -> Any:
 
 def triton_hc_apply(hyper: Any, block_out: Any, inject: Any) -> Any:
     s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
-    out = torch.empty_like(hyper)
+    out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     _hc_apply_kernel[(s_len, triton.cdiv(h, 256))](
         hyper.contiguous(),
         block_out.contiguous(),
@@ -1242,8 +1242,8 @@ def triton_hc_apply_and_rmsnorm(
         r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(next_eps))
         norm_out = (hf * r).to(hyper.dtype) * next_hc_norm_w.unsqueeze(0)
         return hyper_out, norm_out
-    hyper_out = torch.empty_like(hyper)
-    norm_out = torch.empty_like(hyper)
+    hyper_out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
+    norm_out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     block_h = triton.next_power_of_2(h)
     _hc_apply_and_rmsnorm_kernel[(s_len, c)](
         hyper.contiguous(),
@@ -1303,7 +1303,7 @@ def triton_ple_gate_and_norm(
 ) -> tuple[Any, Any]:
     """Fused batch-invariant PLE gating + conv RMSNorm (`keys, hyper [S, C, H]`, `val [S, H]` -> `gated, norm_c`)."""
     s_len, c, h = int(keys.shape[0]), int(keys.shape[1]), int(keys.shape[2])
-    gated_out = torch.empty_like(hyper)
+    gated_out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     norm_c_out = torch.empty((s_len, c * h), device=hyper.device, dtype=hyper.dtype)
     block_h = triton.next_power_of_2(h)
     nw = 4 if block_h <= 2048 else 8
@@ -1347,7 +1347,7 @@ def triton_slot_sum_hc_apply(
             routed = routed + sh
         return hyper + inject[:, :, None] * routed[:, None, :]
 
-    out = torch.empty_like(hyper)
+    out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     has_sh = shared_out is not None
     has_sg = has_sh and (shared_gate_logit is not None)
     sh_arg = shared_out.contiguous() if has_sh else hyper
@@ -1393,8 +1393,8 @@ def triton_slot_sum_hc_apply_and_rmsnorm(
         norm_out = (hf * r).to(hyper.dtype) * next_hc_norm_w.unsqueeze(0)
         return hyper_out, norm_out
 
-    hyper_out = torch.empty_like(hyper)
-    norm_out = torch.empty_like(hyper)
+    hyper_out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
+    norm_out = torch.empty_like(hyper, memory_format=torch.contiguous_format)
     block_h = triton.next_power_of_2(h)
     has_sh = shared_out is not None
     has_sg = has_sh and (shared_gate_logit is not None)

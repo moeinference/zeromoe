@@ -101,30 +101,43 @@ if HAS_TRITON:
             local_s = tl.where(active, -(t_code + 2), -1)
 
         eids_clean = tl.where(active, eids, -1)
-        same = (eids_clean[:, None] == eids_clean[None, :]) & active[:, None] & active[None, :]
-        earlier = offs_s[None, :] < offs_s[:, None]
-        has_earlier = tl.max(tl.where(same & earlier, 1, 0), axis=1) != 0
-        is_first = active & (~has_earlier)
+        has_earlier = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
+        for j in range(0, num_slots):
+            ej = tl.load(expert_ids_ptr + j).to(tl.int32)
+            sj = tl.load(scores_ptr + j).to(tl.float32)
+            same_j = active & (sj != 0.0) & (ej == eids_clean) & (j < offs_s)
+            has_earlier = has_earlier | tl.where(same_j, 1, 0)
+        is_first = active & (has_earlier == 0)
 
         u_rank = tl.cumsum(is_first.to(tl.int32), axis=0) - 1
         u_total = tl.sum(is_first.to(tl.int32), axis=0)
         write_u = is_first & (u_rank < u_max)
+        safe_u_rank = tl.maximum(u_rank, 0)
 
-        tok_j = offs_s // top_k
         mask_acc = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
 
         for m in range(0, M_actual):
-            in_m = same & (tok_j[None, :] == m)
-            has_m = tl.max(tl.where(in_m, 1, 0), axis=1) != 0
-            sc_m = tl.sum(tl.where(in_m, scs[None, :], 0.0), axis=1)
-            raw_slot = tl.min(tl.where(in_m, offs_s[None, :], MAX_SLOTS), axis=1)
-            slot_m = tl.where(has_m, raw_slot, 0)
-            mask_acc = mask_acc | tl.where(has_m, 1 << m, 0)
-            tl.store(u_slots_ptr + u_rank * 16 + m, slot_m, mask=write_u)
-            tl.store(u_scores_ptr + u_rank * 16 + m, sc_m, mask=write_u)
+            has_m = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
+            sc_m = tl.zeros((MAX_SLOTS,), dtype=tl.float32)
+            raw_slot = tl.full((MAX_SLOTS,), MAX_SLOTS, dtype=tl.int32)
+            base_j = m * top_k
+            for k_i in range(0, top_k):
+                j = base_j + k_i
+                in_j = j < num_slots
+                ej = tl.load(expert_ids_ptr + j, mask=in_j, other=-2).to(tl.int32)
+                sj = tl.load(scores_ptr + j, mask=in_j, other=0.0).to(tl.float32)
+                match_j = active & (sj != 0.0) & (ej == eids_clean)
+                has_m = has_m | tl.where(match_j, 1, 0)
+                sc_m = sc_m + tl.where(match_j, sj, 0.0)
+                raw_slot = tl.minimum(raw_slot, tl.where(match_j, j, MAX_SLOTS))
+            has_m_b = has_m != 0
+            slot_m = tl.where(has_m_b, raw_slot, 0)
+            mask_acc = mask_acc | tl.where(has_m_b, 1 << m, 0)
+            tl.store(u_slots_ptr + safe_u_rank * 16 + m, slot_m, mask=write_u)
+            tl.store(u_scores_ptr + safe_u_rank * 16 + m, sc_m, mask=write_u)
 
-        tl.store(unique_slot_ptr + u_rank, local_s, mask=write_u)
-        tl.store(tok_mask_ptr + u_rank, mask_acc, mask=write_u)
+        tl.store(unique_slot_ptr + safe_u_rank, local_s, mask=write_u)
+        tl.store(tok_mask_ptr + safe_u_rank, mask_acc, mask=write_u)
 
         tail_mask = (offs_s >= u_total) & (offs_s < u_max)
         tl.store(unique_slot_ptr + offs_s, -1, mask=tail_mask)
@@ -161,30 +174,43 @@ if HAS_TRITON:
         tier_ok = ((t_code >= 0) & ALLOW_HOT) | ((t_code <= -2) & ALLOW_COLD)
         active = in_range & tier_ok
         eids_clean = tl.where(active, eids, -1)
-        same = (eids_clean[:, None] == eids_clean[None, :]) & active[:, None] & active[None, :]
-        earlier = offs_s[None, :] < offs_s[:, None]
-        has_earlier = tl.max(tl.where(same & earlier, 1, 0), axis=1) != 0
-        is_first = active & (~has_earlier)
+        has_earlier = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
+        for j in range(0, num_slots):
+            ej = tl.load(expert_ids_ptr + j).to(tl.int32)
+            sj = tl.load(scores_ptr + j).to(tl.float32)
+            same_j = active & (sj != 0.0) & (ej == eids_clean) & (j < offs_s)
+            has_earlier = has_earlier | tl.where(same_j, 1, 0)
+        is_first = active & (has_earlier == 0)
 
         u_rank = tl.cumsum(is_first.to(tl.int32), axis=0) - 1
         u_total = tl.sum(is_first.to(tl.int32), axis=0)
         write_u = is_first & (u_rank < u_max)
+        safe_u_rank = tl.maximum(u_rank, 0)
 
-        tok_j = offs_s // top_k
         mask_acc = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
 
         for m in range(0, M_actual):
-            in_m = same & (tok_j[None, :] == m)
-            has_m = tl.max(tl.where(in_m, 1, 0), axis=1) != 0
-            sc_m = tl.sum(tl.where(in_m, scs[None, :], 0.0), axis=1)
-            raw_slot = tl.min(tl.where(in_m, offs_s[None, :], MAX_SLOTS), axis=1)
-            slot_m = tl.where(has_m, raw_slot, 0)
-            mask_acc = mask_acc | tl.where(has_m, 1 << m, 0)
-            tl.store(u_slots_ptr + u_rank * 16 + m, slot_m, mask=write_u)
-            tl.store(u_scores_ptr + u_rank * 16 + m, sc_m, mask=write_u)
+            has_m = tl.zeros((MAX_SLOTS,), dtype=tl.int32)
+            sc_m = tl.zeros((MAX_SLOTS,), dtype=tl.float32)
+            raw_slot = tl.full((MAX_SLOTS,), MAX_SLOTS, dtype=tl.int32)
+            base_j = m * top_k
+            for k_i in range(0, top_k):
+                j = base_j + k_i
+                in_j = j < num_slots
+                ej = tl.load(expert_ids_ptr + j, mask=in_j, other=-2).to(tl.int32)
+                sj = tl.load(scores_ptr + j, mask=in_j, other=0.0).to(tl.float32)
+                match_j = active & (sj != 0.0) & (ej == eids_clean)
+                has_m = has_m | tl.where(match_j, 1, 0)
+                sc_m = sc_m + tl.where(match_j, sj, 0.0)
+                raw_slot = tl.minimum(raw_slot, tl.where(match_j, j, MAX_SLOTS))
+            has_m_b = has_m != 0
+            slot_m = tl.where(has_m_b, raw_slot, 0)
+            mask_acc = mask_acc | tl.where(has_m_b, 1 << m, 0)
+            tl.store(u_slots_ptr + safe_u_rank * 16 + m, slot_m, mask=write_u)
+            tl.store(u_scores_ptr + safe_u_rank * 16 + m, sc_m, mask=write_u)
 
-        tl.store(unique_tcode_ptr + u_rank, t_code, mask=write_u)
-        tl.store(tok_mask_ptr + u_rank, mask_acc, mask=write_u)
+        tl.store(unique_tcode_ptr + safe_u_rank, t_code, mask=write_u)
+        tl.store(tok_mask_ptr + safe_u_rank, mask_acc, mask=write_u)
 
         tail_mask = (offs_s >= u_total) & (offs_s < u_max)
         tl.store(unique_tcode_ptr + offs_s, -1, mask=tail_mask)
