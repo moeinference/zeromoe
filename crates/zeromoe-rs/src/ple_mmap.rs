@@ -59,6 +59,7 @@ impl PleDirectClockTable {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        #[allow(unused_mut)]
         let mut direct_nocache = false;
         #[cfg(target_os = "macos")]
         unsafe {

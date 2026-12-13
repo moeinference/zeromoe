@@ -203,7 +203,7 @@ def measure_live_scenario(
     is_m5_200b = scenario == "m5_200b"
     backend = "torch" if scenario.startswith("l4_") else "mlx"
     vram_b = 14.0 if is_cuda_ram else None
-    mem_b = 12.5 if is_m5_200b else None
+    mem_b = None
 
     model = HybridMoEModel.from_zmoe(
         slab_dir,

@@ -2104,6 +2104,8 @@ if HAS_TRITON:
                 zg = zg_r + 1.5 * sg_r
                 su = 4.0 * su_r
                 zu = zu_r + 1.5 * su_r
+                lg = tl.zeros_like(pg)
+                lu = tl.zeros_like(pu)
 
             dot_gw = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
             dot_uw = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
@@ -2276,6 +2278,7 @@ if HAS_TRITON:
                     ).to(tl.float32)
                 sc = 4.0 * sc_r
                 zp = zp_r + 1.5 * sc_r
+                lo_p = tl.zeros_like(packed)
 
             dot_w = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
             for j in tl.static_range(16):
