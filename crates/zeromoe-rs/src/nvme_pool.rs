@@ -147,7 +147,7 @@ impl NvmeSlabFile {
             record_bytes,
             stride_bytes,
             direct_active,
-            max_inflight_pread_bytes: AtomicUsize::new(DEFAULT_MAX_INFLIGHT_PREAD_BYTES),
+            max_inflight_pread_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -342,6 +342,7 @@ impl AsyncSlabPrefetcher {
             record_bytes,
             nocache,
         )?);
+        slab.set_max_inflight_pread_bytes(DEFAULT_MAX_INFLIGHT_PREAD_BYTES);
         let direct_active = slab.direct_active();
         let stride_bytes = slab.stride_bytes();
         let arenas = [
@@ -687,6 +688,7 @@ impl DirectArenaPrefetcher {
             record_bytes,
             nocache,
         )?);
+        slab.set_max_inflight_pread_bytes(DEFAULT_MAX_INFLIGHT_PREAD_BYTES);
         let state = Arc::new((
             Mutex::new(DirectPfState {
                 pending: None,

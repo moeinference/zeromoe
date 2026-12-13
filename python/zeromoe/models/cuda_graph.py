@@ -117,22 +117,30 @@ class CUDAGraphDecodeMixin:
             if pingpong_pf is None:
                 from zeromoe.kernels.cuda_triton_moe import CudaPingPongColdPrefetcher
 
-                b0 = self.blocks[0].moe
-                bank0 = b0.cuda_bank
-                if bank0 is not None and bank0.has_cold and bank0.cold_s13 is not None:
+                b_cold = next(
+                    (
+                        b.moe
+                        for b in self.blocks
+                        if b.moe.cuda_bank is not None
+                        and b.moe.cuda_bank.has_cold
+                        and b.moe.cuda_bank.cold_s13 is not None
+                    ),
+                    None,
+                )
+                if b_cold is not None and b_cold.cuda_bank is not None:
                     max_cold = max(
                         int(b.moe.cuda_bank.cold_w13.shape[0])
                         for b in self.blocks
                         if b.moe.cuda_bank is not None and b.moe.cuda_bank.cold_w13 is not None
                     )
-                    stage_cap = min(max_cold, max(48, b0.router.top_k * 3))
+                    stage_cap = min(max_cold, max(48, b_cold.router.top_k * 3))
                     pingpong_pf = CudaPingPongColdPrefetcher(
                         self.device,
                         top_m=stage_cap,
                         max_cold=max_cold,
-                        hidden_dim=b0.hidden_dim,
-                        inter_dim=b0.inter_dim,
-                        scale_dtype=bank0.cold_s13.dtype,
+                        hidden_dim=b_cold.hidden_dim,
+                        inter_dim=b_cold.inter_dim,
+                        scale_dtype=b_cold.cuda_bank.cold_s13.dtype,
                     )
                     self._cg_pingpong_pf = pingpong_pf
             if pingpong_pf is not None:

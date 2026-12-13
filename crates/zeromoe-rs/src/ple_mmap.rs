@@ -12,7 +12,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const DEFAULT_PLE_DIRECT_THRESHOLD_BYTES: usize = 1 << 30; // 1 GiB
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PLE_DIRECT_THRESHOLD_BYTES: usize = 1 << 30; // 1 GiB on macOS unified memory (`F_NOCACHE`)
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_PLE_DIRECT_THRESHOLD_BYTES: usize = 0; // Keep zero-lock Mmap by default on Linux unless explicitly requested
 pub const DEFAULT_PLE_CLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB fixed ceiling
 const CLOCK_WAYS: usize = 8;
 const NUM_SHARDS: usize = 64;
@@ -66,7 +69,8 @@ impl PleDirectClockTable {
         let _ = file_len;
         let min_set_bytes = CLOCK_WAYS * row_bytes;
         let target_sets = (cache_budget_bytes.max(NUM_SHARDS * min_set_bytes)) / min_set_bytes;
-        let sets_per_shard = (target_sets / NUM_SHARDS).max(1).next_power_of_two();
+        let raw_sets = (target_sets / NUM_SHARDS).max(1);
+        let sets_per_shard = 1usize << (usize::BITS - 1 - raw_sets.leading_zeros());
         let shard_bytes = sets_per_shard * min_set_bytes;
         let cache_capacity_bytes = shard_bytes * NUM_SHARDS;
 

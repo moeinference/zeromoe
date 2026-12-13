@@ -207,12 +207,38 @@ def grouped_moe_prefill(
     bm: int = 64,
     bn: int = 64,
     cold_override: dict[str, Any] | None = None,
+    force_disable_lo: bool = False,
 ) -> Any:
     """Routed-expert output [M, H] for a prefill chunk; experts must be resident (hot HBM or cold UVA/HBM).
 
     `cold_override` supplies device-staged copies of the cold bank (bulk DMA) instead of UVA views."""
     m_tok, h = int(x.shape[0]), int(x.shape[1])
     top_k = int(expert_ids.shape[1])
+    raw_top_lo = getattr(bank, "top_lo_k", None)
+    eff_top_lo = 0 if force_disable_lo else (top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo))))
+    has_nested_bank = bool(
+        (not force_disable_lo)
+        and getattr(bank, "has_nested_lo", False)
+        and (not getattr(bank, "skip_lo_plane", False))
+        and getattr(bank, "cold_lo_w13", None) is not None
+    )
+    if has_nested_bank and 0 < eff_top_lo < top_k:
+        sc_desc, ord_idx = torch.sort(scores, dim=-1, descending=True, stable=True)
+        e_desc = torch.gather(expert_ids, -1, ord_idx)
+        out_hi_lo = grouped_moe_prefill(
+            x, e_desc[:, :eff_top_lo], sc_desc[:, :eff_top_lo], bank, bm=bm, bn=bn, cold_override=cold_override
+        )
+        out_hi_only = grouped_moe_prefill(
+            x,
+            e_desc[:, eff_top_lo:],
+            sc_desc[:, eff_top_lo:],
+            bank,
+            bm=bm,
+            bn=bn,
+            cold_override=cold_override,
+            force_disable_lo=True,
+        )
+        return out_hi_lo + out_hi_only
     n = int(bank.inter_dim)
     num_e = int(bank.tier_map.shape[0])
     dev = x.device
@@ -242,11 +268,7 @@ def grouped_moe_prefill(
     inter = torch.empty((max(1, n_valid), n), device=dev, dtype=x.dtype)
     slot_out = torch.empty((max(1, n_valid), h), device=dev, dtype=torch.float32)
 
-    use_nested = bool(
-        getattr(bank, "has_nested_lo", False)
-        and (not getattr(bank, "skip_lo_plane", False))
-        and getattr(bank, "cold_lo_w13", None) is not None
-    )
+    use_nested = bool(has_nested_bank and eff_top_lo > 0)
     ov = cold_override or {}
     cb_w13 = ov.get("cold_w13", bank.cold_w13)
     cb_s13 = ov.get("cold_s13", bank.cold_s13)

@@ -160,6 +160,25 @@ class TieredExpertPool:
                     min_per_layer=1,
                 )
                 self.layer_warm_caps = [self.num_experts - hc for hc in self.layer_hot_caps]
+            elif 0 < self.hot_cap < self.num_experts and (self.hot_cap + self.warm_cap) < self.num_experts:
+                self.layer_hot_caps = allocate_entropy_layer_budgets(
+                    self.manifest.layer_entropies,
+                    self.num_layers * self.hot_cap,
+                    self.num_experts,
+                    min_per_layer=1,
+                )
+                if self.warm_cap > 0:
+                    raw_wc = allocate_entropy_layer_budgets(
+                        self.manifest.layer_entropies,
+                        self.num_layers * self.warm_cap,
+                        self.num_experts,
+                        min_per_layer=0,
+                    )
+                    self.layer_warm_caps = [
+                        min(self.num_experts - hc, wc) for hc, wc in zip(self.layer_hot_caps, raw_wc, strict=True)
+                    ]
+                else:
+                    self.layer_warm_caps = [0] * self.num_layers
             elif self.hot_cap == 0 and 0 < self.warm_cap < self.num_experts:
                 self.layer_hot_caps = [0] * self.num_layers
                 self.layer_warm_caps = allocate_entropy_layer_budgets(
@@ -431,7 +450,8 @@ class TieredExpertPool:
         forbidden = set(self._direct_active_slots)
         tasks: list[tuple[int, int, int]] = []
         seen: set[int] = set()
-        for raw_e in predicted_expert_ids:
+        candidates = list(predicted_expert_ids) + list(self.lfu.predict_markov_next(next_layer_idx, 2))
+        for raw_e in candidates:
             eid = int(raw_e)
             if (
                 0 <= eid < self.num_experts
@@ -553,7 +573,8 @@ class TieredExpertPool:
         lru_fast = self._ssd_lru_slot_map[next_layer_idx]
         ssd_eids: list[int] = []
         seen: set[int] = set()
-        for raw_e in predicted_expert_ids:
+        candidates = list(predicted_expert_ids) + list(self.lfu.predict_markov_next(next_layer_idx, 2))
+        for raw_e in candidates:
             e = int(raw_e)
             if (
                 0 <= e < self.num_experts

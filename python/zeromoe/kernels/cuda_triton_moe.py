@@ -2024,7 +2024,26 @@ if HAS_TRITON:
                         cold_lo_ptr + w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
             else:
-                if use_cache:
+                if HAS_LO:
+                    pg = tl.load(
+                        cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                    )
+                    pu = tl.load(
+                        cold_w_ptr + hi_w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                    )
+                    sg_r = tl.load(
+                        cold_s_ptr + hi_s_base + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                    zg_r = tl.load(
+                        cold_z_ptr + hi_s_base + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                    su_r = tl.load(
+                        cold_s_ptr + hi_s_base + offs_u[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                    zu_r = tl.load(
+                        cold_z_ptr + hi_s_base + offs_u[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                elif use_cache:
                     pg = tl.load(
                         cache_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
@@ -2215,7 +2234,17 @@ if HAS_TRITON:
                         cold_lo_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
             else:
-                if use_cache:
+                if HAS_LO:
+                    packed = tl.load(
+                        cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                    )
+                    sc_r = tl.load(
+                        cold_s_ptr + hi_s_base + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                    zp_r = tl.load(
+                        cold_z_ptr + hi_s_base + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
+                    ).to(tl.float32)
+                elif use_cache:
                     packed = tl.load(
                         cache_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
@@ -2659,7 +2688,7 @@ class CudaTwoStreamMoERunner:
             bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
         )
         if use_nested and eff_top_lo < top_k:
-            sc_sorted, ord_idx = torch.sort(scores, dim=-1, descending=True)
+            sc_sorted, ord_idx = torch.sort(scores, dim=-1, descending=True, stable=True)
             expert_ids = torch.gather(expert_ids, -1, ord_idx)
             scores = sc_sorted
         e_flat = expert_ids.to(torch.int32).contiguous().view(-1)

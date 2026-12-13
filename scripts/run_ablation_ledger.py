@@ -215,25 +215,15 @@ def measure_live_scenario(
         model.set_dynamic_top_lo_k(top_lo_k)
     model.set_deterministic(deterministic)
     if backend == "torch":
-        model.enable_cuda_graph_decode(max_seq_len=2048, max_spec_m=max(6, max_draft_tokens + 1))
+        model.enable_cuda_graph_decode(max_seq_len=2048, max_spec_m=max(8, max_draft_tokens + 2))
 
     tok = SlabTokenizer(slab_dir, vocab_size=model.vocab_size)
     eval_ids = tok.encode(DEFAULT_CALIBRATION_TEXT)[:192]
     ppl_val = compute_sequence_ppl(model, eval_ids)
 
-    # Pre-warm all speculative buckets outside timing!
     p0 = tok.encode(
         tok.render_chat_prompt([{"role": "user", "content": STANDARD_PROMPTS[0][1]}], add_generation_prompt=True)
     )
-    if backend == "torch" and getattr(model, "_cg_enabled", False) and max_draft_tokens > 0:
-        model.reset_cache()
-        lg_w, _ = model.forward_with_hidden(p0, last_logits_only=True)
-        tw0 = int(lg_w[-1].argmax().item())
-        for mw in (2, 3, 4, 5, 6, 8):
-            if mw <= model._cg_max_spec_m:
-                model.begin_speculative()
-                model.forward_with_hidden([tw0] * mw)
-                model.commit_speculative(0, mw)
 
     # Reference 1-tok greedy baseline for parity check
     eng_ref = MoESpecEngine(model, max_draft_tokens=0, tree_mode="off")
@@ -260,6 +250,16 @@ def measure_live_scenario(
     if margin_gate_tau > 0.0:
         eng_kwargs["margin_gate_tau"] = margin_gate_tau
     eng = MoESpecEngine(model, **eng_kwargs)
+    # Pre-warm all speculative buckets AFTER `MoESpecEngine` init (which may calibrate & reset CUDA graphs)
+    if backend == "torch" and getattr(model, "_cg_enabled", False) and max_draft_tokens > 0:
+        model.reset_cache()
+        lg_w, _ = model.forward_with_hidden(p0, last_logits_only=True)
+        tw0 = int(lg_w[-1].argmax().item())
+        for mw in (2, 3, 4, 5, 6, 8):
+            if mw <= model._cg_max_spec_m:
+                model.begin_speculative()
+                model.forward_with_hidden([tw0] * mw)
+                model.commit_speculative(0, mw)
     eng.generate(p0, max_new_tokens=12, temperature=0.0, eos_token_ids=tok.eos_token_ids, use_radix_cache=False)
     if backend == "torch":
         import torch
