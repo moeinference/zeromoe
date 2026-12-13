@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import platform
 import subprocess
@@ -12,6 +13,9 @@ from pathlib import Path
 
 from zeromoe._rs import PyAlignedArena, PyNvmeSlabReader
 
+MIN_DOORBELL_DRAM_GBPS = 38.0
+MIN_DOORBELL_PHYSICAL_CORES = 6
+
 
 @dataclass(frozen=True)
 class HardwareProfile:
@@ -21,6 +25,19 @@ class HardwareProfile:
     host_ram_bytes: int
     nvme_read_gb_s: float
     is_unified_memory: bool
+    physical_cores: int = 1
+    host_dram_gbps: float = 0.0
+    pcie_h2d_gbps: float = 16.0
+
+
+@dataclass(frozen=True)
+class PcieCpuSplitPlan:
+    enabled: bool
+    cpu_experts: int
+    gpu_experts: int
+    cpu_bw_eff_gbps: float
+    pcie_bw_gbps: float
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,6 +60,134 @@ def _detect_host_ram_bytes() -> int:
         out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
         return int(out)
     return 16 * 1024**3
+
+
+def _detect_physical_cores() -> int:
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.physicalcpu"], text=True, timeout=1.5).strip()
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+        except Exception:
+            pass
+    elif platform.system() == "Linux":
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+            pairs: set[tuple[str, str]] = set()
+            phys_id = "0"
+            core_id: str | None = None
+            for line in cpuinfo.splitlines():
+                if not line.strip():
+                    if core_id is not None:
+                        pairs.add((phys_id, core_id))
+                    phys_id = "0"
+                    core_id = None
+                    continue
+                if ":" not in line:
+                    continue
+                k, v = (part.strip() for part in line.split(":", 1))
+                if k == "physical id":
+                    phys_id = v
+                elif k == "core id":
+                    core_id = v
+            if core_id is not None:
+                pairs.add((phys_id, core_id))
+            if pairs:
+                return len(pairs)
+        except Exception:
+            pass
+    return max(1, int(os.cpu_count() or 1))
+
+
+def measure_host_dram_bandwidth_gb_s(probe_mb: int = 8) -> float:
+    """Measure host DRAM read bandwidth (GB/s) using a fast vectorized buffer scan."""
+    import numpy as np
+
+    n_bytes = max(1024 * 1024, int(probe_mb) * 1024 * 1024)
+    n_floats = n_bytes // 4
+    buf = np.ones((n_floats,), dtype=np.float32)
+    _ = float(np.sum(buf[: min(n_floats, 65536)]))
+    t0 = time.perf_counter()
+    _ = float(np.sum(buf))
+    dt = max(1e-6, time.perf_counter() - t0)
+    return round((buf.nbytes / 1e9) / dt, 2)
+
+
+def is_doorbell_offload_eligible(
+    host_dram_gbps: float,
+    physical_cores: int,
+    *,
+    is_unified_memory: bool = False,
+) -> bool:
+    """Auto-enable Doorbell CPU offload ONLY on multi-core DDR5 workstations (`>=38 GB/s` DRAM & `>=6` cores)."""
+    if is_unified_memory:
+        return False
+    return (
+        float(host_dram_gbps) >= MIN_DOORBELL_DRAM_GBPS
+        and int(physical_cores) >= MIN_DOORBELL_PHYSICAL_CORES
+    )
+
+
+def compute_pcie_cpu_cold_split(
+    n_cold: int,
+    *,
+    hw: HardwareProfile | None = None,
+    host_dram_gbps: float | None = None,
+    physical_cores: int | None = None,
+    pcie_gbps: float | None = None,
+    is_unified_memory: bool | None = None,
+    cpu_efficiency: float = 0.75,
+) -> PcieCpuSplitPlan:
+    """Compute cold-miss expert split `S_cpu = floor(N_cold * BW_cpu_eff / (BW_cpu_eff + BW_pcie))`.
+
+    Auto-enabled ONLY when `host_dram_gbps >= 38.0`, `physical_cores >= 6`, and `not is_unified_memory`.
+    """
+    n_c = max(0, int(n_cold))
+    dram = hw.host_dram_gbps if (host_dram_gbps is None and hw is not None) else float(host_dram_gbps or 0.0)
+    cores = hw.physical_cores if (physical_cores is None and hw is not None) else int(physical_cores or 1)
+    pcie = (
+        hw.pcie_h2d_gbps
+        if (pcie_gbps is None and hw is not None)
+        else float(pcie_gbps if pcie_gbps is not None else 24.0)
+    )
+    unified = (
+        hw.is_unified_memory
+        if (is_unified_memory is None and hw is not None)
+        else bool(is_unified_memory)
+    )
+
+    if unified:
+        return PcieCpuSplitPlan(
+            enabled=False,
+            cpu_experts=0,
+            gpu_experts=n_c,
+            cpu_bw_eff_gbps=0.0,
+            pcie_bw_gbps=0.0,
+            reason="unified_memory_disabled",
+        )
+    if dram < MIN_DOORBELL_DRAM_GBPS or cores < MIN_DOORBELL_PHYSICAL_CORES:
+        return PcieCpuSplitPlan(
+            enabled=False,
+            cpu_experts=0,
+            gpu_experts=n_c,
+            cpu_bw_eff_gbps=0.0,
+            pcie_bw_gbps=max(0.0, float(pcie)),
+            reason=f"below_threshold(dram={dram:.1f}GB/s,cores={cores})",
+        )
+
+    eff = max(0.05, min(1.0, float(cpu_efficiency)))
+    bw_cpu_eff = dram * eff
+    bw_pcie = max(1e-6, float(pcie))
+    s_cpu = int(math.floor(n_c * (bw_cpu_eff / (bw_cpu_eff + bw_pcie))))
+    s_cpu = max(0, min(n_c, s_cpu))
+    return PcieCpuSplitPlan(
+        enabled=True,
+        cpu_experts=s_cpu,
+        gpu_experts=n_c - s_cpu,
+        cpu_bw_eff_gbps=round(bw_cpu_eff, 3),
+        pcie_bw_gbps=round(bw_pcie, 3),
+        reason="ddr5_doorbell_active",
+    )
 
 
 def _detect_darwin_reclaimable_bytes() -> int | None:
@@ -123,6 +268,8 @@ def measure_nvme_bandwidth_gb_s(probe_dir: str | Path | None = None, probe_mb: i
 def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
     host_ram = _detect_host_ram_bytes()
     nvme_bw = measure_nvme_bandwidth_gb_s(probe_dir=probe_dir, probe_mb=16)
+    phys_cores = _detect_physical_cores()
+    dram_bw = measure_host_dram_bandwidth_gb_s(probe_mb=8)
 
     # 1. Check CUDA first on Linux/Windows
     try:
@@ -137,6 +284,9 @@ def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
                 host_ram_bytes=host_ram,
                 nvme_read_gb_s=nvme_bw,
                 is_unified_memory=False,
+                physical_cores=phys_cores,
+                host_dram_gbps=dram_bw,
+                pcie_h2d_gbps=24.0 if phys_cores >= 6 else 12.0,
             )
     except ImportError:
         pass
@@ -157,6 +307,9 @@ def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
                     host_ram_bytes=host_ram,
                     nvme_read_gb_s=nvme_bw,
                     is_unified_memory=True,
+                    physical_cores=phys_cores,
+                    host_dram_gbps=dram_bw,
+                    pcie_h2d_gbps=0.0,
                 )
         except ImportError:
             pass
@@ -168,6 +321,9 @@ def probe_hardware(probe_dir: str | Path | None = None) -> HardwareProfile:
         host_ram_bytes=host_ram,
         nvme_read_gb_s=nvme_bw,
         is_unified_memory=True,
+        physical_cores=phys_cores,
+        host_dram_gbps=dram_bw,
+        pcie_h2d_gbps=0.0,
     )
 
 

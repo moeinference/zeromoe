@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from zeromoe._rs import (
+    DoorbellCpuMoePool,
     PyAlignedArena,
     PyHybridRadixIndex,
     PyNvmeSlabReader,
@@ -13,6 +14,7 @@ from zeromoe._rs import (
     py_dequant_int4_g64,
     py_merge_hi_lo_to_int4,
     py_pack_2plus2_g64,
+    py_pack_hi_mid_g64,
 )
 from zeromoe.cache import HybridStateCache
 from zeromoe.checkpoints import (
@@ -36,6 +38,7 @@ __version__ = "1.0.0"
 
 __all__ = [
     "CascadedSpecEngine",
+    "DoorbellCpuMoePool",
     "ExpertTreeBuilder",
     "HybridMoEModel",
     "HybridStateCache",
@@ -59,5 +62,6 @@ __all__ = [
     "py_dequant_int4_g64",
     "py_merge_hi_lo_to_int4",
     "py_pack_2plus2_g64",
+    "py_pack_hi_mid_g64",
     "resolve_model_spec",
 ]
