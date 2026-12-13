@@ -17,10 +17,16 @@ from typing import Any
 
 try:
     import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+try:
     import triton
     import triton.language as tl
 
-    HAS_FUSED_TRITON = True
+    HAS_FUSED_TRITON = torch is not None
 except ImportError:  # pragma: no cover
     HAS_FUSED_TRITON = False
 
@@ -791,6 +797,112 @@ if HAS_FUSED_TRITON:
         gf_cast = gf_norm.to(tl.bfloat16) if USE_BF16 else gf_norm.to(tl.float16)
         tl.store(norm_c_out_ptr + sc_base + offs, gf_cast * ncw, mask=mask)
 
+    @triton.jit
+    def _hc_norm_read_fused_kernel(
+        hyper_ptr,  # [S, C, H]
+        w_ptr,  # [C, H]
+        down_nk_ptr,  # [R + C if HAS_INJ else R, C * H]
+        up_nk_ptr,  # [C * H, R]
+        mixed_out_ptr,  # [S, H]
+        inj_out_ptr,  # [S, C] (unused if not HAS_INJ)
+        eps,
+        C: tl.constexpr,
+        H: tl.constexpr,
+        K_TOT: tl.constexpr,
+        R: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_INJ: tl.constexpr,
+        ALREADY_NORMED: tl.constexpr,
+        DTYPE_MODE: tl.constexpr,  # 0=fp16, 1=bf16, 2=fp32
+    ) -> None:
+        """Fuses 4-stream RMSNorm + low-rank down/SiLU/up mix + post-inj gate + stream mean into 1 launch."""
+        s = tl.program_id(0)
+        offs_k = tl.arange(0, BLOCK_K)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_r = offs_r < R
+        offs_c = tl.arange(0, 8)
+        mask_c = offs_c < C
+        out_dt: tl.constexpr = tl.float32 if DTYPE_MODE == 2 else (tl.bfloat16 if DTYPE_MODE == 1 else tl.float16)
+
+        inv_vec = tl.zeros((8,), dtype=tl.float32)
+        if not ALREADY_NORMED:
+            for ci in tl.static_range(C):
+                sum_sq = 0.0
+                for k0 in range(0, H, BLOCK_K):
+                    cols = k0 + offs_k
+                    mk = cols < H
+                    hv = tl.load(hyper_ptr + (s * C + ci) * H + cols, mask=mk, other=0.0).to(tl.float32)
+                    sum_sq += tl.sum(hv * hv, axis=0)
+                inv_ci = tl.rsqrt(sum_sq / H + eps)
+                inv_vec = tl.where(offs_c == ci, inv_ci, inv_vec)
+
+        di_r = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        di_c = tl.zeros((8,), dtype=tl.float32)
+        for ci in tl.static_range(C):
+            inv_ci = tl.sum(tl.where(offs_c == ci, inv_vec, 0.0), axis=0)
+            for k0 in range(0, H, BLOCK_K):
+                cols = k0 + offs_k
+                mk = cols < H
+                sc_off = (s * C + ci) * H + cols
+                if ALREADY_NORMED:
+                    norm_f32 = tl.load(hyper_ptr + sc_off, mask=mk, other=0.0).to(tl.float32)
+                else:
+                    hv = tl.load(hyper_ptr + sc_off, mask=mk, other=0.0).to(tl.float32)
+                    wv = tl.load(w_ptr + ci * H + cols, mask=mk, other=0.0)
+                    norm_dt = (hv * inv_ci).to(out_dt) * wv.to(out_dt)
+                    norm_f32 = norm_dt.to(tl.float32)
+                ck = ci * H + cols
+                w_r = tl.load(
+                    down_nk_ptr + offs_r[:, None] * K_TOT + ck[None, :],
+                    mask=mask_r[:, None] & mk[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                di_r += tl.sum(w_r * norm_f32[None, :], axis=1)
+                if HAS_INJ:
+                    w_c = tl.load(
+                        down_nk_ptr + (R + offs_c)[:, None] * K_TOT + ck[None, :],
+                        mask=mask_c[:, None] & mk[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    di_c += tl.sum(w_c * norm_f32[None, :], axis=1)
+
+        di_r_dt = di_r.to(out_dt)
+        di_r_f = di_r_dt.to(tl.float32)
+        low_f = di_r_f * tl.sigmoid(di_r_f)
+        low_dt = low_f.to(out_dt)
+        low_q = low_dt.to(tl.float32)
+        if HAS_INJ:
+            di_c_dt = di_c.to(out_dt)
+            inj_f = 2.0 * tl.sigmoid(di_c_dt.to(tl.float32))
+            tl.store(inj_out_ptr + s * C + offs_c, inj_f.to(out_dt), mask=mask_c)
+
+        for k0 in range(0, H, BLOCK_K):
+            cols = k0 + offs_k
+            mk = cols < H
+            acc_h = tl.zeros((BLOCK_K,), dtype=tl.float32)
+            for ci in tl.static_range(C):
+                inv_ci = tl.sum(tl.where(offs_c == ci, inv_vec, 0.0), axis=0)
+                sc_off = (s * C + ci) * H + cols
+                if ALREADY_NORMED:
+                    norm_f32 = tl.load(hyper_ptr + sc_off, mask=mk, other=0.0).to(tl.float32)
+                else:
+                    hv = tl.load(hyper_ptr + sc_off, mask=mk, other=0.0).to(tl.float32)
+                    wv = tl.load(w_ptr + ci * H + cols, mask=mk, other=0.0)
+                    norm_dt = (hv * inv_ci).to(out_dt) * wv.to(out_dt)
+                    norm_f32 = norm_dt.to(tl.float32)
+                ck = ci * H + cols
+                up_tile = tl.load(
+                    up_nk_ptr + ck[:, None] * R + offs_r[None, :],
+                    mask=mk[:, None] & mask_r[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                mix_f = tl.sum(up_tile * low_q[None, :], axis=1)
+                mix_dt = mix_f.to(out_dt)
+                acc_h += tl.sigmoid(mix_dt.to(tl.float32)) * norm_f32
+            mixed_f = acc_h * (1.0 / C)
+            tl.store(mixed_out_ptr + s * H + cols, mixed_f.to(out_dt), mask=mk)
+
 
 def triton_rmsnorm(x: Any, weight: Any, eps: float) -> Any:
     orig_shape = x.shape
@@ -1362,3 +1474,67 @@ def triton_slot_sum_residual_add_rmsnorm(
         num_warps=nw,
     )
     return h_out.reshape(h.shape), n_out.reshape(h.shape)
+
+
+def triton_hc_norm_read_fused(
+    hyper: Any,
+    hc_norm_w: Any,
+    down_nk: Any,
+    up_nk: Any,
+    eps: float,
+    *,
+    has_inj: bool = True,
+    already_normed: bool = False,
+) -> tuple[Any, Any | None]:
+    """Single-kernel 4-stream HC read: fuses per-stream RMSNorm + pre_mix + post_inj gate (`0.0` M=1 vs M=5 diff)."""
+    s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
+    r_dim = int(up_nk.shape[1])
+    if not (HAS_FUSED_TRITON and hyper.is_cuda and 1 <= s_len <= 16 and c <= 8 and r_dim <= 256):
+        if already_normed:
+            norm = hyper
+        else:
+            hf = hyper.to(torch.float32)
+            r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+            norm = (hf * r).to(hyper.dtype) * hc_norm_w.unsqueeze(0)
+        norm_flat = norm.reshape(s_len, c * h)
+        down_t = down_nk.t()
+        up_t = up_nk.t()
+        if 1 < s_len <= 16:
+            di = torch.cat([norm_flat[i : i + 1] @ down_t for i in range(s_len)], dim=0)
+        else:
+            di = norm_flat @ down_t
+        low = F.silu((di[:, :r_dim] if has_inj else di).to(torch.float32)).to(hyper.dtype)
+        inj = (2.0 * torch.sigmoid(di[:, r_dim:].to(torch.float32))).to(hyper.dtype) if has_inj else None
+        if 1 < s_len <= 16:
+            mix_flat = torch.cat([low[i : i + 1] @ up_t for i in range(s_len)], dim=0)
+        else:
+            mix_flat = low @ up_t
+        mix = mix_flat.reshape(s_len, c, h)
+        mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)
+        return mixed, inj
+
+    mixed_out = torch.empty((s_len, h), device=hyper.device, dtype=hyper.dtype)
+    inj_out = torch.empty((s_len, c), device=hyper.device, dtype=hyper.dtype) if has_inj else mixed_out
+    block_r = max(16, triton.next_power_of_2(r_dim))
+    block_k = 64 if block_r <= 64 else 32
+    dtype_mode = 2 if hyper.dtype == torch.float32 else (1 if hyper.dtype == torch.bfloat16 else 0)
+    _hc_norm_read_fused_kernel[(s_len,)](
+        hyper.contiguous(),
+        hc_norm_w.contiguous(),
+        down_nk.contiguous(),
+        up_nk.contiguous(),
+        mixed_out,
+        inj_out,
+        float(eps),
+        C=c,
+        H=h,
+        K_TOT=c * h,
+        R=r_dim,
+        BLOCK_K=block_k,
+        BLOCK_R=block_r,
+        HAS_INJ=has_inj,
+        ALREADY_NORMED=already_normed,
+        DTYPE_MODE=dtype_mode,
+        num_warps=4,
+    )
+    return mixed_out, (inj_out if has_inj else None)

@@ -104,6 +104,7 @@ try:
         triton_hc_apply,
         triton_hc_apply_and_rmsnorm,
         triton_hc_mix_mean,
+        triton_hc_norm_read_fused,
         triton_hc_rmsnorm,
         triton_hc_silu_inj,
         triton_router_softmax_topk,
@@ -526,8 +527,8 @@ class FourStreamGatedResidual:
                 (self._down_inj_wt.t().contiguous() if self._down_inj_wt is not None else None) if is_cu else None
             )
 
-    def read(self, hyper: Any) -> tuple[Any, Any | None]:
-        """Compute `(mixed [S, H], inject [S, 4] | None)` from `hyper [S, 4, H]`."""
+    def read_reference(self, hyper: Any) -> tuple[Any, Any | None]:
+        """Exact unfused reference for `read()` (`[S, 4, H] -> (mixed [S, H], inject [S, 4] | None)`)."""
         if self.backend == "mlx":
             if self._down_inj_wt is not None:
                 return _mlx_hc_read_inj(hyper, self.hc_norm_w, self._down_inj_wt, self.up_wt, self._eps_mlx)
@@ -536,46 +537,6 @@ class FourStreamGatedResidual:
 
         s_len = int(hyper.shape[0])
         c, h = self.num_streams, self.hidden_dim
-        if HAS_FUSED_TRITON and hyper.is_cuda and c <= 8 and h <= 4096:
-            norm = triton_hc_rmsnorm(hyper, self.hc_norm_w, self.eps)
-            norm_flat = norm.reshape(s_len, c * h)
-            use_bi = 1 <= s_len <= 16
-            if self._down_inj_wt is not None:
-                di = (
-                    triton_batch_invariant_linear(norm_flat, self._down_inj_nk)
-                    if (use_bi and self._down_inj_nk is not None)
-                    else (norm_flat @ self._down_inj_wt)
-                )
-                low, inj = triton_hc_silu_inj(di, c)
-                mix_flat = (
-                    triton_batch_invariant_linear(low, self.up_nk)
-                    if (use_bi and self.up_nk is not None)
-                    else (low @ self.up_wt)
-                )
-                mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
-                return mixed, inj
-            d_out = (
-                triton_batch_invariant_linear(norm_flat, self.down_nk)
-                if (use_bi and self.down_nk is not None)
-                else (norm_flat @ self.down_wt)
-            )
-            low = F.silu(d_out.to(torch.float32)).to(hyper.dtype)
-            mix_flat = (
-                triton_batch_invariant_linear(low, self.up_nk)
-                if (use_bi and self.up_nk is not None)
-                else (low @ self.up_wt)
-            )
-            mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
-            if self.inj_wt is None:
-                return mixed, None
-            i_out = (
-                triton_batch_invariant_linear(norm_flat, self.inj_nk)
-                if (use_bi and self.inj_nk is not None)
-                else (norm_flat @ self.inj_wt)
-            )
-            inj = (2.0 * torch.sigmoid(i_out.to(torch.float32))).to(hyper.dtype)
-            return mixed, inj
-
         hf = hyper.to(torch.float32)
         r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         norm = (hf * r).to(hyper.dtype) * self.hc_norm_w.unsqueeze(0)
@@ -595,12 +556,55 @@ class FourStreamGatedResidual:
         inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
         return mixed, inj
 
+    def read(self, hyper: Any) -> tuple[Any, Any | None]:
+        """Compute `(mixed [S, H], inject [S, 4] | None)` from `hyper [S, 4, H]`."""
+        if self.backend == "mlx":
+            return self.read_reference(hyper)
+
+        s_len = int(hyper.shape[0])
+        c, h = self.num_streams, self.hidden_dim
+        if HAS_FUSED_TRITON and hyper.is_cuda and c <= 8 and h <= 4096:
+            if 1 <= s_len <= 16 and self.up_nk is not None:
+                if self._down_inj_wt is not None and self._down_inj_nk is not None:
+                    return triton_hc_norm_read_fused(
+                        hyper, self.hc_norm_w, self._down_inj_nk, self.up_nk, self.eps, has_inj=True
+                    )
+                if self.inj_wt is None and self.down_nk is not None:
+                    return triton_hc_norm_read_fused(
+                        hyper, self.hc_norm_w, self.down_nk, self.up_nk, self.eps, has_inj=False
+                    )
+            norm = triton_hc_rmsnorm(hyper, self.hc_norm_w, self.eps)
+            return self.read_from_normed(norm)
+
+        return self.read_reference(hyper)
+
     def read_from_normed(self, norm: Any) -> tuple[Any, Any | None]:
         """Finish `FourStreamGatedResidual.read` from pre-normalized `norm [S, C, H]` (`mHC` fusion target)."""
         s_len = int(norm.shape[0])
         c, h = self.num_streams, self.hidden_dim
         norm_flat = norm.reshape(s_len, c * h)
         if HAS_FUSED_TRITON and norm.is_cuda and c <= 8 and h <= 4096:
+            if 1 <= s_len <= 16 and self.up_nk is not None:
+                if self._down_inj_wt is not None and self._down_inj_nk is not None:
+                    return triton_hc_norm_read_fused(
+                        norm,
+                        self.hc_norm_w,
+                        self._down_inj_nk,
+                        self.up_nk,
+                        self.eps,
+                        has_inj=True,
+                        already_normed=True,
+                    )
+                if self.inj_wt is None and self.down_nk is not None:
+                    return triton_hc_norm_read_fused(
+                        norm,
+                        self.hc_norm_w,
+                        self.down_nk,
+                        self.up_nk,
+                        self.eps,
+                        has_inj=False,
+                        already_normed=True,
+                    )
             use_bi = 1 <= s_len <= 16
             if self._down_inj_wt is not None:
                 di = (

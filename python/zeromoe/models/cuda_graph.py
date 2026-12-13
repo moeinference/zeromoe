@@ -119,11 +119,12 @@ class CUDAGraphDecodeMixin:
         dt = preferred_torch_dtype(self.device)
         in_h = torch.zeros((m_tok, self.hidden_dim), device=self.device, dtype=dt)
 
-        # ExpertFlow l -> l+1 zero-training lookahead prefetch (`draft_kind == 0` = full verify only;
-        # `draft_kind in {1 (RSS), 2 (BitPlane-Hi)}` runs 100% in HBM with zero PCIe traffic!).
+        # ExpertFlow l -> l+1 zero-training lookahead prefetch (`base_draft_kind == 0` = full verify only;
+        # `base_draft_kind in {1 (RSS), 2 (BitPlane-Hi)}` runs 100% in HBM with zero PCIe traffic; bit 2 = QSA sparse).
+        base_draft_kind = int(draft_kind) & 3
         use_pingpong_pf = (
             1 <= m_tok <= 12
-            and (draft_kind == 0)
+            and (base_draft_kind == 0)
             and bool(self.blocks)
             and any(bool(getattr(b.moe, "use_cuda_uva_for_warm", False)) for b in self.blocks)
         )
@@ -182,7 +183,7 @@ class CUDAGraphDecodeMixin:
         )
 
         tree_bufs: dict[str, Any] | None = None
-        if is_spec and (draft_kind == 0) and m_tok >= 2:
+        if is_spec and (base_draft_kind == 0) and m_tok >= 2:
             # Single contiguous packed GPU buffer `[7 * m_tok]` + pinned CPU staging for 1-shot async H2D copy!
             packed_dev = torch.zeros((7 * m_tok,), device=self.device, dtype=torch.int32)
             t_parent = packed_dev[0:m_tok]
@@ -467,7 +468,7 @@ class CUDAGraphDecodeMixin:
         m_tok = len(ids_list)
         cur_seq = self.seq_len()  # type: ignore[attr-defined]
         qsa_b = int(getattr(self, "_cg_qsa_budget", 0) or 0)
-        eff_max_seq = min(self._cg_max_seq_len, qsa_b) if qsa_b > 0 else self._cg_max_seq_len
+        eff_max_seq = self._cg_max_seq_len
         if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= eff_max_seq):
             return None
         if any(bool(getattr(b, "skip_moe_in_draft", False)) for b in self.blocks):
@@ -481,8 +482,8 @@ class CUDAGraphDecodeMixin:
             and self.blocks[0].moe.cuda_bank is not None
             and self.blocks[0].moe.cuda_bank.skip_lo_plane
         )
-        draft_kind = 1 if is_rss else (2 if is_bp_hi else 0)
-        if is_spec and draft_kind == 0 and m_tok > 1:
+        base_draft_kind = 1 if is_rss else (2 if is_bp_hi else 0)
+        if is_spec and base_draft_kind == 0 and m_tok > 1:
             m_bucket = next(
                 (b for b in (2, 3, 4, 5, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
                 m_tok,
@@ -491,6 +492,8 @@ class CUDAGraphDecodeMixin:
                 m_bucket = m_tok
         else:
             m_bucket = m_tok
+        is_qsa_sparse = qsa_b > 0 and (cur_seq + m_bucket) > qsa_b
+        draft_kind = base_draft_kind | (4 if is_qsa_sparse else 0)
         key = (m_bucket, is_spec, draft_kind)
         entry = self._cg_graphs.get(key)
         if entry is None:
@@ -536,6 +539,8 @@ class CUDAGraphDecodeMixin:
                 blk.mixer._pos += m_bucket
             elif hasattr(blk.mixer, "_kv_len"):
                 blk.mixer._kv_len += m_bucket
+                if hasattr(blk.mixer, "_pooled_blocks_valid") and hasattr(blk.mixer, "block_size"):
+                    blk.mixer._pooled_blocks_valid = blk.mixer._kv_len // blk.mixer.block_size
         out_l_slice = out_logits[:m_tok] if m_bucket != m_tok else out_logits
         out_h_slice = out_hidden[:m_tok] if m_bucket != m_tok else out_hidden
         cap_map = getattr(self, "_cg_dflash_caps", None)
