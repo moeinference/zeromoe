@@ -82,6 +82,7 @@ class ZeroMoEDraftConfig:
     num_experts: int = 256
     target_top_k: int = 8
     fr_vocab_size: int = 49152
+    per_tap_norm: bool = False
 
     @classmethod
     def for_target_model(
@@ -90,10 +91,10 @@ class ZeroMoEDraftConfig:
         *,
         block_size: int = 12,
         n_taps: int = 6,
-        d_model: int = 1536,
-        d_ff: int = 4096,
-        n_layers: int = 4,
-        n_q_heads: int = 12,
+        d_model: int = 2048,
+        d_ff: int = 6144,
+        n_layers: int = 5,
+        n_q_heads: int = 16,
         n_kv_heads: int = 4,
         weaver_dim: int = 768,
         weaver_ff: int = 2048,
@@ -102,7 +103,8 @@ class ZeroMoEDraftConfig:
         router_rank: int = 192,
         top_c: int = 128,
         max_ctx: int = 4096,
-        fr_vocab_size: int = 49152,
+        fr_vocab_size: int = 0,
+        per_tap_norm: bool = True,
     ) -> ZeroMoEDraftConfig:
         num_l = len(model.blocks)
         h_emb = int(model.hidden_dim)
@@ -118,8 +120,10 @@ class ZeroMoEDraftConfig:
         hd = d_model // n_q_heads
         if hd * n_q_heads != d_model or (hd % 2) != 0:
             raise ValueError(f"d_model={d_model} must be divisible by n_q_heads={n_q_heads} with even head_dim")
+        eff_fr = int(model.vocab_size) if int(fr_vocab_size) <= 0 else min(int(fr_vocab_size), int(model.vocab_size))
+        use_ptn = bool(per_tap_norm)
         return cls(
-            version=1,
+            version=2 if use_ptn else 1,
             block_size=int(block_size),
             target_layer_ids=default_target_layer_ids(num_l, n_taps=n_taps),
             target_hidden_size=h_tap,
@@ -141,7 +145,8 @@ class ZeroMoEDraftConfig:
             num_target_layers=num_l,
             num_experts=num_e,
             target_top_k=top_k,
-            fr_vocab_size=min(int(fr_vocab_size), int(model.vocab_size)),
+            fr_vocab_size=eff_fr,
+            per_tap_norm=use_ptn,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -348,6 +353,11 @@ if HAS_TORCH:
             super().__init__()
             self.cfg = cfg
             n_taps = len(cfg.target_layer_ids)
+            self.tap_norms: nn.ModuleList | None = (
+                nn.ModuleList([_TorchRMSNorm(cfg.target_hidden_size, cfg.rms_norm_eps) for _ in range(n_taps)])
+                if cfg.per_tap_norm
+                else None
+            )
             self.ctx_proj = nn.Linear(n_taps * cfg.target_hidden_size, cfg.d_model, bias=False)
             self.ctx_norm = _TorchRMSNorm(cfg.d_model, cfg.rms_norm_eps)
             self.in_emb_proj = nn.Linear(cfg.target_emb_dim, cfg.d_model, bias=False)
@@ -405,6 +415,12 @@ if HAS_TORCH:
             b_sz = self.cfg.block_size
             device = tapped_ctx.device
 
+            if self.tap_norms is not None:
+                h_t = self.cfg.target_hidden_size
+                tapped_ctx = torch.cat(
+                    [tn(tapped_ctx[..., i * h_t : (i + 1) * h_t]) for i, tn in enumerate(self.tap_norms)],
+                    dim=-1,
+                )
             ctx_h = self.ctx_norm(self.ctx_proj(tapped_ctx))
             pos_c = torch.arange(t_ctx, device=device, dtype=torch.int64).unsqueeze(0).expand(bsz, t_ctx)
             cos_c, sin_c = self.rope_tables(pos_c)
@@ -699,6 +715,14 @@ class ZeroMoEDraftRunner:
             else:
                 raise
 
+        self.tap_norms: list[RMSNorm] | None = (
+            [
+                _norm_from_raw(raw, f"tap_norms.{i}", self.cfg.rms_norm_eps, backend=self.backend, device=self.device)
+                for i in range(len(self.cfg.target_layer_ids))
+            ]
+            if self.cfg.per_tap_norm
+            else None
+        )
         self.ctx_proj = _linear_from_raw(raw, "ctx_proj", backend=self.backend, device=self.device)
         self.ctx_norm = _norm_from_raw(raw, "ctx_norm", self.cfg.rms_norm_eps, backend=self.backend, device=self.device)
         self.in_emb_proj = _linear_from_raw(raw, "in_emb_proj", backend=self.backend, device=self.device)
@@ -800,7 +824,10 @@ class ZeroMoEDraftRunner:
 
     def _project_captured(self, captured_layers: list[Any], n_valid: int | None = None) -> Any:
         n_v = int(captured_layers[0].shape[0]) if n_valid is None else int(n_valid)
-        flat = [t[:n_v].reshape(n_v, -1) for t in captured_layers]
+        if self.tap_norms is not None:
+            flat = [tn(t[:n_v].reshape(n_v, -1)) for tn, t in zip(self.tap_norms, captured_layers, strict=True)]
+        else:
+            flat = [t[:n_v].reshape(n_v, -1) for t in captured_layers]
         cat = mx.concatenate(flat, axis=-1) if self.backend == "mlx" else torch.cat(flat, dim=-1)
         return self.ctx_norm(self.ctx_proj(cat))
 

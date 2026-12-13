@@ -73,27 +73,38 @@ def run_supervisor() -> int:
 
     repo_root = Path(os.environ.get("ZEROMOE_REPO_DIR", "/content/zeromoe"))
     slab_dir = Path(os.environ.get("ZEROMOE_SLAB_DIR", "/content/zmoe_cache/models/qwen4-35b-a3b.zmoe"))
-    ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_qwen4_ckpt"))
+    ckpt_dir = Path(os.environ.get("ZEROMOE_CKPT_DIR", "/content/zmoe_draft_qwen4_v2_ckpt"))
     prebuilt_repo = os.environ.get("ZEROMOE_TEACHER_REPO", "moeinference/Qwen4-35B-A3B-zmoe")
-    hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen4-35B-ckpt")
+    hf_ckpt_repo = os.environ.get("ZEROMOE_HF_CKPT_REPO", "moeinference/ZeroMoE-Draft-Qwen4-35B-v2-ckpt")
     hf_final_repo = os.environ.get("ZEROMOE_HF_FINAL_REPO", "moeinference/ZeroMoE-Draft-Qwen4-35B-A3B")
+    corpus_jsonl = os.environ.get("ZEROMOE_CORPUS_JSONL", "")
+    hf_corpus_repo = os.environ.get("ZEROMOE_HF_CORPUS_REPO", "moeinference/qwen4-35b-onpolicy-corpus")
+    stage = os.environ.get("ZEROMOE_STAGE", "trunk")
+    kill_after_min = float(os.environ.get("ZEROMOE_KILL_AFTER_MIN", "45.0"))
+    min_kill_raw_tpv = float(os.environ.get("ZEROMOE_MIN_KILL_RAW_TPV", "2.5"))
     max_hours = float(os.environ.get("ZEROMOE_MAX_HOURS", "9.0"))
     max_steps = int(os.environ.get("ZEROMOE_MAX_STEPS", "28000"))
-    warmup_steps = int(os.environ.get("ZEROMOE_WARMUP_STEPS", "400"))
+    warmup_steps = int(os.environ.get("ZEROMOE_WARMUP_STEPS", "300"))
+    lr = os.environ.get("ZEROMOE_LR", "3e-4")
     ckpt_every_sec = int(os.environ.get("ZEROMOE_CKPT_EVERY_SEC", "900"))
-    eval_every_sec = int(os.environ.get("ZEROMOE_EVAL_EVERY_SEC", "1800"))
+    eval_every_sec = int(os.environ.get("ZEROMOE_EVAL_EVERY_SEC", "900"))
     seq_len = int(os.environ.get("ZEROMOE_SEQ_LEN", "2048"))
-    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "4"))
-    grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "1"))
-    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "224"))
-    student_passes = int(os.environ.get("ZEROMOE_STUDENT_PASSES", "4"))
-    on_policy_every = int(os.environ.get("ZEROMOE_ON_POLICY_EVERY", "48"))
+    micro_batch = int(os.environ.get("ZEROMOE_MICRO_BATCH", "2"))
+    grad_accum = int(os.environ.get("ZEROMOE_GRAD_ACCUM", "4"))
+    anchors_per_seq = int(os.environ.get("ZEROMOE_ANCHORS_PER_SEQ", "192"))
+    student_passes = int(os.environ.get("ZEROMOE_STUDENT_PASSES", "1"))
+    on_policy_every = int(os.environ.get("ZEROMOE_ON_POLICY_EVERY", "0"))
     on_policy_gen_tokens = int(os.environ.get("ZEROMOE_ON_POLICY_GEN_TOKENS", "128"))
+    d_model = int(os.environ.get("ZEROMOE_D_MODEL", "2048"))
+    d_ff = int(os.environ.get("ZEROMOE_D_FF", "6144"))
+    n_layers = int(os.environ.get("ZEROMOE_N_LAYERS", "5"))
+    n_q_heads = int(os.environ.get("ZEROMOE_N_Q_HEADS", "16"))
+    fr_vocab_size = int(os.environ.get("ZEROMOE_FR_VOCAB_SIZE", "0"))
     max_restarts = int(os.environ.get("ZEROMOE_MAX_RESTARTS", "5"))
 
     _emit(
-        f"[H100-Supervisor] Starting ZeroMoE-Draft H100 pipeline | GPU: {_gpu_summary()} | "
-        f"Disk Free: {_disk_free_gb()} GiB"
+        f"[H100-Supervisor] Starting ZeroMoE-Draft v2 ({stage}) | GPU: {_gpu_summary()} | "
+        f"Disk Free: {_disk_free_gb()} GiB | KillGate={kill_after_min:.0f}m @ raw_tpv>={min_kill_raw_tpv:.2f}"
     )
     ensure_teacher_slab(slab_dir, prebuilt_repo)
 
@@ -116,6 +127,12 @@ def run_supervisor() -> int:
             hf_final_repo,
             "--teacher-profile",
             os.environ.get("ZEROMOE_TEACHER_PROFILE", "L"),
+            "--stage",
+            stage,
+            "--kill-after-min",
+            f"{kill_after_min:.2f}",
+            "--min-kill-raw-tpv",
+            f"{min_kill_raw_tpv:.3f}",
             "--resume",
             "--max-hours",
             f"{rem_hours:.4f}",
@@ -123,6 +140,8 @@ def run_supervisor() -> int:
             str(max_steps),
             "--warmup-steps",
             str(warmup_steps),
+            "--lr",
+            str(lr),
             "--seq-len",
             str(seq_len),
             "--micro-batch",
@@ -137,11 +156,26 @@ def run_supervisor() -> int:
             str(on_policy_every),
             "--on-policy-gen-tokens",
             str(on_policy_gen_tokens),
+            "--d-model",
+            str(d_model),
+            "--d-ff",
+            str(d_ff),
+            "--n-layers",
+            str(n_layers),
+            "--n-q-heads",
+            str(n_q_heads),
+            "--fr-vocab-size",
+            str(fr_vocab_size),
+            "--per-tap-norm",
             "--ckpt-every-sec",
             str(ckpt_every_sec),
             "--eval-every-sec",
             str(eval_every_sec),
         ]
+        if corpus_jsonl:
+            cmd.extend(["--corpus-jsonl", corpus_jsonl])
+        if hf_corpus_repo:
+            cmd.extend(["--hf-corpus-repo", hf_corpus_repo])
         if os.environ.get("ZEROMOE_SKIP_FINAL_EVAL") == "1":
             cmd.append("--skip-final-eval")
         if os.environ.get("ZEROMOE_CKPT_EVERY_STEPS"):

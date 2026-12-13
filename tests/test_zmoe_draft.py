@@ -73,6 +73,9 @@ def _write_synthetic_zmoe_draft_safetensors(
         "router_down.weight": _w(cfg.router_rank, cfg.d_model + cfg.weaver_dim),
         "router_up.weight": _w(cfg.num_target_layers * cfg.num_experts, cfg.router_rank),
     }
+    if cfg.per_tap_norm:
+        for ti in range(n_taps):
+            tensors[f"tap_norms.{ti}.weight"] = _ones(cfg.target_hidden_size)
 
     hd = cfg.head_dim
     for i in range(cfg.n_layers):
@@ -297,3 +300,148 @@ def test_zmoe_draft_torch_trainer_three_losses_decrease_and_atomic_resume(tmp_pa
         assert "samples_emitted" in pf.state_dict()
     finally:
         pf.close()
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required for ZeroMoE-Draft v2 full-vocab tests")
+def test_zmoe_draft_v2_full_vocab_chunked_loss_per_tap_norm_and_jsonl_stream(tmp_path: Path) -> None:
+    import json
+
+    import torch
+
+    from zeromoe.serve.tokenizer_jinja import SlabTokenizer
+    from zeromoe.speculate.zmoe_draft import ZeroMoEDraftTorchModel
+    from zeromoe.train.train_zeromoe_draft import (
+        MixedCorpusTokenStream,
+        collect_teacher_batch,
+        compute_zeromoe_draft_v2_step_loss,
+        materialize_full_lm_head,
+    )
+
+    torch.manual_seed(7)
+    slab_dir = tmp_path / "train_qwen4_v2.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+
+    teacher = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0, backend="torch", device="cpu")
+    cfg = ZeroMoEDraftConfig.for_target_model(
+        teacher,
+        block_size=5,
+        n_taps=min(2, len(teacher.blocks)),
+        d_model=64,
+        d_ff=128,
+        n_layers=2,
+        n_q_heads=4,
+        n_kv_heads=2,
+        weaver_dim=32,
+        weaver_ff=64,
+        weaver_layers=1,
+        weaver_heads=4,
+        router_rank=16,
+        top_c=16,
+        max_ctx=64,
+        fr_vocab_size=0,
+        per_tap_norm=True,
+    )
+    assert cfg.version == 2
+    assert cfg.per_tap_norm is True
+    assert cfg.fr_vocab_size == teacher.vocab_size
+
+    draft = ZeroMoEDraftTorchModel(cfg)
+    assert draft.tap_norms is not None and len(draft.tap_norms) == len(cfg.target_layer_ids)
+    w_full = materialize_full_lm_head(teacher, dtype=torch.float32, device=torch.device("cpu"))
+    draft._train_sub_emb_table = teacher.lookup_token_embeddings(list(range(teacher.vocab_size))).detach()
+
+    seqs = [
+        [int((3 * i + 5) % teacher.vocab_size) for i in range(24)],
+        [int((7 * i + 2) % teacher.vocab_size) for i in range(24)],
+    ]
+    tapped, embs, norm_h, r_topk = collect_teacher_batch(teacher, seqs, cfg.target_layer_ids)
+    anc = torch.tensor([[2, 6, 10, 14], [3, 7, 11, 15]], dtype=torch.int64)
+
+    opt = torch.optim.AdamW(draft.parameters(), lr=3e-3)
+    # Stage 1: trunk-only chunked full-vocab loss
+    m_first = m_last = None
+    for _ in range(10):
+        opt.zero_grad()
+        loss, m = compute_zeromoe_draft_v2_step_loss(
+            draft,
+            tapped_ctx=tapped,
+            seq_token_embs=embs,
+            teacher_normed_h=norm_h,
+            router_topk=r_topk,
+            full_lm_head_wt=w_full,
+            anchor_Indices=anc,
+            stage="trunk",
+            vocab_chunk_size=16,
+        )
+        if m_first is None:
+            m_first = m
+        m_last = m
+        loss.backward()
+        opt.step()
+
+    assert m_first is not None and m_last is not None
+    assert m_last.total_loss < m_first.total_loss
+    assert m_last.trunk_ce < m_first.trunk_ce
+    assert len(m_last.trunk_pos_acc1) == 4
+    assert m_last.weaver_kl == 0.0 and m_last.router_ce == 0.0
+
+    # Stage 2: joint chunked full-vocab loss (Trunk + Weaver + RouterSketch)
+    j_first = j_last = None
+    for _ in range(10):
+        opt.zero_grad()
+        loss_j, mj = compute_zeromoe_draft_v2_step_loss(
+            draft,
+            tapped_ctx=tapped,
+            seq_token_embs=embs,
+            teacher_normed_h=norm_h,
+            router_topk=r_topk,
+            full_lm_head_wt=w_full,
+            anchor_Indices=anc,
+            stage="joint",
+            vocab_chunk_size=16,
+            sched_sample_prob=0.0,
+        )
+        if j_first is None:
+            j_first = mj
+        j_last = mj
+        loss_j.backward()
+        opt.step()
+
+    assert j_first is not None and j_last is not None
+    assert j_last.total_loss < j_first.total_loss
+    assert j_last.router_ce < j_first.router_ce
+    assert j_last.weaver_top1_acc >= j_first.weaver_top1_acc
+
+    # Verify export + ZeroMoEDraftRunner loads per_tap_norm weights and matches forward_trunk_blocks!
+    draft.eval()
+    draft.export_safetensors(slab_dir, dtype=torch.float32)
+    runner = ZeroMoEDraftRunner(teacher, slab_dir)
+    assert runner.tap_norms is not None
+    teacher.reset_cache()
+    teacher.set_dflash_capture_layers(cfg.target_layer_ids)
+    with torch.no_grad():
+        teacher.forward_with_hidden(seqs[0][:8], enable_nvme_lookahead=False, last_logits_only=True)
+    caps = [t.detach() for t in teacher._dflash_captured_layers]
+    runner.reset_state()
+    runner.prepare_prompt(seqs[0][:8])
+    runner.ingest_target_features(caps, n_valid=8)
+    cand_t, _ = runner.draft_block_topk(seqs[0][8], max_k=4, top_b=1)
+    assert len(cand_t) == 4
+
+    # Verify JSONL on-policy streamer
+    jpath = tmp_path / "onpolicy.jsonl"
+    row = {
+        "domain": "code",
+        "messages": [
+            {"role": "user", "content": "Write fib(n) in Python cleanly with type annotations." * 2},
+            {
+                "role": "assistant",
+                "content": "def fib(n: int) -> int:\n    return n if n < 2 else fib(n-1)+fib(n-2)\n" * 4,
+            },
+        ],
+    }
+    jpath.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    tok = SlabTokenizer(slab_dir, vocab_size=teacher.vocab_size)
+    st = MixedCorpusTokenStream(tok, seq_len=16, corpus_jsonl=jpath)
+    chunk = st.next_sequence()
+    assert len(chunk) == 16

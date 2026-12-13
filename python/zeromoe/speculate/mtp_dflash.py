@@ -208,7 +208,8 @@ class NativeMTPRunner:
             else:
                 self.fc_lin = TorchDenseLinear(mw.fc_w, device=model.device)
 
-        self._cg_mtp_entry: tuple[Any, Any, Any, Any, Any, Any] | None = None
+        self._cg_mtp_entries: dict[int, tuple[Any, Any, Any, Any, Any, Any]] = {}
+        self._cg_mtp_pool_id: int = 0
         if self.mtp_block is not None:
             self.model.attach_mtp_observer(self)
 
@@ -226,31 +227,69 @@ class NativeMTPRunner:
             self.mtp_block.mixer.import_state(state)
 
     def prepare_prompt(self, prompt_tokens: list[int]) -> None:
+        prev_ids = self.fr_head._active_ids_np
         self.fr_head.refresh_with_prompt(prompt_tokens)
-        self._cg_mtp_entry = None
+        if not np.array_equal(prev_ids, self.fr_head._active_ids_np):
+            self._cg_mtp_entries.clear()
 
-    def _capture_mtp_cuda_graph(self) -> tuple[Any, Any, Any, Any, Any, Any]:
-        assert HAS_TORCH and self.mtp_block is not None and self.final_norm is not None
-        assert self.norm_h is not None and self.fc_lin is not None
+    def _can_use_mtp_cuda_graph(self, max_k: int) -> bool:
+        if (
+            self.mtp_block is None
+            or self.model.backend != "torch"
+            or not HAS_TORCH
+            or not getattr(self.model, "_cg_enabled", False)
+        ):
+            return False
+        cap = int(getattr(self.mtp_block.mixer, "_static_kv_cap", 0) or 0)
+        if cap <= 0:
+            return False
+        qsa_b = int(getattr(self.mtp_block.mixer, "sparse_budget", 0) or 0)
+        eff_cap = min(cap, qsa_b) if qsa_b > 0 else cap
+        cur_pool_id = id(getattr(self.model, "_cg_pool", None))
+        if cur_pool_id != self._cg_mtp_pool_id:
+            self._cg_mtp_entries.clear()
+            self._cg_mtp_pool_id = cur_pool_id
+        return (self.mtp_block.mixer.seq_len() + int(max_k)) <= eff_cap
+
+    def _capture_mtp_cuda_graph(self, top_b: int = 1) -> tuple[Any, Any, Any, Any, Any, Any]:
+        assert HAS_TORCH and self.mtp_block is not None
         dev = self.model.device
         dt = self.model._torch_dtype
+        b_use = max(1, int(top_b))
         saved_kv = self.mtp_block.mixer.export_state(cursor_only=True)
-        in_h = torch.zeros((1, self.model.hidden_dim), device=dev, dtype=dt)
+        in_h_dim = self.num_streams * self.model.hidden_dim if self.kind == "qwen38_4stream" else self.model.hidden_dim
+        in_h = torch.zeros((1, in_h_dim), device=dev, dtype=dt)
         in_emb = torch.zeros((1, self.model.hidden_dim), device=dev, dtype=dt)
 
         def _mtp_body() -> tuple[Any, Any, Any]:
             en = self.norm_emb(in_emb)
-            hn = self.norm_h(in_h)
-            cat = torch.cat([en, hn], dim=-1) if self.kind == "qwen3_next" else torch.cat([hn, en], dim=-1)
-            x_in = self.fc_lin(cat)
-            h_mid = self.mtp_block.forward_mixer_stage(x_in)
-            h_blk = self.mtp_block.forward_moe_stage(h_mid)
-            normed_out = self.final_norm(h_blk)
+            if self.kind == "qwen38_4stream":
+                assert self.norm_h_4s is not None and self.fc_hid_lin is not None and self.fc_emb_lin is not None
+                assert self.final_gr is not None
+                c, h = self.num_streams, self.model.hidden_dim
+                streams = in_h.reshape(1, c, h)
+                sf = streams.to(torch.float32)
+                r = torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                hn = ((sf * r).to(streams.dtype) * self.norm_h_4s.unsqueeze(0)).reshape(c, h)
+                x_in = self.fc_hid_lin(hn).reshape(1, c, h) + self.fc_emb_lin(en).unsqueeze(1)
+                h_mid = self.mtp_block.forward_mixer_stage(x_in)
+                h_blk = self.mtp_block.forward_moe_stage(h_mid)
+                normed_out, _ = self.final_gr.read(h_blk)
+                next_state = h_blk.reshape(1, c * h)
+            else:
+                assert self.norm_h is not None and self.fc_lin is not None and self.final_norm is not None
+                hn = self.norm_h(in_h)
+                cat = torch.cat([en, hn], dim=-1) if self.kind == "qwen3_next" else torch.cat([hn, en], dim=-1)
+                x_in = self.fc_lin(cat)
+                h_mid = self.mtp_block.forward_mixer_stage(x_in)
+                h_blk = self.mtp_block.forward_moe_stage(h_mid)
+                normed_out = self.final_norm(h_blk)
+                next_state = normed_out
             logits = self.model.project_logits(normed_out, subset_wt=self.fr_head._subset_wt, already_normed=True)[0]
             lf = logits.to(torch.float32)
             probs = torch.softmax(lf, dim=-1)
-            top_p, max_idx = torch.max(probs, dim=-1)
-            return normed_out, max_idx, top_p
+            top_p, top_idx = torch.topk(probs, k=min(b_use, int(probs.shape[-1])), dim=-1)
+            return next_state, top_idx, top_p
 
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(dev))
@@ -266,7 +305,7 @@ class NativeMTPRunner:
             out_state, out_idx, out_prob = _mtp_body()
         self.mtp_block.mixer.import_state(saved_kv)
         entry = (g, in_h, in_emb, out_state, out_idx, out_prob)
-        self._cg_mtp_entry = entry
+        self._cg_mtp_entries[b_use] = entry
         return entry
 
     def _build_mtp_input(self, hidden_2d: Any, token_ids: list[int]) -> Any:
@@ -315,19 +354,12 @@ class NativeMTPRunner:
         tok = int(cur_token)
 
         if self.mtp_block is not None:
-            use_cg = (
-                self.model.backend == "torch"
-                and HAS_TORCH
-                and getattr(self.model, "_cg_enabled", False)
-                and self.kind != "qwen38_4stream"
-                and getattr(self.mtp_block.mixer, "_static_kv_cap", 0) > 0
-                and (self.mtp_block.mixer.seq_len() + max_k) <= getattr(self.mtp_block.mixer, "_static_kv_cap", 0)
-            )
+            use_cg = self._can_use_mtp_cuda_graph(max_k)
             self.mtp_block.mixer.begin_speculative()
             steps_run = 0
             try:
                 if use_cg:
-                    entry = self._cg_mtp_entry or self._capture_mtp_cuda_graph()
+                    entry = self._cg_mtp_entries.get(1) or self._capture_mtp_cuda_graph(top_b=1)
                     g, in_h, in_emb, out_state, out_idx, out_prob = entry
                     for depth in range(max_k):
                         in_h.copy_(h_cur)
@@ -335,8 +367,8 @@ class NativeMTPRunner:
                         g.replay()
                         self.mtp_block.mixer._kv_len += 1
                         steps_run += 1
-                        sub_i = int(out_idx.item())
-                        prob = float(out_prob.item())
+                        sub_i = int(out_idx[0].item())
+                        prob = float(out_prob[0].item())
                         pred_tok = int(self.fr_head._active_ids_np[sub_i])
                         if not self.gate.accepts(prob, depth):
                             break
@@ -399,31 +431,52 @@ class NativeMTPRunner:
         tok = int(cur_token)
 
         if self.mtp_block is not None:
+            use_cg = self._can_use_mtp_cuda_graph(max_k)
+            b_use = max(1, int(top_b))
             self.mtp_block.mixer.begin_speculative()
             steps_run = 0
             try:
-                for depth in range(max_k):
-                    x_in = self._build_mtp_input(h_cur, [tok])
-                    steps_run += 1
-                    h_mid = self.mtp_block.forward_mixer_stage(x_in)
-                    h_blk = self.mtp_block.forward_moe_stage(h_mid)
-                    if self.kind == "qwen38_4stream":
-                        assert self.final_gr is not None
-                        normed_out, _ = self.final_gr.read(h_blk)
-                        next_state = h_blk.reshape(1, self.num_streams * self.model.hidden_dim)
-                    else:
-                        assert self.final_norm is not None
-                        normed_out = self.final_norm(h_blk)
-                        next_state = normed_out
-                    toks_b, probs_b = self.fr_head.predict_topk_and_probs(
-                        normed_out[0], top_b=top_b, already_normed=True
-                    )
-                    cand_toks.append(toks_b)
-                    cand_probs.append(probs_b)
-                    if not self.gate.accepts(probs_b[0], depth):
-                        break
-                    h_cur = next_state
-                    tok = toks_b[0]
+                if use_cg:
+                    entry = self._cg_mtp_entries.get(b_use) or self._capture_mtp_cuda_graph(top_b=b_use)
+                    g, in_h, in_emb, out_state, out_idx, out_prob = entry
+                    for depth in range(max_k):
+                        in_h.copy_(h_cur)
+                        in_emb.copy_(self.model.lookup_token_embeddings([tok]))
+                        g.replay()
+                        self.mtp_block.mixer._kv_len += 1
+                        steps_run += 1
+                        idxs_cpu = out_idx.detach().cpu().tolist()
+                        probs_b = [float(p) for p in out_prob.detach().cpu().tolist()]
+                        toks_b = [int(self.fr_head._active_ids_np[int(si)]) for si in idxs_cpu]
+                        cand_toks.append(toks_b)
+                        cand_probs.append(probs_b)
+                        if not self.gate.accepts(probs_b[0], depth):
+                            break
+                        h_cur = out_state
+                        tok = toks_b[0]
+                else:
+                    for depth in range(max_k):
+                        x_in = self._build_mtp_input(h_cur, [tok])
+                        steps_run += 1
+                        h_mid = self.mtp_block.forward_mixer_stage(x_in)
+                        h_blk = self.mtp_block.forward_moe_stage(h_mid)
+                        if self.kind == "qwen38_4stream":
+                            assert self.final_gr is not None
+                            normed_out, _ = self.final_gr.read(h_blk)
+                            next_state = h_blk.reshape(1, self.num_streams * self.model.hidden_dim)
+                        else:
+                            assert self.final_norm is not None
+                            normed_out = self.final_norm(h_blk)
+                            next_state = normed_out
+                        toks_b, probs_b = self.fr_head.predict_topk_and_probs(
+                            normed_out[0], top_b=top_b, already_normed=True
+                        )
+                        cand_toks.append(toks_b)
+                        cand_probs.append(probs_b)
+                        if not self.gate.accepts(probs_b[0], depth):
+                            break
+                        h_cur = next_state
+                        tok = toks_b[0]
             finally:
                 self.mtp_block.mixer.commit_speculative(0, steps_run)
             return cand_toks, cand_probs
