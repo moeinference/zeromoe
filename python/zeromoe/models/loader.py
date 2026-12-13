@@ -196,6 +196,19 @@ def load_hybrid_moe_from_zmoe(
                 eff_warm_slots = max(0, (total_warm_pool - min_arena) // manifest.num_layers)
     defer_warm = not cold_ssd and eff_warm_slots > 0
     auto_nocache = nocache_ssd or cold_ssd or (is_ssd_streaming and platform.system() == "Darwin")
+    eff_gemq_masks: list[list[bool]] | None = None
+    if (
+        not cold_ssd
+        and eff_policy == "auto"
+        and not manifest.hi_only
+        and manifest.gemq_hot_mask is not None
+        and len(manifest.gemq_hot_mask) == manifest.num_layers
+        and 0 < budget_plan.hot_4bit_slots_per_layer < manifest.num_experts
+    ):
+        gemq_tot = sum(sum(1 for v in row if v) for row in manifest.gemq_hot_mask)
+        if 0 < gemq_tot <= budget_plan.hot_4bit_slots_per_layer * manifest.num_layers:
+            eff_gemq_masks = manifest.gemq_hot_mask
+
     pool = TieredExpertPool(
         sdir,
         hot_slots_per_layer=0 if cold_ssd else budget_plan.hot_4bit_slots_per_layer,
@@ -205,7 +218,7 @@ def load_hybrid_moe_from_zmoe(
         defer_warm_load=defer_warm,
         use_direct_arena=use_direct_arena,
         direct_arena_slots=direct_arena_slots,
-        layer_hot_masks=manifest.gemq_hot_mask if (not cold_ssd and manifest.gemq_hot_mask is not None) else None,
+        layer_hot_masks=eff_gemq_masks,
         use_entropy_budgets=not cold_ssd,
     )
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None

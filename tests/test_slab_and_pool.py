@@ -373,3 +373,175 @@ def test_entropy_weighted_layer_budgets_preserve_total_bytes_and_improve_hit_rat
     assert [pool.layer_hot_cap(0), pool.layer_hot_cap(1)] == [2, 6]
     assert [pool.layer_warm_cap(0), pool.layer_warm_cap(1)] == [6, 2]
     assert sum(int(np.sum(pool.tier_map[l_i] >= 0)) for l_i in range(2)) == 8
+
+
+def test_gemq_lp_allocation_strictly_reduces_weighted_mse_at_equal_vram(tmp_path: Path) -> None:
+    import json
+
+    import pytest
+
+    from zeromoe._rs import py_dequant_cold_hi2_g64, py_dequant_int4_g64
+    from zeromoe.checkpoints.calibrate import (
+        calibrate_slab_zipf,
+        compute_slab_expert_quant_err_sq,
+        solve_gemq_bit_allocation,
+    )
+    from zeromoe.checkpoints.manifest import ZMoeManifest
+    from zeromoe.models.registry import HybridMoEModel
+
+    rng = np.random.default_rng(123)
+    slab_dir = tmp_path / "gemq_test.zmoe"
+    num_layers, num_experts, top_k = 2, 8, 2
+    k_dim, n_dim, vocab = 64, 64, 32
+
+    # Give Layer 1 experts 5x larger weight scale (25x larger quantization MSE!) than Layer 0 experts,
+    # while Layer 0 has slightly higher raw traffic on some low-magnitude experts.
+    def _gen():
+        for l_i in range(num_layers):
+            mag = 0.04 if l_i == 0 else 0.22
+            for e_i in range(num_experts):
+                scale_e = mag * (1.0 + 0.35 * (e_i % 3))
+                yield (
+                    l_i,
+                    e_i,
+                    (rng.standard_normal((2 * n_dim, k_dim)) * scale_e).astype(np.float32),
+                    (rng.standard_normal((k_dim, n_dim)) * scale_e).astype(np.float32),
+                )
+
+    dense: dict[str, np.ndarray] = {
+        "embed_tokens.weight": (rng.standard_normal((vocab, k_dim)) * 0.1).astype(np.float16),
+        "norm.weight": np.ones((k_dim,), dtype=np.float16),
+        "lm_head.weight": (rng.standard_normal((vocab, k_dim)) * 0.1).astype(np.float16),
+    }
+    for l_i in range(num_layers):
+        r_bias = np.linspace(-0.5, 1.5, num_experts, dtype=np.float32)
+        dense.update(
+            {
+                f"layers.{l_i}.input_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+                f"layers.{l_i}.post_attention_layernorm.weight": np.ones((k_dim,), dtype=np.float16),
+                f"layers.{l_i}.attn.q_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+                f"layers.{l_i}.attn.k_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+                f"layers.{l_i}.attn.v_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+                f"layers.{l_i}.attn.o_proj.weight": (rng.standard_normal((k_dim, k_dim)) * 0.05).astype(np.float16),
+                f"layers.{l_i}.attn.q_norm.weight": np.ones((16,), dtype=np.float16),
+                f"layers.{l_i}.attn.k_norm.weight": np.ones((16,), dtype=np.float16),
+                f"layers.{l_i}.moe.router.weight": (rng.standard_normal((num_experts, k_dim)) * 0.05).astype(
+                    np.float16
+                ),
+                f"layers.{l_i}.moe.router.score_bias": r_bias,
+            }
+        )
+
+    build_zmoe_slab_from_experts(
+        slab_dir,
+        model_id="test-gemq",
+        model_type="qwen3_moe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_dim=k_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_gen(),
+        dense_tensors=dense,
+        profile="M",
+    )
+    (slab_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_moe",
+                "hidden_size": k_dim,
+                "num_hidden_layers": num_layers,
+                "num_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": n_dim,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 16,
+                "vocab_size": vocab,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Verify `compute_slab_expert_quant_err_sq` matches exact dequantized `||W_4b - W_2b||_F^2`
+    err_sq = compute_slab_expert_quant_err_sq(slab_dir)
+    assert err_sq.shape == (num_layers, num_experts)
+    pool_full = TieredExpertPool(slab_dir, hot_slots_per_layer=num_experts, warm_slots_per_layer=0)
+    pool_warm = TieredExpertPool(slab_dir, hot_slots_per_layer=0, warm_slots_per_layer=num_experts)
+    for l_i in range(num_layers):
+        for s_i in range(num_experts):
+            eid = pool_full.hot_slot_owner[l_i][s_i]
+            he = pool_full.hot_bank[l_i][s_i]
+            we = pool_warm.warm_bank[l_i][s_i]
+            assert he is not None and we is not None
+            w13_4 = np.frombuffer(
+                py_dequant_int4_g64(
+                    he.w13_q4.tobytes(), he.w13_scale.tobytes(), he.w13_zero.tobytes(), 2 * n_dim, k_dim
+                ),
+                dtype=np.float32,
+            )
+            w13_2 = np.frombuffer(
+                py_dequant_cold_hi2_g64(
+                    we.w13_q_hi.tobytes(), we.w13_scale.tobytes(), we.w13_zero.tobytes(), 2 * n_dim, k_dim
+                ),
+                dtype=np.float32,
+            )
+            w2_4 = np.frombuffer(
+                py_dequant_int4_g64(he.w2_q4.tobytes(), he.w2_scale.tobytes(), he.w2_zero.tobytes(), k_dim, n_dim),
+                dtype=np.float32,
+            )
+            w2_2 = np.frombuffer(
+                py_dequant_cold_hi2_g64(
+                    we.w2_q_hi.tobytes(), we.w2_scale.tobytes(), we.w2_zero.tobytes(), k_dim, n_dim
+                ),
+                dtype=np.float32,
+            )
+            ref_mse = float(np.sum((w13_4 - w13_2) ** 2) + np.sum((w2_4 - w2_2) ** 2))
+            assert err_sq[l_i, eid] == pytest.approx(ref_mse, rel=1e-4)
+
+    # 2. Verify GEMQ LP bit-allocation strictly reduces traffic-weighted MSE at equal VRAM byte budget
+    manifest = ZMoeManifest.load(slab_dir)
+    hot_b = int(manifest.layout["hot_4bit_expert_bytes"])
+    warm_b = int(manifest.layout["hi_record_bytes"])
+    hot_per_layer = 2  # 25% of 8 experts -> 4 total 4-bit slots across 2 layers
+    total_hot = num_layers * hot_per_layer
+    equal_vram_budget = total_hot * hot_b + (num_layers * num_experts - total_hot) * warm_b
+
+    freq = np.array(
+        [
+            [0.24, 0.22, 0.18, 0.12, 0.08, 0.07, 0.05, 0.04],
+            [0.19, 0.17, 0.16, 0.15, 0.11, 0.09, 0.07, 0.06],
+        ],
+        dtype=np.float64,
+    )
+    gemq_mask = solve_gemq_bit_allocation(freq, err_sq, equal_vram_budget, hot_b, warm_b, min_hot_per_layer=1)
+    mask_arr = np.asarray(gemq_mask, dtype=bool)
+    assert mask_arr.shape == (num_layers, num_experts)
+    assert int(mask_arr.sum()) == total_hot
+    gemq_bytes = int(mask_arr.sum()) * hot_b + int((~mask_arr).sum()) * warm_b
+    assert gemq_bytes == equal_vram_budget
+
+    # Uniform Mix25 picks top-2 by frequency on each layer (`[2, 2]` split)
+    uni_mask = np.zeros_like(mask_arr)
+    for l_i in range(num_layers):
+        top2 = np.argsort(-freq[l_i])[:hot_per_layer]
+        uni_mask[l_i, top2] = True
+    assert int(uni_mask.sum()) == total_hot
+
+    weighted_mse_uni = float(np.sum(freq * err_sq * (~uni_mask)))
+    weighted_mse_gemq = float(np.sum(freq * err_sq * (~mask_arr)))
+    assert weighted_mse_gemq < weighted_mse_uni * 0.85
+
+    # 3. End-to-end `calibrate_slab_zipf(..., gemq=True)` + Profile M vs Profile L invariant
+    calibrate_slab_zipf(slab_dir, calibration_tokens=[1, 3, 5, 7, 9, 11, 13, 15], gemq=True)
+    m_reloaded = ZMoeManifest.load(slab_dir)
+    assert m_reloaded.gemq_hot_mask is not None
+    assert sum(sum(1 for v in row if v) for row in m_reloaded.gemq_hot_mask) == total_hot
+
+    mod_m = HybridMoEModel.from_zmoe(slab_dir, profile="M", mix_hbm_hot_ratio=0.25)
+    assert sum(mod_m.pool.layer_hot_caps) == total_hot
+
+    # Profile L (`strict-int4`) must NEVER be downgraded to 2-bit warm by `gemq_hot_mask`!
+    mod_l = HybridMoEModel.from_zmoe(slab_dir, profile="L")
+    assert mod_l.pool.layer_hot_caps == [num_experts] * num_layers
+

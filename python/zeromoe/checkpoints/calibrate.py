@@ -13,6 +13,147 @@ from zeromoe.checkpoints.manifest import ExpertRecordLayout, ZMoeManifest
 from zeromoe.hw_profile import allocate_entropy_layer_budgets
 
 
+def _build_lo_byte_inner_lut() -> np.ndarray:
+    lut = np.zeros((256,), dtype=np.uint8)
+    for b in range(256):
+        cnt = 0
+        for shift in (0, 2, 4, 6):
+            q = (b >> shift) & 0x3
+            if q in (1, 2):
+                cnt += 1
+        lut[b] = cnt
+    return lut
+
+
+_LO_BYTE_INNER_LUT = _build_lo_byte_inner_lut()
+
+
+def compute_slab_expert_quant_err_sq(slab_dir: str | Path) -> np.ndarray:
+    """Compute exact `||W_4b - W_2b||_F^2` (`[L, E]` float64) across `w13` + `w2` from `.zmoe` bit-planes.
+
+    Uses the algebraic identity `(q_lo - 1.5)^2 = 2.25 - 2.0 * 1[q_lo in {1, 2}]` over each 64-element group
+    (`16` packed `lo` bytes per `float16` scale), avoiding full FP32 matrix materialization.
+    """
+    sdir = Path(slab_dir)
+    manifest = ZMoeManifest.load(sdir)
+    layout = ExpertRecordLayout(**manifest.layout)
+    num_l = manifest.num_layers
+    num_e = manifest.num_experts
+    err_sq = np.zeros((num_l, num_e), dtype=np.float64)
+
+    hi_path = sdir / "experts_hi.bin"
+    lo_path = sdir / "experts_lo.bin"
+    has_lo = (not manifest.hi_only) and lo_path.exists() and lo_path.stat().st_size >= (
+        num_l * num_e * layout.lo_stride_bytes
+    )
+
+    off_s13 = layout.w13_hi_bytes
+    end_s13 = off_s13 + layout.w13_scale_bytes
+    off_s2 = layout.w13_hi_bytes + layout.w13_scale_bytes + layout.w13_zero_bytes + layout.w2_hi_bytes
+    end_s2 = off_s2 + layout.w2_scale_bytes
+    n_g13 = layout.w13_scale_bytes // 2
+    n_g2 = layout.w2_scale_bytes // 2
+
+    hi_layer_bytes = num_e * layout.hi_stride_bytes
+    lo_layer_bytes = num_e * layout.lo_stride_bytes
+
+    with open(hi_path, "rb") as f_hi:
+        f_lo = open(lo_path, "rb") if has_lo else None
+        try:
+            for l_i in range(num_l):
+                hi_buf = np.frombuffer(f_hi.read(hi_layer_bytes), dtype=np.uint8).reshape(num_e, layout.hi_stride_bytes)
+                s13 = (
+                    hi_buf[:, off_s13:end_s13]
+                    .copy()
+                    .view(np.float16)
+                    .reshape(num_e, n_g13)
+                    .astype(np.float64)
+                )
+                s2 = (
+                    hi_buf[:, off_s2:end_s2]
+                    .copy()
+                    .view(np.float16)
+                    .reshape(num_e, n_g2)
+                    .astype(np.float64)
+                )
+                if f_lo is not None:
+                    lo_buf = np.frombuffer(f_lo.read(lo_layer_bytes), dtype=np.uint8).reshape(
+                        num_e, layout.lo_stride_bytes
+                    )
+                    lo13 = lo_buf[:, : layout.w13_lo_bytes].reshape(num_e, n_g13, 16)
+                    lo2 = lo_buf[:, layout.w13_lo_bytes : layout.w13_lo_bytes + layout.w2_lo_bytes].reshape(
+                        num_e, n_g2, 16
+                    )
+                    in13 = _LO_BYTE_INNER_LUT[lo13].sum(axis=-1, dtype=np.float64)
+                    in2 = _LO_BYTE_INNER_LUT[lo2].sum(axis=-1, dtype=np.float64)
+                    err13 = np.sum((s13 * s13) * (144.0 - 2.0 * in13), axis=-1)
+                    err2 = np.sum((s2 * s2) * (144.0 - 2.0 * in2), axis=-1)
+                    err_sq[l_i] = err13 + err2
+                else:
+                    # Expected variance under uniform `q_lo in {0, 1, 2, 3}`: `64 * 1.25 = 80.0` per group
+                    err_sq[l_i] = 80.0 * (np.sum(s13 * s13, axis=-1) + np.sum(s2 * s2, axis=-1))
+        finally:
+            if f_lo is not None:
+                f_lo.close()
+    return err_sq
+
+
+def solve_gemq_bit_allocation(
+    freq: np.ndarray,
+    quant_err_sq: np.ndarray,
+    byte_budget: int,
+    hot_bytes: int,
+    warm_bytes: int,
+    *,
+    min_hot_per_layer: int = 1,
+) -> list[list[bool]]:
+    """Exact LP-optimal `GEMQ` (`arXiv:2605.23078`) 4-bit/2-bit expert bit-allocation across all `(l, e)` pairs.
+
+    Minimizes `sum_{l,e} (1 - x_{l,e}) * freq[l, e] * quant_err_sq[l, e]` subject to total expert memory
+    `sum_{l,e} (x_{l,e} * hot_bytes + (1 - x_{l,e}) * warm_bytes) <= byte_budget` and per-layer lower bound
+    `sum_e x_{l,e} >= min_hot_per_layer`. Because every `(l, e)` upgrade has identical marginal byte cost
+    `hot_bytes - warm_bytes`, greedy ranking by `gain = freq * quant_err_sq` is the exact LP & integer optimum.
+    """
+    f_arr = np.asarray(freq, dtype=np.float64)
+    e_arr = np.asarray(quant_err_sq, dtype=np.float64)
+    if f_arr.shape != e_arr.shape or f_arr.ndim != 2:
+        raise ValueError(f"Expected matching 2D [L, E] shapes for freq {f_arr.shape} and quant_err_sq {e_arr.shape}")
+    num_l, num_e = f_arr.shape
+    total_e = num_l * num_e
+    base_warm_bytes = total_e * max(0, int(warm_bytes))
+    upgrade_bytes = max(1, int(hot_bytes) - max(0, int(warm_bytes)))
+    k_max = min(total_e, max(0, (int(byte_budget) - base_warm_bytes) // upgrade_bytes))
+
+    mask = np.zeros((num_l, num_e), dtype=bool)
+    if k_max <= 0:
+        return mask.tolist()
+
+    gains = np.maximum(0.0, f_arr) * np.maximum(0.0, e_arr)
+    eff_min = min(num_e, max(0, int(min_hot_per_layer)))
+    selected = 0
+    if eff_min > 0 and k_max >= num_l * eff_min:
+        for l_i in range(num_l):
+            # Deterministic tie-break: higher gain -> higher freq -> lower expert index
+            order_l = sorted(range(num_e), key=lambda e: (-float(gains[l_i, e]), -float(f_arr[l_i, e]), e))
+            for e_i in order_l[:eff_min]:
+                mask[l_i, e_i] = True
+                selected += 1
+
+    rem = k_max - selected
+    if rem > 0:
+        candidates = [
+            (l_i, e_i)
+            for l_i in range(num_l)
+            for e_i in range(num_e)
+            if not mask[l_i, e_i]
+        ]
+        candidates.sort(key=lambda le: (-float(gains[le[0], le[1]]), -float(f_arr[le[0], le[1]]), le[0], le[1]))
+        for l_i, e_i in candidates[:rem]:
+            mask[l_i, e_i] = True
+
+    return mask.tolist()
+
+
 def compute_shannon_entropy_nats(probs_or_counts: np.ndarray) -> float:
     """Compute empirical Shannon entropy `H = -sum_e p_e log(p_e)` in nats over non-zero routing frequencies."""
     arr = np.asarray(probs_or_counts, dtype=np.float64).reshape(-1)
@@ -76,6 +217,8 @@ def calibrate_slab_zipf(
     physically_reorder: bool = False,
     memory_budget_gb: float | None = None,
     backend: str | None = None,
+    gemq: bool = False,
+    gemq_hot_ratio: float = 0.25,
 ) -> list[list[int]]:
     """Measure per-layer expert routing frequency on a calibration pass and persist `zipf_order` in `manifest.json`.
 
@@ -119,6 +262,7 @@ def calibrate_slab_zipf(
     num_e = manifest.num_experts
     zipf_order: list[list[int]] = []
     entropies: list[float] = []
+    freq_mat = np.zeros((manifest.num_layers, num_e), dtype=np.float64)
     for l_idx in range(manifest.num_layers):
         counts = np.zeros((num_e,), dtype=np.int64)
         for batch_ids in traces[l_idx]:
@@ -129,6 +273,9 @@ def calibrate_slab_zipf(
             valid = arr[(arr >= 0) & (arr < num_e)]
             if valid.size > 0:
                 np.add.at(counts, valid, 1)
+        c_sum = float(np.sum(counts))
+        # Laplace smoothing (`+ 1e-3`) keeps unseen tail experts strictly ordered by weight MSE if needed
+        freq_mat[l_idx] = (counts.astype(np.float64) + 1e-3) / (c_sum + 1e-3 * num_e)
         entropies.append(round(compute_shannon_entropy_nats(counts), 5))
         # Stable sort descending by hit count so ties preserve original expert index determinism
         ranked = sorted(range(num_e), key=lambda e: (-int(counts[e]), e))
@@ -136,6 +283,16 @@ def calibrate_slab_zipf(
 
     default_hot_tot = manifest.num_layers * max(1, int(round(num_e * 0.25)))
     hot_budgets = allocate_entropy_layer_budgets(entropies, default_hot_tot, num_e, min_per_layer=1)
+
+    gemq_mask: list[list[bool]] | None = None
+    if gemq and not manifest.hi_only:
+        err_sq = compute_slab_expert_quant_err_sq(sdir)
+        hot_b = int(manifest.layout["hot_4bit_expert_bytes"])
+        warm_b = int(manifest.layout["hi_record_bytes"])
+        target_hot = manifest.num_layers * max(1, min(num_e, int(round(num_e * float(gemq_hot_ratio)))))
+        total_e = manifest.num_layers * num_e
+        byte_budget = target_hot * hot_b + (total_e - target_hot) * warm_b
+        gemq_mask = solve_gemq_bit_allocation(freq_mat, err_sq, byte_budget, hot_b, warm_b, min_hot_per_layer=1)
 
     if physically_reorder:
         physically_reorder_slab_experts(sdir, zipf_order)
@@ -145,12 +302,19 @@ def calibrate_slab_zipf(
         manifest.physically_zipf_sorted = True
         manifest.layer_entropies = entropies
         manifest.layer_hot_budgets = hot_budgets
+        if gemq_mask is not None:
+            manifest.gemq_hot_mask = [
+                [bool(gemq_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(manifest.num_layers)
+            ]
+        else:
+            manifest.gemq_hot_mask = None
         manifest.save(sdir)
         return identity
 
     manifest.zipf_order = zipf_order
     manifest.layer_entropies = entropies
     manifest.layer_hot_budgets = hot_budgets
+    manifest.gemq_hot_mask = gemq_mask
     manifest.save(sdir)
     return zipf_order
 

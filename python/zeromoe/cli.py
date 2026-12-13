@@ -261,7 +261,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
         manifest = ZMoeManifest.load(out)
 
     if getattr(args, "calibrate", False):
-        calibrate_slab_zipf(out, physically_reorder=bool(getattr(args, "reorder", False)))
+        calibrate_slab_zipf(
+            out,
+            physically_reorder=bool(getattr(args, "reorder", False)),
+            gemq=bool(getattr(args, "gemq", False)),
+        )
         manifest = ZMoeManifest.load(out)
 
     print(json.dumps({"status": status, "slab_dir": str(out), "manifest": asdict(manifest)}, indent=2))
@@ -274,6 +278,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         physically_reorder=bool(args.reorder),
         memory_budget_gb=args.memory_budget_gb,
         backend=args.backend,
+        gemq=bool(getattr(args, "gemq", False)),
     )
     manifest = ZMoeManifest.load(Path(args.slab))
     print(
@@ -798,6 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--hi-only", action="store_true", help="Alias for --profile S (2.50-b/w experts_hi.bin only)")
     p_pull.add_argument("--calibrate", action="store_true", help="Run Zipf expert rank calibration after conversion")
     p_pull.add_argument("--reorder", action="store_true", help="Physically permute experts on disk by Zipf rank")
+    p_pull.add_argument("--gemq", action="store_true", help="Compute GEMQ traffic-weighted LP 4/2-bit hot mask")
     p_pull.add_argument("--mtp-repo", default=None, help="Optional HF repo_id to graft official mtp.* weights")
     p_pull.add_argument("--dflash-repo", default=None, help="Optional HF repo_id to pack DFlash INT4 drafter")
     p_pull.set_defaults(func=cmd_pull)
@@ -805,6 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal = sub.add_parser("calibrate", help="Calibrate per-layer Zipf expert ranks (0 ms cold-start ordering)")
     p_cal.add_argument("slab", help="Path to <model>.zmoe directory")
     p_cal.add_argument("--reorder", action="store_true", help="Physically permute experts & router rows on disk")
+    p_cal.add_argument("--gemq", action="store_true", help="Solve GEMQ LP traffic x MSE bit-allocation mask")
     p_cal.add_argument("--memory-budget-gb", type=float, default=None)
     p_cal.add_argument("--backend", choices=["mlx", "torch"], default=None)
     p_cal.set_defaults(func=cmd_calibrate)
