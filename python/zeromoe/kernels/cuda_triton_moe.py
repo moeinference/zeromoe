@@ -2400,7 +2400,7 @@ if HAS_TRITON:
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
-        if eid < 0 or eid >= num_e or sc_v == 0.0:
+        if ((eid < 0) or (eid >= num_e)) or (sc_v == 0.0):
             return
         local_slot = tl.load(tier_map_ptr + eid)
         if local_slot < 0:
@@ -2491,7 +2491,7 @@ if HAS_TRITON:
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
-        if eid < 0 or eid >= num_e or sc_v == 0.0:
+        if ((eid < 0) or (eid >= num_e)) or (sc_v == 0.0):
             if ZERO_UNMAPPED:
                 tl.store(slot_out_ptr + slot_i * N + offs_n, 0.0, mask=mask_n)
             return
@@ -2584,7 +2584,7 @@ if HAS_TRITON:
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
-        if eid < 0 or eid >= num_e or sc_v == 0.0:
+        if ((eid < 0) or (eid >= num_e)) or (sc_v == 0.0):
             return
         t_code = tl.load(tier_map_ptr + eid)
         if t_code > -2:
@@ -2814,7 +2814,7 @@ if HAS_TRITON:
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
-        if eid < 0 or eid >= num_e or sc_v == 0.0:
+        if ((eid < 0) or (eid >= num_e)) or (sc_v == 0.0):
             if ZERO_UNMAPPED:
                 tl.store(slot_out_ptr + slot_i * N + offs_n, 0.0, mask=mask_n)
             return
