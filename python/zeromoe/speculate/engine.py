@@ -23,7 +23,7 @@ from zeromoe.cache.hybrid_state import HybridStateCache
 from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.speculate.dflash_runner import DFlashRunner
-from zeromoe.speculate.eco_gate import EcoTruncationGate
+from zeromoe.speculate.eco_gate import EcoTruncationGate, calibrate_bucket_kernels_and_cost_curve
 from zeromoe.speculate.expert_tree import (
     AllLayerSketchOracle,
     ExpertTreeBuilder,
@@ -208,7 +208,13 @@ class MoESpecEngine:
         has_budget = any(int(getattr(b.moe, "expert_budget", 0) or 0) > 0 for b in model.blocks)
         self._use_mix_curve = bool(is_mix_hbm or (has_budget and self.survival_policy.regime == "hbm_device"))
         eco_regime = "mix_hbm" if self._use_mix_curve else self.survival_policy.regime
-        self.eco_gate = eco_gate if eco_gate is not None else EcoTruncationGate(regime=eco_regime)
+        if eco_gate is not None:
+            self.eco_gate = eco_gate
+        else:
+            self.eco_gate = EcoTruncationGate(regime=eco_regime)
+            if self.max_draft_tokens > 0 and getattr(model, "hidden_dim", 0) >= 512:
+                cal_curve = calibrate_bucket_kernels_and_cost_curve(model)
+                self.eco_gate.update_cost_curve(cal_curve)
         self.zmoe_draft_runner: ZeroMoEDraftRunner | None = None
         self.dflash_runner: DFlashRunner | ZeroMoEDraftRunner | None = None
         if enable_dflash and self.max_draft_tokens > 0:

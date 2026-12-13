@@ -1009,13 +1009,25 @@ def _materialize_nested_active_metal_bank(
     return tmp_bank, mx.array(e_np.reshape(orig_shape))
 
 
+_METAL_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
+
+
+def set_metal_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
+    """Pin `per-slot` vs `octa-dedup` Metal 2+2 MoE kernel for speculative bucket `m_tok`."""
+    m = int(m_tok)
+    val = True if m <= 1 else bool(use_per_slot)
+    prev = _METAL_BUCKET_PER_SLOT.get(m)
+    _METAL_BUCKET_PER_SLOT[m] = val
+    return prev != val
+
+
 def metal_moe_2plus2_forward(
     x: Any,
     expert_ids: Any,
     scores: Any,
     bank: Metal2Plus2LayerBank,
     *,
-    force_per_slot: bool = False,
+    force_per_slot: bool | None = None,
 ) -> Any:
     """Execute zero-atomic Progressive `2+2` MoE FFN with unique-expert W13+W2 coalescing on Apple Metal."""
     if not HAS_MLX:
@@ -1035,7 +1047,8 @@ def metal_moe_2plus2_forward(
     e_flat = expert_ids.reshape(-1).astype(mx.int32)
     sc_flat = scores.reshape(-1).astype(x.dtype)
 
-    use_octa = (not force_per_slot) and (num_tok >= 2) and (num_slots <= 256)
+    eff_per_slot = _METAL_BUCKET_PER_SLOT.get(num_tok, False) if force_per_slot is None else bool(force_per_slot)
+    use_octa = (not eff_per_slot) and (num_tok >= 2) and (num_slots <= 256)
     if use_octa:
         p_pack = _get_params(num_slots)
         unit_eids, unit_slots, unit_cnt, inv_slots = _get_pack_octa_kernel()(

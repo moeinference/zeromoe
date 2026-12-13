@@ -211,3 +211,28 @@ def test_mix_hbm_hot_ratio_plan_allocation() -> None:
     assert plan.warm_2bit_slots_per_layer == 192
     assert plan.tier2_ssd_experts_per_layer == 0
     assert plan.execution_mode == "mode_a_whole_graph"
+
+
+def test_eco_gate_k_star_staircase_monotonic_in_alpha(tmp_path) -> None:
+    from tests.test_blocks_and_models import _build_synthetic_qwen4_slab
+    from zeromoe.models.model import HybridMoEModel
+    from zeromoe.speculate.eco_gate import EcoTruncationGate, calibrate_bucket_kernels_and_cost_curve
+
+    gate = EcoTruncationGate(regime="mix_hbm")
+    table = gate.build_k_star_table(max_k=7, allowed_m_buckets=(2, 3, 4, 5, 6, 8), grid_steps=51)
+    assert table[0][1] == 0
+    ks = [k_val for _, k_val in table]
+    assert ks == sorted(ks)
+    assert ks[-1] >= 3
+
+    k_default_mid = gate.select_k_star_for_alpha(0.65, max_k=7, allowed_m_buckets=(2, 3, 4, 5, 6, 8))
+    gate.update_cost_curve({1: 1.0, 2: 1.12, 3: 1.24, 4: 1.38, 5: 1.52, 6: 1.70, 8: 2.10})
+    k_cheaper_mid = gate.select_k_star_for_alpha(0.65, max_k=7, allowed_m_buckets=(2, 3, 4, 5, 6, 8))
+    assert k_cheaper_mid >= k_default_mid
+
+    slab = tmp_path / "cal_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu")
+    curve = calibrate_bucket_kernels_and_cost_curve(model, buckets=(1, 2, 3, 4))
+    assert curve[1] == pytest.approx(1.0)
+    assert all(curve[b] >= 0.95 for b in (2, 3, 4))

@@ -1747,13 +1747,15 @@ if HAS_TRITON:
         num_e,
         INTER: tl.constexpr,
         K: tl.constexpr,
+        TOP_K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         USE_BF16: tl.constexpr,
     ) -> None:
-        """Zero-padding 128B warp-coalesced `M=1` Hot-4bit MoE W13+SwiGLU kernel (no bitmask CTA, no 15-row waste)."""
+        """Zero-padding 128B warp-coalesced per-slot Hot-4bit MoE W13+SwiGLU kernel (no bitmask CTA, 0 atomics)."""
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
+        x_base = (slot_i // TOP_K) * K
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
@@ -1783,7 +1785,7 @@ if HAS_TRITON:
 
         for st in range(0, n_steps):
             g0 = st * GSTEP
-            x_vec = tl.load(x_ptr + g0 * 64 + offs_x).to(tl.float32)
+            x_vec = tl.load(x_ptr + x_base + g0 * 64 + offs_x).to(tl.float32)
             x_w = tl.reshape(x_vec, (words_step, 8))
             x_sum = tl.sum(tl.reshape(x_vec, (GSTEP, 64)), axis=1)
 
@@ -1924,6 +1926,7 @@ if HAS_TRITON:
         num_e,
         INTER: tl.constexpr,
         K: tl.constexpr,
+        TOP_K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         USE_BF16: tl.constexpr,
@@ -1931,9 +1934,10 @@ if HAS_TRITON:
         HAS_STAGE: tl.constexpr,
         HAS_LO: tl.constexpr,
     ) -> None:
-        """128B PCIe-TLP-coalesced `M=1` Cold Hi-2bit / Nested `2+2` Exact-4bit W13+SwiGLU GEMV."""
+        """128B PCIe-TLP-coalesced per-slot Cold Hi-2bit / Nested `2+2` Exact-4bit W13+SwiGLU GEMV."""
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
+        x_base = (slot_i // TOP_K) * K
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
@@ -1971,7 +1975,7 @@ if HAS_TRITON:
 
         for st in range(0, n_steps):
             g0 = st * GSTEP
-            x_vec = tl.load(x_ptr + g0 * 64 + offs_x).to(tl.float32)
+            x_vec = tl.load(x_ptr + x_base + g0 * 64 + offs_x).to(tl.float32)
             x_w = tl.reshape(x_vec, (words_step, 16))
             x_sum = tl.sum(tl.reshape(x_vec, (GSTEP, 64)), axis=1)
 
@@ -2522,6 +2526,18 @@ class CudaPingPongColdPrefetcher:
         return (self.stage_map[p], self.w13[p], self.s13[p], self.z13[p], self.w2[p], self.s2[p], self.z2[p])
 
 
+_CUDA_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
+
+
+def set_cuda_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
+    """Pin `per-slot` vs `dedup` CUDA 2+2 MoE kernel for speculative bucket `m_tok`."""
+    m = int(m_tok)
+    val = True if m <= 1 else bool(use_per_slot)
+    prev = _CUDA_BUCKET_PER_SLOT.get(m)
+    _CUDA_BUCKET_PER_SLOT[m] = val
+    return prev != val
+
+
 class CudaTwoStreamMoERunner:
     """CUDA-Graph-capturable 2-stream `Hot-4bit Tensor-Core || Cold-2bit 128B-UVA` Zero-Permutation runner."""
 
@@ -2529,6 +2545,7 @@ class CudaTwoStreamMoERunner:
         self.device = torch.device(device)
         self.max_slots = max_slots
         self.deterministic = deterministic
+        self.per_slot_m_buckets: set[int] = {1}
         self.cold_stream = torch.cuda.Stream(device=self.device) if (HAS_TORCH and torch.cuda.is_available()) else None
         self.fork_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
         self.join_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
@@ -2563,6 +2580,7 @@ class CudaTwoStreamMoERunner:
         block_n: int = 32,
         skip_cold: bool = False,
         stage_override: tuple[Any, ...] | None = None,
+        force_per_slot: bool | None = None,
     ) -> Any:
         if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank)
@@ -2628,17 +2646,26 @@ class CudaTwoStreamMoERunner:
 
         use_nested = bool(bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None)
 
-        # Dedicated M=1 Warp-Coalesced GEMV Fast Path: 0 bitmask CTA, 0 15-row Tensor-Core padding, 0 atomics!
-        if m_tok == 1:
+        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` + calibrated small-`M` buckets): 0 bitmask CTA, 0 atomics!
+        use_per_slot = (
+            (m_tok == 1)
+            if force_per_slot is None and m_tok == 1
+            else (
+                bool(force_per_slot)
+                if force_per_slot is not None
+                else (m_tok in self.per_slot_m_buckets or _CUDA_BUCKET_PER_SLOT.get(m_tok, False))
+            )
+        )
+        if use_per_slot and num_slots <= self.max_slots:
             if (
                 self._scratch_slot_out is None
-                or self._scratch_slot_out.shape[0] < top_k
+                or self._scratch_slot_out.shape[0] < num_slots
                 or self._scratch_slot_out.shape[1] != k_dim
             ):
                 self._scratch_slot_out = torch.empty(
-                    (max(top_k, self.max_slots), k_dim), device=x.device, dtype=torch.float32
+                    (max(num_slots, self.max_slots), k_dim), device=x.device, dtype=torch.float32
                 )
-            m1_slot_out = self._scratch_slot_out[:top_k]
+            m1_slot_out = self._scratch_slot_out[:num_slots]
             if not (run_hot and run_cold):
                 m1_slot_out.zero_()
 
@@ -2683,7 +2710,7 @@ class CudaTwoStreamMoERunner:
             s_lo2_m1 = sw2_m1 if (use_nested and has_stage_m1) else clo2_m1
 
             def _launch_m1_cold(zero_unmapped: bool) -> None:
-                _cold2_m1_gemv_w13_swiglu_kernel[(top_k, triton.cdiv(inter, m1_bn))](
+                _cold2_m1_gemv_w13_swiglu_kernel[(num_slots, triton.cdiv(inter, m1_bn))](
                     x,
                     e_flat,
                     sc_flat,
@@ -2706,6 +2733,7 @@ class CudaTwoStreamMoERunner:
                     num_e,
                     INTER=inter,
                     K=k_dim,
+                    TOP_K=top_k,
                     BLOCK_N=m1_bn,
                     GSTEP=gstep_13_m1,
                     USE_BF16=use_bf16,
@@ -2713,7 +2741,7 @@ class CudaTwoStreamMoERunner:
                     HAS_STAGE=has_stage_m1,
                     HAS_LO=use_nested,
                 )
-                _cold2_m1_gemv_w2_kernel[(top_k, triton.cdiv(k_dim, m1_bn_w2))](
+                _cold2_m1_gemv_w2_kernel[(num_slots, triton.cdiv(k_dim, m1_bn_w2))](
                     inter_buf,
                     e_flat,
                     sc_flat,
@@ -2755,7 +2783,7 @@ class CudaTwoStreamMoERunner:
                     _launch_m1_cold(not run_hot)
 
             if run_hot:
-                _hot4_m1_gemv_w13_swiglu_kernel[(top_k, triton.cdiv(inter, m1_bn))](
+                _hot4_m1_gemv_w13_swiglu_kernel[(num_slots, triton.cdiv(inter, m1_bn))](
                     x,
                     e_flat,
                     sc_flat,
@@ -2767,11 +2795,12 @@ class CudaTwoStreamMoERunner:
                     num_e,
                     INTER=inter,
                     K=k_dim,
+                    TOP_K=top_k,
                     BLOCK_N=m1_bn,
                     GSTEP=hot_gs13,
                     USE_BF16=use_bf16,
                 )
-                _hot4_m1_gemv_w2_kernel[(top_k, triton.cdiv(k_dim, m1_bn_w2))](
+                _hot4_m1_gemv_w2_kernel[(num_slots, triton.cdiv(k_dim, m1_bn_w2))](
                     inter_buf,
                     e_flat,
                     sc_flat,
@@ -2790,8 +2819,8 @@ class CudaTwoStreamMoERunner:
 
             if use_2s_m1:
                 main_s.wait_event(self.join_ev)
-            out_m1 = torch.empty((1, k_dim), device=x.device, dtype=x.dtype)
-            _det_slot_sum_kernel[(1, triton.cdiv(k_dim, 256))](
+            out_m1 = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
+            _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
                 m1_slot_out, out_m1, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
             )
             return out_m1
