@@ -1,0 +1,367 @@
+{
+  "gpu": "NVIDIA L4",
+  "slab": "/content/zmoe_cache/models/qwen4-35b-a3b.zmoe",
+  "suites": [
+    {
+      "mode": "FullGPU-M 1-tok CG",
+      "weighted_tok_s": 48.41,
+      "mean_tpv": 1.0,
+      "vram_alloc_gib": 20.27,
+      "vram_peak_gib": 20.34,
+      "parity_exact": "baseline",
+      "mtp_cg_entries": [],
+      "rows": [
+        {
+          "prompt": "humaneval_lru",
+          "tokens": 128,
+          "decode_tok_s": 46.24,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "tokens": 128,
+          "decode_tok_s": 45.93,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "tokens": 128,
+          "decode_tok_s": 54.6,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "ru_moe_explain",
+          "tokens": 128,
+          "decode_tok_s": 46.4,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "zeta_edit_copy",
+          "tokens": 128,
+          "decode_tok_s": 49.96,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        }
+      ]
+    },
+    {
+      "mode": "FullGPU-M NativeMTP+SA K=4 lin CG",
+      "weighted_tok_s": 43.29,
+      "mean_tpv": 2.783,
+      "vram_alloc_gib": 20.4,
+      "vram_peak_gib": 20.46,
+      "parity_exact": "0/5",
+      "mtp_cg_entries": [
+        1
+      ],
+      "rows": [
+        {
+          "prompt": "humaneval_lru",
+          "tokens": 128,
+          "decode_tok_s": 30.59,
+          "tpv": 2.761,
+          "mtp_drafted": 147,
+          "mtp_accepted": 81,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "16/128 (diff@9)"
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "tokens": 128,
+          "decode_tok_s": 45.58,
+          "tpv": 3.024,
+          "mtp_drafted": 130,
+          "mtp_accepted": 82,
+          "sa_drafted": 4,
+          "sa_accepted": 3,
+          "tree_rescues": 0,
+          "parity": "10/128 (diff@9)"
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "tokens": 128,
+          "decode_tok_s": 54.09,
+          "tpv": 2.442,
+          "mtp_drafted": 146,
+          "mtp_accepted": 72,
+          "sa_drafted": 4,
+          "sa_accepted": 3,
+          "tree_rescues": 0,
+          "parity": "109/128 (diff@103)"
+        },
+        {
+          "prompt": "ru_moe_explain",
+          "tokens": 128,
+          "decode_tok_s": 37.33,
+          "tpv": 1.841,
+          "mtp_drafted": 125,
+          "mtp_accepted": 53,
+          "sa_drafted": 8,
+          "sa_accepted": 5,
+          "tree_rescues": 0,
+          "parity": "29/128 (diff@29)"
+        },
+        {
+          "prompt": "zeta_edit_copy",
+          "tokens": 128,
+          "decode_tok_s": 64.13,
+          "tpv": 3.848,
+          "mtp_drafted": 66,
+          "mtp_accepted": 45,
+          "sa_drafted": 50,
+          "sa_accepted": 49,
+          "tree_rescues": 0,
+          "parity": "9/128 (diff@8)"
+        }
+      ]
+    },
+    {
+      "mode": "FullGPU-M NativeMTP+SA K=4 tree CG",
+      "weighted_tok_s": 44.12,
+      "mean_tpv": 2.408,
+      "vram_alloc_gib": 20.44,
+      "vram_peak_gib": 20.5,
+      "parity_exact": "0/5",
+      "mtp_cg_entries": [
+        4
+      ],
+      "rows": [
+        {
+          "prompt": "humaneval_lru",
+          "tokens": 128,
+          "decode_tok_s": 42.09,
+          "tpv": 2.352,
+          "mtp_drafted": 179,
+          "mtp_accepted": 73,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 8,
+          "parity": "9/128 (diff@8)"
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "tokens": 128,
+          "decode_tok_s": 52.53,
+          "tpv": 2.761,
+          "mtp_drafted": 163,
+          "mtp_accepted": 77,
+          "sa_drafted": 4,
+          "sa_accepted": 4,
+          "tree_rescues": 5,
+          "parity": "11/128 (diff@9)"
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "tokens": 128,
+          "decode_tok_s": 45.43,
+          "tpv": 2.49,
+          "mtp_drafted": 190,
+          "mtp_accepted": 76,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 8,
+          "parity": "46/128 (diff@41)"
+        },
+        {
+          "prompt": "ru_moe_explain",
+          "tokens": 128,
+          "decode_tok_s": 32.56,
+          "tpv": 1.789,
+          "mtp_drafted": 200,
+          "mtp_accepted": 49,
+          "sa_drafted": 8,
+          "sa_accepted": 7,
+          "tree_rescues": 5,
+          "parity": "42/128 (diff@40)"
+        },
+        {
+          "prompt": "zeta_edit_copy",
+          "tokens": 128,
+          "decode_tok_s": 56.13,
+          "tpv": 2.646,
+          "mtp_drafted": 110,
+          "mtp_accepted": 48,
+          "sa_drafted": 31,
+          "sa_accepted": 31,
+          "tree_rescues": 4,
+          "parity": "10/128 (diff@9)"
+        }
+      ]
+    },
+    {
+      "mode": "RAMOffload-L 1-tok CG",
+      "weighted_tok_s": 24.87,
+      "mean_tpv": 1.0,
+      "vram_alloc_gib": 15.25,
+      "vram_peak_gib": 15.32,
+      "parity_exact": "baseline",
+      "mtp_cg_entries": [],
+      "rows": [
+        {
+          "prompt": "humaneval_lru",
+          "tokens": 128,
+          "decode_tok_s": 25.85,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "tokens": 128,
+          "decode_tok_s": 25.14,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "tokens": 128,
+          "decode_tok_s": 26.92,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "ru_moe_explain",
+          "tokens": 128,
+          "decode_tok_s": 22.76,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        },
+        {
+          "prompt": "zeta_edit_copy",
+          "tokens": 128,
+          "decode_tok_s": 24.11,
+          "tpv": 1.0,
+          "mtp_drafted": 0,
+          "mtp_accepted": 0,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 0,
+          "parity": "n/a"
+        }
+      ]
+    },
+    {
+      "mode": "RAMOffload-L NativeMTP+SA K=4 tree CG",
+      "weighted_tok_s": 29.2,
+      "mean_tpv": 2.582,
+      "vram_alloc_gib": 15.39,
+      "vram_peak_gib": 15.44,
+      "parity_exact": "0/5",
+      "mtp_cg_entries": [
+        4
+      ],
+      "rows": [
+        {
+          "prompt": "humaneval_lru",
+          "tokens": 128,
+          "decode_tok_s": 33.03,
+          "tpv": 2.886,
+          "mtp_drafted": 151,
+          "mtp_accepted": 83,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 7,
+          "parity": "13/128 (diff@12)"
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "tokens": 128,
+          "decode_tok_s": 26.2,
+          "tpv": 2.19,
+          "mtp_drafted": 165,
+          "mtp_accepted": 69,
+          "sa_drafted": 0,
+          "sa_accepted": 0,
+          "tree_rescues": 11,
+          "parity": "13/128 (diff@13)"
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "tokens": 128,
+          "decode_tok_s": 33.44,
+          "tpv": 2.49,
+          "mtp_drafted": 155,
+          "mtp_accepted": 73,
+          "sa_drafted": 4,
+          "sa_accepted": 3,
+          "tree_rescues": 3,
+          "parity": "7/128 (diff@4)"
+        },
+        {
+          "prompt": "ru_moe_explain",
+          "tokens": 128,
+          "decode_tok_s": 20.77,
+          "tpv": 1.608,
+          "mtp_drafted": 159,
+          "mtp_accepted": 43,
+          "sa_drafted": 12,
+          "sa_accepted": 5,
+          "tree_rescues": 3,
+          "parity": "25/128 (diff@25)"
+        },
+        {
+          "prompt": "zeta_edit_copy",
+          "tokens": 128,
+          "decode_tok_s": 40.44,
+          "tpv": 3.735,
+          "mtp_drafted": 80,
+          "mtp_accepted": 50,
+          "sa_drafted": 46,
+          "sa_accepted": 43,
+          "tree_rescues": 2,
+          "parity": "8/128 (diff@8)"
+        }
+      ]
+    }
+  ]
+}

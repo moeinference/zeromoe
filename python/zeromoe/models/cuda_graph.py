@@ -143,6 +143,11 @@ class CUDAGraphDecodeMixin:
             if self.q38_ple_layer is not None
             else None
         )
+        pinned_ple_cpu = (
+            torch.zeros((m_tok, self.q38_ple_layer.ple_dim), dtype=dt).pin_memory()
+            if self.q38_ple_layer is not None
+            else None
+        )
 
         tree_bufs: dict[str, Any] | None = None
         if is_spec and (draft_kind == 0) and m_tok >= 2:
@@ -337,9 +342,9 @@ class CUDAGraphDecodeMixin:
         if tree_bufs is not None:
             self._cg_tree_bufs[(m_tok, is_spec, draft_kind)] = tree_bufs
         if not hasattr(self, "_cg_ple_bufs"):
-            self._cg_ple_bufs: dict[tuple[int, bool, int], Any] = {}
-        if in_ple_emb is not None:
-            self._cg_ple_bufs[(m_tok, is_spec, draft_kind)] = in_ple_emb
+            self._cg_ple_bufs: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
+        if in_ple_emb is not None and pinned_ple_cpu is not None:
+            self._cg_ple_bufs[(m_tok, is_spec, draft_kind)] = (in_ple_emb, pinned_ple_cpu)
         return entry
 
     def _try_replay_cuda_graph(self, ids_list: list[int], tree_plan: Any | None = None) -> tuple[Any, Any] | None:
@@ -399,10 +404,12 @@ class CUDAGraphDecodeMixin:
                 tree_bufs["packed_dev"].copy_(cpu_buf, non_blocking=True)
                 tree_bufs["last_key"] = topo_sig
         run_ids = ids_list if m_bucket == m_tok else (ids_list + [ids_list[-1]] * (m_bucket - m_tok))
-        in_ple_emb = getattr(self, "_cg_ple_bufs", {}).get(key)
-        if in_ple_emb is not None and self.q38_ple_layer is not None:
+        ple_pair = getattr(self, "_cg_ple_bufs", {}).get(key)
+        if ple_pair is not None and self.q38_ple_layer is not None:
+            in_ple_emb, pinned_ple_cpu = ple_pair
             ple_np = self.q38_ple_layer.gather_embeddings_cpu(run_ids, tree_plan=tree_plan)
-            in_ple_emb.copy_(torch.from_numpy(ple_np).to(dtype=in_ple_emb.dtype), non_blocking=True)
+            pinned_ple_cpu.copy_(torch.from_numpy(ple_np).to(dtype=pinned_ple_cpu.dtype))
+            in_ple_emb.copy_(pinned_ple_cpu, non_blocking=True)
         h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
         in_h.copy_(h_in)
         g.replay()
