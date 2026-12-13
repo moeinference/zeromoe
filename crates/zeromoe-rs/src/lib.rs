@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use bitplane_simd::{
     dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_hi_lo_words_to_int4, pack_2plus2_g64_f32,
-    pack_int4_g64_f32, pack_moe_octa_units, repack_mlx_q4_switch_layer,
+    pack_int4_g64_f32, pack_moe_octa_units, pack_q1_g128_f32, pack_q1_g128_from_int4_g64,
+    repack_mlx_q4_switch_layer,
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
 use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker};
@@ -268,6 +269,109 @@ fn py_dequant_cold_hi2_g64<'py>(
     }
     let out = py.allow_threads(|| dequant_cold_hi2_g64_f32(&hi, &sc, &zr, num_rows, in_dim));
     Ok(slice_to_pybytes(py, &out))
+}
+
+/// Pack `[vocab_size, hidden_dim]` `f32` bytes (`hidden_dim % 128 == 0`) into Group-128 `Q1_0` shadow planes:
+/// `(sign_u32_bytes [V, H/32], mean_f16_bytes [V, H/128], scale_f16_bytes [V, H/128], row_res_l2_f16_bytes [V])`.
+#[pyfunction]
+fn py_pack_q1_g128<'py>(
+    py: Python<'py>,
+    weights_f32_bytes: &[u8],
+    vocab_size: usize,
+    hidden_dim: usize,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    if hidden_dim == 0 || hidden_dim % 128 != 0 {
+        return Err(PyValueError::new_err(
+            "hidden_dim must be a positive multiple of 128",
+        ));
+    }
+    if weights_f32_bytes.len() != vocab_size * hidden_dim * 4 {
+        return Err(PyValueError::new_err("weights_f32_bytes size mismatch"));
+    }
+    let shadow = if (weights_f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let slice = bytes_as_f32(weights_f32_bytes)?;
+        py.allow_threads(|| pack_q1_g128_f32(slice, vocab_size, hidden_dim))
+    } else {
+        let mut owned = vec![0.0f32; vocab_size * hidden_dim];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_f32_bytes.as_ptr(),
+                owned.as_mut_ptr() as *mut u8,
+                weights_f32_bytes.len(),
+            );
+        }
+        py.allow_threads(|| pack_q1_g128_f32(&owned, vocab_size, hidden_dim))
+    };
+    Ok((
+        slice_to_pybytes(py, &shadow.sign_words),
+        slice_to_pybytes(py, &shadow.means_f16),
+        slice_to_pybytes(py, &shadow.scales_f16),
+        slice_to_pybytes(py, &shadow.row_res_l2_f16),
+    ))
+}
+
+/// Zero-allocation Group-128 `Q1_0` shadow packer directly from Group-64 `INT4` `(q4_bytes, scales_bytes, zeros_bytes)`.
+#[pyfunction]
+fn py_pack_q1_g128_from_int4_g64<'py>(
+    py: Python<'py>,
+    q4_bytes: &[u8],
+    scales_bytes: &[u8],
+    zeros_bytes: &[u8],
+    vocab_size: usize,
+    hidden_dim: usize,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    if hidden_dim == 0 || hidden_dim % 128 != 0 {
+        return Err(PyValueError::new_err(
+            "hidden_dim must be a positive multiple of 128",
+        ));
+    }
+    let expected_q4_bytes = vocab_size * (hidden_dim / 8) * 4;
+    let expected_sc_bytes = vocab_size * (hidden_dim / 64) * 2;
+    if q4_bytes.len() != expected_q4_bytes
+        || scales_bytes.len() != expected_sc_bytes
+        || zeros_bytes.len() != expected_sc_bytes
+    {
+        return Err(PyValueError::new_err(
+            "q4_bytes / scales_bytes / zeros_bytes size mismatch",
+        ));
+    }
+
+    let q4_aligned = (q4_bytes.as_ptr() as usize) % 4 == 0;
+    let sc_aligned = (scales_bytes.as_ptr() as usize) % 2 == 0;
+    let zr_aligned = (zeros_bytes.as_ptr() as usize) % 2 == 0;
+
+    let shadow = if q4_aligned && sc_aligned && zr_aligned {
+        let q4_s = bytes_as_u32(q4_bytes)?;
+        let sc_s = bytes_as_u16(scales_bytes)?;
+        let zr_s = bytes_as_u16(zeros_bytes)?;
+        py.allow_threads(|| pack_q1_g128_from_int4_g64(q4_s, sc_s, zr_s, vocab_size, hidden_dim))
+    } else {
+        let mut q4_v = vec![0u32; q4_bytes.len() / 4];
+        let mut sc_v = vec![0u16; scales_bytes.len() / 2];
+        let mut zr_v = vec![0u16; zeros_bytes.len() / 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(q4_bytes.as_ptr(), q4_v.as_mut_ptr() as *mut u8, q4_bytes.len());
+            std::ptr::copy_nonoverlapping(scales_bytes.as_ptr(), sc_v.as_mut_ptr() as *mut u8, scales_bytes.len());
+            std::ptr::copy_nonoverlapping(zeros_bytes.as_ptr(), zr_v.as_mut_ptr() as *mut u8, zeros_bytes.len());
+        }
+        py.allow_threads(|| pack_q1_g128_from_int4_g64(&q4_v, &sc_v, &zr_v, vocab_size, hidden_dim))
+    };
+    Ok((
+        slice_to_pybytes(py, &shadow.sign_words),
+        slice_to_pybytes(py, &shadow.means_f16),
+        slice_to_pybytes(py, &shadow.scales_f16),
+        slice_to_pybytes(py, &shadow.row_res_l2_f16),
+    ))
 }
 
 #[pyclass]
@@ -798,6 +902,8 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_merge_hi_lo_to_int4, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_int4_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_q1_g128, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pack_q1_g128_from_int4_g64, m)?)?;
     m.add_class::<PyAlignedArena>()?;
     m.add_class::<PyStageBankPacker>()?;
     m.add_class::<PyNvmeSlabReader>()?;

@@ -12,12 +12,20 @@ use half::f16;
 use rayon::prelude::*;
 
 pub const GROUP_SIZE: usize = 64;
+pub const Q1_GROUP_SIZE: usize = 128;
 
 pub struct Packed2Plus2Planes {
     pub hi_words: Vec<u32>,   // [num_rows * (in_dim / 16)]
     pub lo_words: Vec<u32>,   // [num_rows * (in_dim / 16)]
     pub scales_f16: Vec<u16>, // [num_rows * (in_dim / 64)] raw IEEE-754 f16 bits
     pub zeros_f16: Vec<u16>,  // [num_rows * (in_dim / 64)] raw IEEE-754 f16 bits
+}
+
+pub struct PackedQ1G128Shadow {
+    pub sign_words: Vec<u32>,     // [vocab_size * (hidden_dim / 32)]
+    pub means_f16: Vec<u16>,      // [vocab_size * (hidden_dim / 128)] raw IEEE-754 f16 bits
+    pub scales_f16: Vec<u16>,     // [vocab_size * (hidden_dim / 128)] raw IEEE-754 f16 bits
+    pub row_res_l2_f16: Vec<u16>, // [vocab_size] padded upper-bound IEEE-754 f16 bits
 }
 
 /// Spreads 8 x 2-bit pairs in bits `[0..15]` into even nibble slots `[0..1, 4..5, ..., 28..29]`.
@@ -578,9 +586,266 @@ pub fn pack_moe_octa_units(
     (unit_eids, unit_slots, unit_cnt, inv_slots)
 }
 
+#[inline]
+fn pack_q1_g128_group_f32(
+    grp: &[f32],
+    sign_out4: &mut [u32],
+    mean_out: &mut u16,
+    scale_out: &mut u16,
+) -> (f64, f64) {
+    debug_assert_eq!(grp.len(), Q1_GROUP_SIZE);
+    debug_assert_eq!(sign_out4.len(), 4);
+
+    let mut sum_w = 0.0f64;
+    let mut sum_w_sq = 0.0f64;
+    for &v in grp {
+        let vf = v as f64;
+        sum_w += vf;
+        sum_w_sq += vf * vf;
+    }
+    let mu_h = f16::from_f32((sum_w * (1.0 / 128.0)) as f32);
+    let mu = mu_h.to_f32();
+
+    let mut sum_abs = 0.0f64;
+    for (w_idx, slot) in sign_out4.iter_mut().enumerate() {
+        let base = w_idx * 32;
+        let mut bits = 0u32;
+        for j in 0..32 {
+            let d = grp[base + j] - mu;
+            if d >= 0.0 {
+                bits |= 1u32 << j;
+                sum_abs += d as f64;
+            } else {
+                sum_abs -= d as f64;
+            }
+        }
+        *slot = bits;
+    }
+
+    let alpha_h = f16::from_f32((sum_abs * (1.0 / 128.0)) as f32);
+    let alpha = alpha_h.to_f32();
+    *mean_out = mu_h.to_bits();
+    *scale_out = alpha_h.to_bits();
+
+    let mut res_sq = 0.0f64;
+    for (w_idx, &bits) in sign_out4.iter().enumerate() {
+        let base = w_idx * 32;
+        for j in 0..32 {
+            let s = if ((bits >> j) & 1) != 0 { 1.0f32 } else { -1.0f32 };
+            let w_hat = mu + alpha * s;
+            let r = (grp[base + j] as f64) - (w_hat as f64);
+            res_sq += r * r;
+        }
+    }
+    (res_sq, sum_w_sq)
+}
+
+#[inline]
+fn finalize_q1_row_res_l2_f16(row_res_sq: f64, row_w_sq: f64) -> u16 {
+    let exact_r_l2 = row_res_sq.sqrt() as f32;
+    let w_l2 = row_w_sq.sqrt() as f32;
+    let target_ub = exact_r_l2 * 1.002f32 + w_l2 * 1e-6f32;
+    let mut h = f16::from_f32(target_ub);
+    let bits = h.to_bits();
+    if (bits & 0x8000) == 0 && bits < 0x7C00 && h.to_f32() < target_ub {
+        h = f16::from_bits(bits + 1);
+    }
+    h.to_bits()
+}
+
+/// Parallel `rayon` Group-128 `Q1_0` shadow packer for `[vocab_size, hidden_dim]` `f32` matrix.
+///
+/// Decomposes each group of 128 weights into `w_{v,g} = mu_{v,g} * 1 + alpha_{v,g} * s_{v,g} + r_{v,g}`,
+/// storing `sign_words [V, H/32]`, `means_f16 [V, H/128]`, `scales_f16 [V, H/128]`, and certified
+/// upper-bound `row_res_l2_f16 [V]` (`>= 1.002 * ||r_v||_2` rounded UP in IEEE-754 `f16`).
+pub fn pack_q1_g128_f32(weights: &[f32], vocab_size: usize, hidden_dim: usize) -> PackedQ1G128Shadow {
+    assert_eq!(weights.len(), vocab_size * hidden_dim);
+    assert!(
+        hidden_dim > 0 && hidden_dim % Q1_GROUP_SIZE == 0,
+        "hidden_dim must be a positive multiple of 128"
+    );
+
+    let n_groups = hidden_dim / Q1_GROUP_SIZE;
+    let words_per_row = hidden_dim / 32;
+
+    let mut sign_words = vec![0u32; vocab_size * words_per_row];
+    let mut means_f16 = vec![0u16; vocab_size * n_groups];
+    let mut scales_f16 = vec![0u16; vocab_size * n_groups];
+    let mut row_res_l2_f16 = vec![0u16; vocab_size];
+
+    sign_words
+        .par_chunks_mut(words_per_row)
+        .zip(means_f16.par_chunks_mut(n_groups))
+        .zip(scales_f16.par_chunks_mut(n_groups))
+        .zip(row_res_l2_f16.par_iter_mut())
+        .enumerate()
+        .for_each(|(row_idx, (((sign_row, mean_row), scale_row), res_slot))| {
+            let src_row = &weights[row_idx * hidden_dim..(row_idx + 1) * hidden_dim];
+            let mut row_res_sq = 0.0f64;
+            let mut row_w_sq = 0.0f64;
+            for g in 0..n_groups {
+                let grp = &src_row[g * Q1_GROUP_SIZE..(g + 1) * Q1_GROUP_SIZE];
+                let (rs, ws) = pack_q1_g128_group_f32(
+                    grp,
+                    &mut sign_row[g * 4..(g + 1) * 4],
+                    &mut mean_row[g],
+                    &mut scale_row[g],
+                );
+                row_res_sq += rs;
+                row_w_sq += ws;
+            }
+            *res_slot = finalize_q1_row_res_l2_f16(row_res_sq, row_w_sq);
+        });
+
+    PackedQ1G128Shadow {
+        sign_words,
+        means_f16,
+        scales_f16,
+        row_res_l2_f16,
+    }
+}
+
+/// Zero-allocation parallel `rayon` `Q1_0` (`G=128`) packer directly from Group-64 `INT4` (`q4_words, scales_f16, zeros_f16`).
+///
+/// Avoids materializing a `2+ GiB` temporary `[V, H]` `f32` matrix for `248,320 x 2,048` `lm_head` while producing
+/// bit-identical `(sign_words, means_f16, scales_f16, row_res_l2_f16)` to `pack_q1_g128_f32(&dequant_int4_g64_f32(...))`.
+pub fn pack_q1_g128_from_int4_g64(
+    q4_words: &[u32],
+    scales_f16: &[u16],
+    zeros_f16: &[u16],
+    vocab_size: usize,
+    hidden_dim: usize,
+) -> PackedQ1G128Shadow {
+    assert!(
+        hidden_dim > 0 && hidden_dim % Q1_GROUP_SIZE == 0,
+        "hidden_dim must be a positive multiple of 128"
+    );
+    let words4_per_row = hidden_dim / 8;
+    let groups64_per_row = hidden_dim / GROUP_SIZE;
+    assert_eq!(q4_words.len(), vocab_size * words4_per_row);
+    assert_eq!(scales_f16.len(), vocab_size * groups64_per_row);
+    assert_eq!(zeros_f16.len(), vocab_size * groups64_per_row);
+
+    let n_groups128 = hidden_dim / Q1_GROUP_SIZE;
+    let words1_per_row = hidden_dim / 32;
+
+    let mut sign_words = vec![0u32; vocab_size * words1_per_row];
+    let mut means_f16 = vec![0u16; vocab_size * n_groups128];
+    let mut scales_q1_f16 = vec![0u16; vocab_size * n_groups128];
+    let mut row_res_l2_f16 = vec![0u16; vocab_size];
+
+    sign_words
+        .par_chunks_mut(words1_per_row)
+        .zip(means_f16.par_chunks_mut(n_groups128))
+        .zip(scales_q1_f16.par_chunks_mut(n_groups128))
+        .zip(row_res_l2_f16.par_iter_mut())
+        .enumerate()
+        .for_each(|(row_idx, (((sign_row, mean_row), scale_row), res_slot))| {
+            let q4_row = &q4_words[row_idx * words4_per_row..(row_idx + 1) * words4_per_row];
+            let sc_row = &scales_f16[row_idx * groups64_per_row..(row_idx + 1) * groups64_per_row];
+            let zr_row = &zeros_f16[row_idx * groups64_per_row..(row_idx + 1) * groups64_per_row];
+
+            let mut grp_buf = [0.0f32; Q1_GROUP_SIZE];
+            let mut row_res_sq = 0.0f64;
+            let mut row_w_sq = 0.0f64;
+
+            for g128 in 0..n_groups128 {
+                for sub in 0..2 {
+                    let g64 = g128 * 2 + sub;
+                    let s = f16::from_bits(sc_row[g64]).to_f32();
+                    let z = f16::from_bits(zr_row[g64]).to_f32();
+                    for w in 0..8 {
+                        let word = q4_row[g64 * 8 + w];
+                        let dst_base = sub * 64 + w * 8;
+                        for j in 0..8 {
+                            let q4 = ((word >> (4 * j)) & 0xF) as f32;
+                            grp_buf[dst_base + j] = z + s * q4;
+                        }
+                    }
+                }
+                let (rs, ws) = pack_q1_g128_group_f32(
+                    &grp_buf,
+                    &mut sign_row[g128 * 4..(g128 + 1) * 4],
+                    &mut mean_row[g128],
+                    &mut scale_row[g128],
+                );
+                row_res_sq += rs;
+                row_w_sq += ws;
+            }
+            *res_slot = finalize_q1_row_res_l2_f16(row_res_sq, row_w_sq);
+        });
+
+    PackedQ1G128Shadow {
+        sign_words,
+        means_f16,
+        scales_f16: scales_q1_f16,
+        row_res_l2_f16,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pack_q1_g128_and_cauchy_schwarz_certificate() {
+        let vocab_size = 32;
+        let hidden_dim = 256;
+        let mut weights = Vec::with_capacity(vocab_size * hidden_dim);
+        let mut state = 0xCAFE_BABEu64;
+        for _ in 0..(vocab_size * hidden_dim) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 32) as f32) / (u32::MAX as f32) - 0.65;
+            weights.push(u * 0.15);
+        }
+        let (q4, sc, zr) = pack_int4_g64_f32(&weights, vocab_size, hidden_dim);
+        let deq = dequant_int4_g64_f32(&q4, &sc, &zr, vocab_size, hidden_dim);
+
+        let sh_f32 = pack_q1_g128_f32(&deq, vocab_size, hidden_dim);
+        let sh_int4 = pack_q1_g128_from_int4_g64(&q4, &sc, &zr, vocab_size, hidden_dim);
+        assert_eq!(sh_f32.sign_words, sh_int4.sign_words);
+        assert_eq!(sh_f32.means_f16, sh_int4.means_f16);
+        assert_eq!(sh_f32.scales_f16, sh_int4.scales_f16);
+        assert_eq!(sh_f32.row_res_l2_f16, sh_int4.row_res_l2_f16);
+
+        let mut x = Vec::with_capacity(hidden_dim);
+        let mut x_sq = 0.0f32;
+        for _ in 0..hidden_dim {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let xv = (((state >> 32) as f32) / (u32::MAX as f32) - 0.3) * 2.0;
+            x_sq += xv * xv;
+            x.push(xv);
+        }
+        let x_l2 = x_sq.sqrt();
+        let n_groups = hidden_dim / Q1_GROUP_SIZE;
+
+        for v in 0..vocab_size {
+            let mut exact_dot = 0.0f32;
+            let mut approx_dot = 0.0f32;
+            for g in 0..n_groups {
+                let mu = f16::from_bits(sh_f32.means_f16[v * n_groups + g]).to_f32();
+                let alpha = f16::from_bits(sh_f32.scales_f16[v * n_groups + g]).to_f32();
+                for w in 0..4 {
+                    let bits = sh_f32.sign_words[v * (hidden_dim / 32) + g * 4 + w];
+                    for j in 0..32 {
+                        let idx = g * 128 + w * 32 + j;
+                        let s = if ((bits >> j) & 1) != 0 { 1.0f32 } else { -1.0f32 };
+                        exact_dot += deq[v * hidden_dim + idx] * x[idx];
+                        approx_dot += (mu + alpha * s) * x[idx];
+                    }
+                }
+            }
+            let err_l2 = f16::from_bits(sh_f32.row_res_l2_f16[v]).to_f32();
+            let ub = approx_dot + err_l2 * x_l2;
+            assert!(
+                ub >= exact_dot,
+                "Cauchy-Schwarz upper bound violated at row {}: ub={} < exact={}",
+                v,
+                ub,
+                exact_dot
+            );
+        }
+    }
 
     #[test]
     fn test_2plus2_pack_merge_and_unbiased_cold_midpoint() {

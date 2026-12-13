@@ -226,6 +226,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 self.lm_head_lin = TorchDenseLinear(lm_head_w, device=device)
             self.lm_head_wt = self.lm_head_lin
 
+        self.q1_shadow_lm_head: Any = None
         self._token_history: list[int] = []
         self._spec_hist_len: int | None = None
         self._spec_verify_tokens: list[int] | None = None
@@ -684,7 +685,14 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             h = h + self.ple_layer.forward(self._token_history, len(ids_list))
         return h
 
-    def project_logits(self, hidden: Any, *, subset_wt: Any | None = None, already_normed: bool = False) -> Any:
+    def project_logits(
+        self,
+        hidden: Any,
+        *,
+        subset_wt: Any | None = None,
+        already_normed: bool = False,
+        greedy_only: bool = False,
+    ) -> Any:
         if already_normed:
             normed = hidden
         elif self.final_gr is not None:
@@ -695,12 +703,51 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             assert self.final_norm is not None
             normed = self.final_norm(hidden)
 
+        if greedy_only:
+            m_tok = int(normed.reshape(-1, self.hidden_dim).shape[0])
+            if (
+                subset_wt is None
+                and self.vocab_size >= 65536
+                and (self.hidden_dim % 128) == 0
+                and 1 <= m_tok <= 12
+            ):
+                if self.q1_shadow_lm_head is None:
+                    from zeromoe.kernels.q1_shadow_lm_head import Q1ShadowLmHead
+
+                    self.q1_shadow_lm_head = Q1ShadowLmHead.from_dense_linear(
+                        self.lm_head_lin,
+                        backend=self.backend,
+                        device=self.device,
+                    )
+                return self.q1_shadow_lm_head.argmax_certified(normed, exact_int4_head=self.lm_head_lin)
+
+            wt = self.lm_head_wt if subset_wt is None else subset_wt
+            if callable(wt):
+                logits = wt(normed)
+            elif self.backend == "mlx":
+                logits = mx.matmul(normed, wt)
+            else:
+                logits = normed @ wt
+            if self.backend == "mlx":
+                return mx.argmax(logits, axis=-1).astype(mx.int64)
+            return torch.argmax(logits, dim=-1)
+
         wt = self.lm_head_wt if subset_wt is None else subset_wt
         if callable(wt):
             return wt(normed)
         if self.backend == "mlx":
             return mx.matmul(normed, wt)
         return normed @ wt
+
+    def project_greedy_tokens(
+        self,
+        hidden: Any,
+        *,
+        subset_wt: Any | None = None,
+        already_normed: bool = False,
+    ) -> Any:
+        """Return certified exact greedy token IDs (`[M]`), using `Q1ShadowLmHead` for large vocab (`>= 65536`)."""
+        return self.project_logits(hidden, subset_wt=subset_wt, already_normed=already_normed, greedy_only=True)
 
     def forward_with_hidden(
         self,
