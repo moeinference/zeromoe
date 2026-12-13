@@ -28,6 +28,7 @@ from zeromoe.speculate.elb_prefetch import ExpertLookaheadBuffer
 from zeromoe.speculate.expert_tree import (
     AllLayerSketchOracle,
     ExpertTreeBuilder,
+    KFlashExpertTreeBuilder,
     Layer0ExpertOracle,
     SpecTreePlan,
     default_tier_costs,
@@ -242,11 +243,12 @@ class MoESpecEngine:
             self.mtp_runner = NativeMTPRunner(model, gate=eff_gate)
         self.tree_mode: str = str(tree_mode).strip().lower()
         self.sketch_oracle: AllLayerSketchOracle | None = None
-        self.tree_builder: ExpertTreeBuilder | None = None
+        self.tree_builder: ExpertTreeBuilder | KFlashExpertTreeBuilder | None = None
+        self.kflash_builder: KFlashExpertTreeBuilder | None = None
         if self.zmoe_draft_runner is not None:
             t_costs = default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm)
             self.sketch_oracle = AllLayerSketchOracle(model, self.zmoe_draft_runner, tier_costs=t_costs)
-        if self.tree_mode in ("expert", "prob") and self.max_draft_tokens > 0:
+        if self.tree_mode in ("expert", "prob", "kflash") and self.max_draft_tokens > 0:
             oracle: Any = (
                 self.sketch_oracle
                 if self.sketch_oracle is not None
@@ -255,7 +257,22 @@ class MoESpecEngine:
                     tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
                 )
             )
-            self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
+            if self.tree_mode == "kflash":
+                kf_pen = (
+                    0.30
+                    if self.survival_policy.regime == "nvme_ssd"
+                    else (0.18 if self.survival_policy.regime == "pcie_uva" else 0.04)
+                )
+                self.kflash_builder = KFlashExpertTreeBuilder(
+                    oracle=oracle,
+                    max_m=max(4, self.max_draft_tokens + 1),
+                    cold_miss_penalty=kf_pen,
+                    lockout_cycles=32,
+                    update_interval=16,
+                )
+                self.tree_builder = self.kflash_builder
+            else:
+                self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
         self.rss_draft_mode: str = rss_draft_mode
         self.force_rss_only: bool = bool(force_rss_only)
         self.enable_ssd_prefetch: bool = bool(enable_ssd_prefetch)
@@ -550,15 +567,24 @@ class MoESpecEngine:
                         else None
                     )
                     if self.tree_builder is not None and temperature <= 1e-6:
+                        df_top_b = (
+                            max(4, min(16, self.dflash_runner.cfg.selector_top_k or 16))
+                            if (
+                                self.tree_mode == "kflash"
+                                and isinstance(self.dflash_runner, DFlashRunner)
+                                and self.dflash_runner.cfg.is_dflash2
+                            )
+                            else 4
+                        )
                         if pending_df_caps is not None:
                             p_caps, p_nv, p_path = pending_df_caps
                             pending_df_caps = None
                             df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
-                                p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=4, path_indices=p_path
+                                p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
                             )
                         else:
                             df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
-                                cur_tok, max_k=df_cap_k, top_b=4
+                                cur_tok, max_k=df_cap_k, top_b=df_top_b
                             )
                         active_tree = self.tree_builder.build_optimal_for_buckets(
                             cur_tok,
@@ -846,6 +872,15 @@ class MoESpecEngine:
                         > 0
                     ):
                         self._res_masks = None
+                    if self.kflash_builder is not None and active_tree.num_nodes >= 2:
+                        acc_set = set(commit_path)
+                        d_logits = self.kflash_builder._last_node_depth_logits
+                        obs_kf: list[tuple[int, float, int]] = []
+                        for nd_i in range(1, min(active_tree.num_nodes, len(d_logits))):
+                            if active_tree.parent_idx[nd_i] in acc_set:
+                                d_obs, l_obs = d_logits[nd_i]
+                                obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
+                        self.kflash_builder.record_cycle(obs_kf, selected_m=active_tree.num_nodes)
                     if self.dflash_runner is not None:
                         pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
                     if draft_src == "sa":

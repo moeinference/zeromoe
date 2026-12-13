@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from zeromoe.speculate.dflash_runner import DFlashRunner
+from zeromoe.speculate.dflash_runner import (
+    DFlash2CandidateSelector,
+    DFlashProposal,
+    DFlashRunner,
+    GroupedDynamicCausalConv,
+)
 from zeromoe.speculate.eco_gate import EcoTruncationGate
 from zeromoe.speculate.engine import (
     CascadedSpecEngine,
@@ -17,6 +22,7 @@ from zeromoe.speculate.expert_budget import apply_expert_budget_torch, score_dra
 from zeromoe.speculate.expert_tree import (
     AllLayerSketchOracle,
     ExpertTreeBuilder,
+    KFlashExpertTreeBuilder,
     Layer0ExpertOracle,
     SpecTreePlan,
     TierCostWeights,
@@ -38,10 +44,14 @@ from zeromoe.speculate.zmoe_draft import (
 __all__ = [
     "AllLayerSketchOracle",
     "CascadedSpecEngine",
+    "DFlash2CandidateSelector",
+    "DFlashProposal",
     "DFlashRunner",
     "EcoTruncationGate",
     "ExpertTreeBuilder",
     "FRVocabHead",
+    "GroupedDynamicCausalConv",
+    "KFlashExpertTreeBuilder",
     "Layer0ExpertOracle",
     "MoESpecEngine",
     "NativeMTPRunner",
