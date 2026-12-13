@@ -729,36 +729,36 @@ if HAS_TRITON:
                 a_sum = tl.sum(a_t.to(tl.float32), axis=0)
 
                 if t_code >= 0:
-                    w2_base = hot_slot * (K * k2_words4)
-                    s2_base = hot_slot * (K * N_INTER_GROUPS)
-                    col_w = (g2 * 8 + offs_w4_2)[None, :]
-                    packed = tl.load(
-                        hot_w2_ptr + w2_base + offs_n2[:, None] * k2_words4 + col_w, mask=mask_n2[:, None], other=0
+                    w2_base_h = hot_slot * (K * k2_words4)
+                    s2_base_h = hot_slot * (K * N_INTER_GROUPS)
+                    col_wh = (g2 * 8 + offs_w4_2)[None, :]
+                    packed_h = tl.load(
+                        hot_w2_ptr + w2_base_h + offs_n2[:, None] * k2_words4 + col_wh, mask=mask_n2[:, None], other=0
                     )
-                    qw = tl.reshape(
-                        ((packed[:, :, None] >> shifts4_2[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N2, 64)
+                    qw_h = tl.reshape(
+                        ((packed_h[:, :, None] >> shifts4_2[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N2, 64)
                     )
-                    dot_q = tl.dot(qw, a_t)
-                    sc = tl.load(hot_s2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
+                    dot_qh = tl.dot(qw_h, a_t)
+                    sc = tl.load(hot_s2_ptr + s2_base_h + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
                         tl.float32
                     )
-                    zp = tl.load(hot_z2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
+                    zp = tl.load(hot_z2_ptr + s2_base_h + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
                         tl.float32
                     )
-                    acc2 += dot_q * sc[:, None] + zp[:, None] * a_sum[None, :]
+                    acc2 += dot_qh * sc[:, None] + zp[:, None] * a_sum[None, :]
                 else:
-                    w2_base = cold_slot * (K * k2_words2)
-                    s2_base = cold_slot * (K * N_INTER_GROUPS)
-                    col_w = (g2 * 4 + offs_w2_2)[None, :]
-                    packed = tl.load(
-                        cold_w2_ptr + w2_base + offs_n2[:, None] * k2_words2 + col_w, mask=mask_n2[:, None], other=0
+                    w2_base_c = cold_slot * (K * k2_words2)
+                    s2_base_c = cold_slot * (K * N_INTER_GROUPS)
+                    col_wc = (g2 * 4 + offs_w2_2)[None, :]
+                    packed_c = tl.load(
+                        cold_w2_ptr + w2_base_c + offs_n2[:, None] * k2_words2 + col_wc, mask=mask_n2[:, None], other=0
                     )
-                    q_hi = tl.reshape((packed[:, :, None] >> shifts2_2[None, None, :]) & 0x3, (BLOCK_N2, 64))
+                    q_hi = tl.reshape((packed_c[:, :, None] >> shifts2_2[None, None, :]) & 0x3, (BLOCK_N2, 64))
                     sc_r = tl.load(
-                        cold_s2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
+                        cold_s2_ptr + s2_base_c + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
                     ).to(tl.float32)
                     zp_r = tl.load(
-                        cold_z2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
+                        cold_z2_ptr + s2_base_c + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
                     ).to(tl.float32)
 
                     if HAS_COLD_MID:
@@ -770,20 +770,20 @@ if HAS_TRITON:
                             other=0,
                         )
                         q_mid = tl.reshape((mp[:, :, None] >> shifts1_2[None, None, :]) & 0x1, (BLOCK_N2, 64))
-                        qw = ((q_hi << 1) | q_mid).to(COMPUTE_DT)
-                        dot_q = tl.dot(qw, a_t)
-                        acc2 += dot_q * (2.0 * sc_r)[:, None] + (zp_r + 0.5 * sc_r)[:, None] * a_sum[None, :]
+                        qw_c = ((q_hi << 1) | q_mid).to(COMPUTE_DT)
+                        dot_qc = tl.dot(qw_c, a_t)
+                        acc2 += dot_qc * (2.0 * sc_r)[:, None] + (zp_r + 0.5 * sc_r)[:, None] * a_sum[None, :]
                     elif USE_GAUSSIAN_LUT:
-                        qw = tl.where(
+                        qw_c = tl.where(
                             q_hi == 0,
                             2.45,
                             tl.where(q_hi == 1, 5.85, tl.where(q_hi == 2, 9.15, 12.55)),
                         ).to(COMPUTE_DT)
-                        dot_q = tl.dot(qw, a_t)
-                        acc2 += dot_q * sc_r[:, None] + zp_r[:, None] * a_sum[None, :]
+                        dot_qc = tl.dot(qw_c, a_t)
+                        acc2 += dot_qc * sc_r[:, None] + zp_r[:, None] * a_sum[None, :]
                     else:
-                        dot_q = tl.dot(q_hi.to(COMPUTE_DT), a_t)
-                        acc2 += dot_q * (4.0 * sc_r)[:, None] + (zp_r + 1.5 * sc_r)[:, None] * a_sum[None, :]
+                        dot_qc = tl.dot(q_hi.to(COMPUTE_DT), a_t)
+                        acc2 += dot_qc * (4.0 * sc_r)[:, None] + (zp_r + 1.5 * sc_r)[:, None] * a_sum[None, :]
 
             if (HAS_HOT_OUT_2 and (t_code >= 0)) or (HAS_COLD_OUT_2 and (t_code < 0)):
                 offs_ko = tl.arange(0, K_OUT_PAD)
