@@ -253,6 +253,7 @@ def compute_zeromoe_draft_step_loss(
     router_topk: torch.Tensor,
     fr_subset_wt: Any,
     anchor_Indices: torch.Tensor,
+    gdn_anchor_states: torch.Tensor | None = None,
     gamma_decay: float = 0.88,
     weaver_weight: float = 0.70,
     router_weight: float = 0.40,
@@ -284,7 +285,9 @@ def compute_zeromoe_draft_step_loss(
     b_arange = torch.arange(bsz, device=device, dtype=torch.int64)[:, None]
     anchor_embs = seq_token_embs[b_arange, p_idx]  # [B, N_anc, H_emb]
 
-    h_draft, z_vocab = draft_model.forward_trunk_blocks(tapped_ctx, anchor_embs, last_ctx)
+    h_draft, z_vocab = draft_model.forward_trunk_blocks(
+        tapped_ctx, anchor_embs, last_ctx, gdn_anchor_states=gdn_anchor_states
+    )
     # `z_vocab`: [B, N_anc, K, H_emb]
 
     j_offs = torch.arange(k_draft, device=device, dtype=torch.int64).view(1, 1, k_draft)
@@ -420,6 +423,7 @@ def compute_zeromoe_draft_v2_step_loss(
     router_topk: torch.Tensor,
     full_lm_head_wt: torch.Tensor,
     anchor_Indices: torch.Tensor,
+    gdn_anchor_states: torch.Tensor | None = None,
     stage: str = "trunk",
     gamma_decay: float = 0.88,
     hard_ce_weight: float = 0.70,
@@ -453,7 +457,9 @@ def compute_zeromoe_draft_v2_step_loss(
     b_arange = torch.arange(bsz, device=device, dtype=torch.int64)[:, None]
     anchor_embs = seq_token_embs[b_arange, p_idx]
 
-    h_draft, z_vocab = draft_model.forward_trunk_blocks(tapped_ctx, anchor_embs, last_ctx)
+    h_draft, z_vocab = draft_model.forward_trunk_blocks(
+        tapped_ctx, anchor_embs, last_ctx, gdn_anchor_states=gdn_anchor_states
+    )
     # `z_vocab`: [B, N_anc, K, H_emb]
 
     j_offs = torch.arange(k_draft, device=device, dtype=torch.int64).view(1, 1, k_draft)
@@ -952,6 +958,97 @@ def collect_teacher_batch(
         teacher._cg_enabled = saved_cg
 
 
+@torch.no_grad()
+def collect_teacher_batch_with_gdn(
+    teacher: HybridMoEModel,
+    sequences: list[list[int]],
+    capture_layer_ids: tuple[int, ...],
+    *,
+    anchor_indices: torch.Tensor,
+    gdn_layer_ids: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass segmented teacher prefill capturing exact `S_{P-1}` GDN states at `anchor_indices` (`ReaDy`).
+
+    Processes each sequence token exactly once (`0` `[T, H_v, D_v, D_k]` full-sequence state dump!).
+    """
+    saved_cg = bool(getattr(teacher, "_cg_enabled", False))
+    teacher._cg_enabled = False
+    try:
+        teacher.set_dflash_capture_layers(capture_layer_ids)
+        tapped_list: list[torch.Tensor] = []
+        emb_list: list[torch.Tensor] = []
+        norm_h_list: list[torch.Tensor] = []
+        router_list: list[torch.Tensor] = []
+        gdn_batch_list: list[torch.Tensor] = []
+
+        anc_cpu = anchor_indices.detach().cpu().tolist()
+        for b_idx, seq in enumerate(sequences):
+            t_len = len(seq)
+            p_list = [int(p) for p in anc_cpu[b_idx]]
+            last_ctx_set = sorted({max(0, min(t_len - 1, p - 1)) for p in p_list})
+
+            teacher.reset_cache()
+            traces = teacher.set_router_record(True)
+            tapped_chunks: list[torch.Tensor] = []
+            out_h_chunks: list[torch.Tensor] = []
+            saved_states: dict[int, torch.Tensor] = {}
+            cur_s = 0
+            try:
+                for cut_end in last_ctx_set:
+                    chunk = seq[cur_s : cut_end + 1]
+                    if chunk:
+                        _, out_c = teacher.forward_with_hidden(
+                            chunk, enable_nvme_lookahead=False, last_logits_only=True
+                        )
+                        caps_c = [t.detach() for t in teacher._dflash_captured_layers]
+                        tapped_chunks.append(torch.cat(caps_c, dim=-1))
+                        out_h_chunks.append(out_c.detach())
+                        cur_s = cut_end + 1
+                    st_snap = torch.stack(
+                        [teacher.blocks[lid].mixer._state.detach().clone() for lid in gdn_layer_ids], dim=0
+                    )
+                    saved_states[cut_end] = st_snap
+
+                if cur_s < t_len:
+                    tail = seq[cur_s:t_len]
+                    _, out_t = teacher.forward_with_hidden(tail, enable_nvme_lookahead=False, last_logits_only=True)
+                    caps_t = [t.detach() for t in teacher._dflash_captured_layers]
+                    tapped_chunks.append(torch.cat(caps_t, dim=-1))
+                    out_h_chunks.append(out_t.detach())
+            finally:
+                teacher.set_router_record(False)
+
+            tapped_list.append(torch.cat(tapped_chunks, dim=0))
+            emb_list.append(teacher.lookup_token_embeddings(seq).detach())
+            out_hidden = torch.cat(out_h_chunks, dim=0)
+            if teacher.final_gr is not None:
+                h4 = out_hidden.reshape(t_len, teacher.num_streams, teacher.hidden_dim)
+                normed, _ = teacher.final_gr.read(h4)
+                norm_h_list.append(normed.detach())
+            elif teacher.mtp_weights is not None and teacher.mtp_weights.kind == "qwen3_next":
+                norm_h_list.append(out_hidden.detach())
+            else:
+                assert teacher.final_norm is not None
+                norm_h_list.append(teacher.final_norm(out_hidden).detach())
+
+            per_l = [torch.cat(tr, dim=0).to(torch.int64) for tr in traces]
+            router_list.append(torch.stack(per_l, dim=1))
+            seq_gdn = torch.stack(
+                [saved_states[max(0, min(t_len - 1, p - 1))] for p in p_list], dim=0
+            )  # [N_anc, N_gdn, H_v, D_v, D_k]
+            gdn_batch_list.append(seq_gdn)
+
+        return (
+            torch.stack(tapped_list, dim=0),
+            torch.stack(emb_list, dim=0),
+            torch.stack(norm_h_list, dim=0),
+            torch.stack(router_list, dim=0),
+            torch.stack(gdn_batch_list, dim=0),
+        )
+    finally:
+        teacher._cg_enabled = saved_cg
+
+
 def evaluate_live_spec_engine(
     teacher: HybridMoEModel,
     draft_model: ZeroMoEDraftTorchModel,
@@ -1027,12 +1124,20 @@ def evaluate_live_spec_engine(
             if len(res.output_tokens) >= 4:
                 teacher.reset_cache()
                 teacher.set_dflash_capture_layers(runner.cfg.target_layer_ids)
-                with torch.no_grad():
-                    teacher.forward_with_hidden(full_seq[:-1], enable_nvme_lookahead=False, last_logits_only=True)
-                caps_all = [t.detach() for t in teacher._dflash_captured_layers]
                 runner.reset_state()
                 runner.prepare_prompt(p_ids)
-                runner.ingest_target_features(caps_all, n_valid=len(p_ids))
+                if runner._has_gdn_reader:
+                    with torch.no_grad():
+                        teacher.forward_with_hidden(p_ids, enable_nvme_lookahead=False, last_logits_only=True)
+                    runner.ingest_target_features(
+                        [t.detach() for t in teacher._dflash_captured_layers], n_valid=len(p_ids)
+                    )
+                    caps_all = None
+                else:
+                    with torch.no_grad():
+                        teacher.forward_with_hidden(full_seq[:-1], enable_nvme_lookahead=False, last_logits_only=True)
+                    caps_all = [t.detach() for t in teacher._dflash_captured_layers]
+                    runner.ingest_target_features(caps_all, n_valid=len(p_ids))
                 cur = len(p_ids)
                 v_steps = 0
                 tot_acc = 0
@@ -1055,9 +1160,18 @@ def evaluate_live_spec_engine(
                     gain = n_match + 1
                     v_steps += 1
                     tot_acc += gain
-                    end_c = min(cur + gain, int(caps_all[0].shape[0]))
+                    end_c = min(cur + gain, len(full_seq) - 1)
                     if end_c > cur:
-                        runner.ingest_target_features([c[cur:end_c] for c in caps_all], n_valid=end_c - cur)
+                        if caps_all is None:
+                            with torch.no_grad():
+                                teacher.forward_with_hidden(
+                                    full_seq[cur:end_c], enable_nvme_lookahead=False, last_logits_only=True
+                                )
+                            runner.ingest_target_features(
+                                [t.detach() for t in teacher._dflash_captured_layers], n_valid=end_c - cur
+                            )
+                        else:
+                            runner.ingest_target_features([c[cur:end_c] for c in caps_all], n_valid=end_c - cur)
                     cur += gain
                 if v_steps > 0:
                     r_tpv = float(tot_acc) / float(v_steps)
@@ -1145,7 +1259,12 @@ def load_checkpoint_into(
 
     wt_p = ckpt_dir / ZMOE_DRAFT_WEIGHTS_FILENAME
     sd = load_file(str(wt_p), device="cpu")
-    draft_model.load_state_dict(sd, strict=True)
+    incompat = draft_model.load_state_dict(sd, strict=False)
+    allowed_missing = {"gdn_q_probe", "gdn_in_norm.weight", "gdn_down.weight", "gdn_out_proj.weight"}
+    unexpected = list(incompat.unexpected_keys)
+    bad_missing = [k for k in incompat.missing_keys if k not in allowed_missing]
+    if unexpected or bad_missing:
+        raise RuntimeError(f"Checkpoint key mismatch: missing={bad_missing}, unexpected={unexpected}")
 
     tr_p = ckpt_dir / "trainer_state.pt"
     if tr_p.exists():
@@ -1212,6 +1331,24 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.resume and (latest_dir / ZMOE_DRAFT_CONFIG_FILENAME).exists():
         cfg = ZeroMoEDraftConfig.load(latest_dir)
+        if bool(args.use_gdn_state_reader) and not cfg.use_gdn_state_reader:
+            gdn_up = ZeroMoEDraftConfig.for_target_model(
+                teacher,
+                use_gdn_state_reader=True,
+                gdn_state_rank=args.gdn_state_rank,
+            )
+            cfg = ZeroMoEDraftConfig.from_dict(
+                {
+                    **cfg.to_dict(),
+                    "version": 2,
+                    "use_gdn_state_reader": gdn_up.use_gdn_state_reader,
+                    "gdn_state_rank": gdn_up.gdn_state_rank,
+                    "gdn_layer_ids": list(gdn_up.gdn_layer_ids),
+                    "gdn_num_heads": gdn_up.gdn_num_heads,
+                    "gdn_head_k_dim": gdn_up.gdn_head_k_dim,
+                    "gdn_head_v_dim": gdn_up.gdn_head_v_dim,
+                }
+            )
     else:
         cfg = ZeroMoEDraftConfig.for_target_model(
             teacher,
@@ -1229,6 +1366,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             top_c=args.top_c,
             fr_vocab_size=args.fr_vocab_size,
             per_tap_norm=bool(args.per_tap_norm),
+            use_gdn_state_reader=bool(args.use_gdn_state_reader),
+            gdn_state_rank=args.gdn_state_rank,
         )
 
     use_v2_loss = not bool(args.legacy_v1_loss)
@@ -1344,6 +1483,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         router_topk: torch.Tensor,
         anc_idx: torch.Tensor,
         cur_step: int,
+        gdn_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, DraftLossMetrics]:
         ss_prob = min(0.30, 0.05 + 0.25 * (cur_step / float(max(1, args.warmup_steps * 4))))
         if use_v2_loss:
@@ -1356,6 +1496,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 router_topk=router_topk,
                 full_lm_head_wt=full_lm_head_wt,
                 anchor_Indices=anc_idx,
+                gdn_anchor_states=gdn_states,
                 stage=stage,
                 hard_ce_weight=args.hard_ce_weight,
                 kl_temp=args.kl_temp,
@@ -1371,13 +1512,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             router_topk=router_topk,
             fr_subset_wt=fr_subset_wt,
             anchor_Indices=anc_idx,
+            gdn_anchor_states=gdn_states,
             sched_sample_prob=ss_prob,
         )
 
-    def _fetch_microbatch(
-        use_on_policy: bool, g_idx: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        nonlocal teacher_tokens_processed, teacher_batches
+    def _fetch_sequences(use_on_policy: bool, g_idx: int) -> tuple[list[list[int]], int]:
         seqs: list[list[int]] = []
         on_policy_start = 0
         for b_i in range(args.micro_batch):
@@ -1404,10 +1543,30 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 seqs.append(roll[: args.seq_len])
             else:
                 seqs.append(raw_seq)
-        tc, se, nh, rt = collect_teacher_batch(teacher, seqs, cfg.target_layer_ids)
+        return seqs, on_policy_start
+
+    def _fetch_microbatch(
+        use_on_policy: bool,
+        g_idx: int,
+        anc_override: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None]:
+        nonlocal teacher_tokens_processed, teacher_batches
+        seqs, on_policy_start = _fetch_sequences(use_on_policy, g_idx)
+        if cfg.use_gdn_state_reader and len(cfg.gdn_layer_ids) > 0 and anc_override is not None:
+            tc, se, nh, rt, gs = collect_teacher_batch_with_gdn(
+                teacher,
+                seqs,
+                cfg.target_layer_ids,
+                anchor_indices=anc_override,
+                gdn_layer_ids=cfg.gdn_layer_ids,
+            )
+            gdn_st: torch.Tensor | None = gs
+        else:
+            tc, se, nh, rt = collect_teacher_batch(teacher, seqs, cfg.target_layer_ids)
+            gdn_st = None
         teacher_tokens_processed += args.micro_batch * args.seq_len
         teacher_batches += 1
-        return tc.to(draft_dtype), se.to(draft_dtype), nh, rt, on_policy_start
+        return tc.to(draft_dtype), se.to(draft_dtype), nh, rt, on_policy_start, gdn_st
 
     def _make_perm(op_start: int) -> torch.Tensor:
         rows: list[torch.Tensor] = []
@@ -1578,18 +1737,27 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 accum_ok = True
                 step_m_list: list[DraftLossMetrics] = []
                 for g_idx in range(args.grad_accum):
-                    tapped_ctx, seq_embs, norm_h, router_topk, op_start = _fetch_microbatch(use_on_policy, g_idx)
-                    anc_idx = _make_perm(op_start)[:, :n_anc]
-                    loss, m_step = _compute_loss(tapped_ctx, seq_embs, norm_h, router_topk, anc_idx, step)
+                    pre_anc = (
+                        _make_perm(0)[:, :n_anc]
+                        if (cfg.use_gdn_state_reader and len(cfg.gdn_layer_ids) > 0)
+                        else None
+                    )
+                    tapped_ctx, seq_embs, norm_h, router_topk, op_start, gdn_st = _fetch_microbatch(
+                        use_on_policy, g_idx, anc_override=pre_anc
+                    )
+                    anc_idx = pre_anc if pre_anc is not None else _make_perm(op_start)[:, :n_anc]
+                    loss, m_step = _compute_loss(
+                        tapped_ctx, seq_embs, norm_h, router_topk, anc_idx, step, gdn_states=gdn_st
+                    )
                     if not torch.isfinite(loss):
                         print(f"[ZeroMoE-Train] Warning: non-finite loss at step={step}; skipping batch.", flush=True)
                         accum_ok = False
-                        del tapped_ctx, seq_embs, norm_h, router_topk
+                        del tapped_ctx, seq_embs, norm_h, router_topk, gdn_st
                         break
                     (loss / float(args.grad_accum)).backward()
                     step_m_list.append(m_step)
                     draft_targets_processed += args.micro_batch * n_anc * k_draft
-                    del tapped_ctx, seq_embs, norm_h, router_topk, loss
+                    del tapped_ctx, seq_embs, norm_h, router_topk, gdn_st, loss
 
                 if not accum_ok or not step_m_list:
                     optimizer.zero_grad(set_to_none=True)
@@ -1602,14 +1770,14 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     break
             else:
                 batch_cache = [_fetch_microbatch(use_on_policy, g_idx) for g_idx in range(args.grad_accum)]
-                perms_per_g = [_make_perm(op_start) for *_rest, op_start in batch_cache]
+                perms_per_g = [_make_perm(op_start) for *_rest, op_start, _gs in batch_cache]
                 for pass_idx in range(student_passes):
                     if step >= args.max_steps or (time.monotonic() - t_start) >= max_sec or kill_gate_triggered:
                         break
                     optimizer.zero_grad(set_to_none=True)
                     accum_ok = True
                     step_m_list = []
-                    for g_idx, (tapped_ctx, seq_embs, norm_h, router_topk, _op_s) in enumerate(batch_cache):
+                    for g_idx, (tapped_ctx, seq_embs, norm_h, router_topk, _op_s, _gs) in enumerate(batch_cache):
                         perm_b = perms_per_g[g_idx]
                         start_col = (pass_idx * n_anc) % max_valid_p
                         cols = (torch.arange(n_anc, device=device) + start_col) % max_valid_p
@@ -1746,6 +1914,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-k-kl", type=int, default=64, help="Top-K teacher logits for sharpened KL in v2 loss")
     p.add_argument("--vocab-chunk-size", type=int, default=512, help="Chunk size for full-vocab projection (<1 GiB)")
     p.add_argument("--per-tap-norm", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--use-gdn-state-reader",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable ReaDy (arXiv:2610.20503) recurrent GDN state summary reader",
+    )
+    p.add_argument("--gdn-state-rank", type=int, default=64, help="Low-rank projection dim for GDN state reader")
     p.add_argument("--kill-after-min", type=float, default=45.0, help="Hard kill-gate check time in minutes (0=off)")
     p.add_argument("--min-kill-raw-tpv", type=float, default=2.5, help="Minimum held-out raw_linear_tpv at kill-gate")
     p.add_argument("--max-hours", type=float, default=9.0)

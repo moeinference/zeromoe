@@ -521,3 +521,169 @@ def test_soft_mtp_ste_propagates_nonzero_grad_across_draft_positions(tmp_path: P
     assert metrics.total_loss > 0.0
     assert draft.out_proj.weight.grad is not None
     assert float(draft.out_proj.weight.grad.abs().sum().item()) > 0.0
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="No MLX")),
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")),
+    ],
+)
+def test_zmoe_draft_gdn_state_reader_zero_init_backwards_compatible(
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    slab_dir = tmp_path / f"rea_dy_{backend}.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+
+    # 1. Legacy checkpoint WITHOUT `gdn_*` weights in safetensors, loaded with `use_gdn_state_reader=False`
+    model_base = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0, backend=backend)
+    base_cfg = _write_synthetic_zmoe_draft_safetensors(slab_dir, model_base, seed=19)
+    assert base_cfg.use_gdn_state_reader is False
+    runner_base = ZeroMoEDraftRunner(model_base, slab_dir)
+
+    prompt = [2, 5, 9, 13, 17, 21, 25, 29]
+    model_base.reset_cache()
+    model_base.set_dflash_capture_layers(base_cfg.target_layer_ids)
+    model_base.forward_with_hidden(prompt, enable_nvme_lookahead=False, last_logits_only=True)
+    caps_base = list(model_base._dflash_captured_layers)
+    runner_base.reset_state()
+    runner_base.prepare_prompt(prompt)
+    runner_base.ingest_target_features(caps_base, n_valid=len(prompt))
+    base_toks, base_probs = runner_base.draft_block_topk(33, max_k=4, top_b=2)
+
+    # 2. Upgrading config to `use_gdn_state_reader=True` against a legacy checkpoint missing `gdn_*` tensors
+    #    must succeed cleanly and produce bit-identical drafts (`0.0` drift from zero-init output projection).
+    gdn_cfg = ZeroMoEDraftConfig.for_target_model(
+        model_base,
+        block_size=base_cfg.block_size,
+        n_taps=len(base_cfg.target_layer_ids),
+        d_model=base_cfg.d_model,
+        d_ff=base_cfg.d_ff,
+        n_layers=base_cfg.n_layers,
+        n_q_heads=base_cfg.n_q_heads,
+        n_kv_heads=base_cfg.n_kv_heads,
+        weaver_dim=base_cfg.weaver_dim,
+        weaver_ff=base_cfg.weaver_ff,
+        weaver_layers=base_cfg.weaver_layers,
+        weaver_heads=base_cfg.weaver_heads,
+        router_rank=base_cfg.router_rank,
+        top_c=base_cfg.top_c,
+        max_ctx=base_cfg.max_ctx,
+        fr_vocab_size=base_cfg.fr_vocab_size,
+        per_tap_norm=base_cfg.per_tap_norm,
+        use_gdn_state_reader=True,
+        gdn_state_rank=16,
+    )
+    assert gdn_cfg.use_gdn_state_reader is True
+    assert len(gdn_cfg.gdn_layer_ids) >= 1
+    assert gdn_cfg.gdn_num_heads > 0 and gdn_cfg.gdn_head_k_dim > 0 and gdn_cfg.gdn_head_v_dim > 0
+    gdn_cfg.save(slab_dir)
+
+    runner_compat = ZeroMoEDraftRunner(model_base, slab_dir)
+    runner_compat.reset_state()
+    runner_compat.prepare_prompt(prompt)
+    runner_compat.ingest_target_features(caps_base, n_valid=len(prompt))
+    compat_toks, compat_probs = runner_compat.draft_block_topk(33, max_k=4, top_b=2)
+    assert compat_toks == base_toks
+    assert np.allclose(np.asarray(compat_probs), np.asarray(base_probs), atol=1e-6)
+
+    # 3. On PyTorch, verify zero-init `ZeroMoEDraftTorchModel` forward equivalence, non-zero gradient flow
+    #    through `gdn_out_proj` -> `gdn_down` -> `gdn_q_probe`, and runtime export/execution with active GDN weights.
+    if HAS_TORCH and backend == "torch":
+        import torch
+
+        from zeromoe.speculate.zmoe_draft import ZeroMoEDraftTorchModel
+        from zeromoe.train.train_zeromoe_draft import (
+            collect_teacher_batch_with_gdn,
+            compute_zeromoe_draft_v2_step_loss,
+            materialize_full_lm_head,
+        )
+
+        torch.manual_seed(23)
+        teacher_cpu = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0, backend="torch", device="cpu")
+        draft_gdn = ZeroMoEDraftTorchModel(gdn_cfg)
+        assert draft_gdn.gdn_out_proj is not None
+        assert float(draft_gdn.gdn_out_proj.weight.abs().max().item()) == 0.0
+
+        seqs = [[int((3 * i + 7) % teacher_cpu.vocab_size) for i in range(20)]]
+        anc = torch.tensor([[3, 8, 12]], dtype=torch.int64)
+        tapped, embs, norm_h, r_topk, gdn_states = collect_teacher_batch_with_gdn(
+            teacher_cpu,
+            seqs,
+            gdn_cfg.target_layer_ids,
+            anchor_indices=anc,
+            gdn_layer_ids=gdn_cfg.gdn_layer_ids,
+        )
+        assert gdn_states.shape == (
+            1,
+            3,
+            len(gdn_cfg.gdn_layer_ids),
+            gdn_cfg.gdn_num_heads,
+            gdn_cfg.gdn_head_v_dim,
+            gdn_cfg.gdn_head_k_dim,
+        )
+        # Verify captured anchor state is non-zero after recurrent GDN prefill
+        assert float(gdn_states.abs().sum().item()) > 0.0
+
+        # Zero-init `gdn_out_proj` produces bit-exact trunk output vs `gdn_anchor_states=None`
+        b_ar = torch.arange(1, dtype=torch.int64)[:, None]
+        anc_embs = embs[b_ar, anc]
+        h_no_gdn, z_no_gdn = draft_gdn.forward_trunk_blocks(tapped, anc_embs, anc - 1, gdn_anchor_states=None)
+        h_zero_gdn, z_zero_gdn = draft_gdn.forward_trunk_blocks(
+            tapped, anc_embs, anc - 1, gdn_anchor_states=gdn_states
+        )
+        assert torch.equal(h_no_gdn, h_zero_gdn)
+        assert torch.equal(z_no_gdn, z_zero_gdn)
+
+        # Step 0 updates `gdn_out_proj.weight`; Step 1 propagates non-zero gradients into `gdn_down` & `gdn_q_probe`!
+        w_full = materialize_full_lm_head(teacher_cpu, dtype=torch.float32, device=torch.device("cpu"))
+        draft_gdn._train_sub_emb_table = teacher_cpu.lookup_token_embeddings(
+            list(range(teacher_cpu.vocab_size))
+        ).detach()
+        opt = torch.optim.AdamW(draft_gdn.parameters(), lr=5e-3)
+        for step_i in range(2):
+            opt.zero_grad()
+            loss, _ = compute_zeromoe_draft_v2_step_loss(
+                draft_gdn,
+                tapped_ctx=tapped,
+                seq_token_embs=embs,
+                teacher_normed_h=norm_h,
+                router_topk=r_topk,
+                full_lm_head_wt=w_full,
+                anchor_Indices=anc,
+                gdn_anchor_states=gdn_states,
+                stage="joint",
+                vocab_chunk_size=16,
+            )
+            loss.backward()
+            if step_i == 0:
+                assert draft_gdn.gdn_out_proj.weight.grad is not None
+                assert float(draft_gdn.gdn_out_proj.weight.grad.abs().sum().item()) > 0.0
+            else:
+                assert draft_gdn.gdn_down is not None and draft_gdn.gdn_down.weight.grad is not None
+                assert draft_gdn.gdn_q_probe is not None and draft_gdn.gdn_q_probe.grad is not None
+                assert float(draft_gdn.gdn_down.weight.grad.abs().sum().item()) > 0.0
+                assert float(draft_gdn.gdn_q_probe.grad.abs().sum().item()) > 0.0
+            opt.step()
+
+        # Export trained non-zero GDN reader and verify lossless MoESpecEngine verification parity
+        draft_gdn.eval()
+        draft_gdn.export_safetensors(slab_dir, dtype=torch.float32)
+        eng_gt = MoESpecEngine(model_base, max_draft_tokens=0, enable_dflash=False)
+        res_gt = eng_gt.generate(prompt, max_new_tokens=16, use_radix_cache=False)
+
+        model_spec = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0, backend="torch")
+        eng_spec = MoESpecEngine(
+            model_spec,
+            max_draft_tokens=4,
+            enable_suffix_automaton=False,
+            eco_gate=EcoTruncationGate(regime="hbm_device", min_gain_over_1tok=0.05, draft_cost_ratio=0.01),
+            tree_mode="expert",
+        )
+        assert eng_spec.zmoe_draft_runner is not None
+        assert eng_spec.zmoe_draft_runner._has_gdn_reader is True
+        res_spec = eng_spec.generate(prompt, max_new_tokens=16, use_radix_cache=False)
+        assert res_spec.output_tokens == res_gt.output_tokens
+

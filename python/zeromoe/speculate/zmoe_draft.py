@@ -56,6 +56,20 @@ def default_target_layer_ids(num_layers: int, n_taps: int = 6) -> tuple[int, ...
     return tuple(ids)
 
 
+def default_gdn_layer_ids(model: Any, max_gdn_taps: int = 4) -> tuple[int, ...]:
+    """Select up to `max_gdn_taps` evenly spaced `GatedDeltaNetMixer` layer indices from `model` (`ReaDy`)."""
+    all_gdn = [
+        i
+        for i, blk in enumerate(getattr(model, "blocks", ()))
+        if hasattr(blk.mixer, "dk") and hasattr(blk.mixer, "dv") and hasattr(blk.mixer, "_state")
+    ]
+    if not all_gdn:
+        return ()
+    k = min(len(all_gdn), max(1, int(max_gdn_taps)))
+    rel = default_target_layer_ids(len(all_gdn), n_taps=k)
+    return tuple(int(all_gdn[idx]) for idx in rel)
+
+
 @dataclass(frozen=True)
 class ZeroMoEDraftConfig:
     version: int = 1
@@ -83,6 +97,12 @@ class ZeroMoEDraftConfig:
     target_top_k: int = 8
     fr_vocab_size: int = 49152
     per_tap_norm: bool = False
+    use_gdn_state_reader: bool = False
+    gdn_state_rank: int = 64
+    gdn_layer_ids: tuple[int, ...] = ()
+    gdn_num_heads: int = 0
+    gdn_head_k_dim: int = 0
+    gdn_head_v_dim: int = 0
 
     @classmethod
     def for_target_model(
@@ -105,6 +125,9 @@ class ZeroMoEDraftConfig:
         max_ctx: int = 4096,
         fr_vocab_size: int = 0,
         per_tap_norm: bool = True,
+        use_gdn_state_reader: bool = False,
+        gdn_state_rank: int = 64,
+        max_gdn_taps: int = 4,
     ) -> ZeroMoEDraftConfig:
         num_l = len(model.blocks)
         h_emb = int(model.hidden_dim)
@@ -122,8 +145,16 @@ class ZeroMoEDraftConfig:
             raise ValueError(f"d_model={d_model} must be divisible by n_q_heads={n_q_heads} with even head_dim")
         eff_fr = int(model.vocab_size) if int(fr_vocab_size) <= 0 else min(int(fr_vocab_size), int(model.vocab_size))
         use_ptn = bool(per_tap_norm)
+        gdn_ids = default_gdn_layer_ids(model, max_gdn_taps=max_gdn_taps) if bool(use_gdn_state_reader) else ()
+        eff_gdn = len(gdn_ids) > 0
+        gdn_nh = gdn_dk = gdn_dv = 0
+        if eff_gdn:
+            m0 = model.blocks[gdn_ids[0]].mixer
+            gdn_nh = int(m0.num_heads)
+            gdn_dk = int(m0.dk)
+            gdn_dv = int(m0.dv)
         return cls(
-            version=2 if use_ptn else 1,
+            version=2 if (use_ptn or eff_gdn) else 1,
             block_size=int(block_size),
             target_layer_ids=default_target_layer_ids(num_l, n_taps=n_taps),
             target_hidden_size=h_tap,
@@ -147,11 +178,18 @@ class ZeroMoEDraftConfig:
             target_top_k=top_k,
             fr_vocab_size=eff_fr,
             per_tap_norm=use_ptn,
+            use_gdn_state_reader=eff_gdn,
+            gdn_state_rank=max(8, int(gdn_state_rank)),
+            gdn_layer_ids=gdn_ids,
+            gdn_num_heads=gdn_nh,
+            gdn_head_k_dim=gdn_dk,
+            gdn_head_v_dim=gdn_dv,
         )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["target_layer_ids"] = list(self.target_layer_ids)
+        d["gdn_layer_ids"] = list(self.gdn_layer_ids)
         return d
 
     @classmethod
@@ -160,6 +198,8 @@ class ZeroMoEDraftConfig:
         kw = {k: v for k, v in data.items() if k in valid}
         if "target_layer_ids" in kw:
             kw["target_layer_ids"] = tuple(int(i) for i in kw["target_layer_ids"])
+        if "gdn_layer_ids" in kw:
+            kw["gdn_layer_ids"] = tuple(int(i) for i in kw["gdn_layer_ids"])
         return cls(**kw)
 
     def save(self, slab_dir: str | Path) -> Path:
@@ -383,6 +423,28 @@ if HAS_TORCH:
             self.router_down = nn.Linear(r_in, cfg.router_rank, bias=False)
             self.router_up = nn.Linear(cfg.router_rank, cfg.num_target_layers * cfg.num_experts, bias=False)
 
+            # ReaDy (`arXiv:2610.20503`) Recurrent GDN State Summary Reader (`S @ q_probe -> low_rank -> d_model`)
+            if (
+                cfg.use_gdn_state_reader
+                and len(cfg.gdn_layer_ids) > 0
+                and cfg.gdn_num_heads > 0
+                and cfg.gdn_head_k_dim > 0
+                and cfg.gdn_head_v_dim > 0
+            ):
+                n_gdn = len(cfg.gdn_layer_ids)
+                flat_gdn = n_gdn * cfg.gdn_num_heads * cfg.gdn_head_v_dim
+                probe_init = torch.randn(n_gdn, cfg.gdn_num_heads, cfg.gdn_head_k_dim) * (cfg.gdn_head_k_dim**-0.5)
+                self.gdn_q_probe: nn.Parameter | None = nn.Parameter(probe_init)
+                self.gdn_in_norm: _TorchRMSNorm | None = _TorchRMSNorm(flat_gdn, cfg.rms_norm_eps)
+                self.gdn_down: nn.Linear | None = nn.Linear(flat_gdn, cfg.gdn_state_rank, bias=False)
+                self.gdn_out_proj: nn.Linear | None = nn.Linear(cfg.gdn_state_rank, cfg.d_model, bias=False)
+                nn.init.zeros_(self.gdn_out_proj.weight)
+            else:
+                self.gdn_q_probe = None
+                self.gdn_in_norm = None
+                self.gdn_down = None
+                self.gdn_out_proj = None
+
             half = cfg.head_dim // 2
             inv_f = torch.exp(
                 -math.log(float(cfg.rope_theta)) * (torch.arange(0, half, dtype=torch.float32) / float(half))
@@ -394,11 +456,26 @@ if HAS_TORCH:
             ang = positions.to(torch.float32).unsqueeze(-1) * self._inv_freq
             return torch.cos(ang).unsqueeze(-2), torch.sin(ang).unsqueeze(-2)
 
+        def forward_gdn_state_summary(self, gdn_states: torch.Tensor) -> torch.Tensor:
+            """Compress committed GDN recurrent states `[..., N_gdn, H_v, D_v, D_k]` -> `[..., d_model]` (`ReaDy`)."""
+            assert (
+                self.gdn_q_probe is not None
+                and self.gdn_in_norm is not None
+                and self.gdn_down is not None
+                and self.gdn_out_proj is not None
+            )
+            q_p = self.gdn_q_probe.to(torch.float32).unsqueeze(-1)  # [N_gdn, H_v, D_k, 1]
+            probed = torch.matmul(gdn_states.to(torch.float32), q_p).squeeze(-1)  # [..., N_gdn, H_v, D_v]
+            flat = probed.reshape(*gdn_states.shape[:-4], -1).to(self.gdn_down.weight.dtype)
+            return self.gdn_out_proj(F.silu(self.gdn_down(self.gdn_in_norm(flat))))
+
         def forward_trunk_blocks(
             self,
             tapped_ctx: torch.Tensor,
             anchor_embs: torch.Tensor,
             anchor_positions: torch.Tensor,
+            *,
+            gdn_anchor_states: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             """Run 4-layer Parallel Block-Diffusion Trunk for `N_anc` anchors per sequence.
 
@@ -406,6 +483,7 @@ if HAS_TORCH:
                 tapped_ctx: `[B, T, K_tap * H_target]`
                 anchor_embs: `[B, N_anc, H_emb]` (embedding of `x_{t_a}`)
                 anchor_positions: `[B, N_anc]` int64 indices in `0 .. T - 1`
+                gdn_anchor_states: optional `[B, N_anc, N_gdn, H_v, D_v, D_k]` committed GDN states at `last_ctx`
 
             Returns:
                 `(h_draft [B, N_anc, B_sz - 1, d_model], z_vocab [B, N_anc, B_sz - 1, H_emb])`
@@ -415,6 +493,9 @@ if HAS_TORCH:
             b_sz = self.cfg.block_size
             device = tapped_ctx.device
 
+            param_dt = self.ctx_proj.weight.dtype
+            tapped_ctx = tapped_ctx.to(param_dt)
+            anchor_embs = anchor_embs.to(param_dt)
             if self.tap_norms is not None:
                 h_t = self.cfg.target_hidden_size
                 tapped_ctx = torch.cat(
@@ -428,6 +509,8 @@ if HAS_TORCH:
             slots = self.slot_emb(torch.arange(b_sz, device=device, dtype=torch.int64))  # [B_sz, D]
             h_blk = slots.view(1, 1, b_sz, self.cfg.d_model).expand(bsz, n_anc, b_sz, self.cfg.d_model).clone()
             h_blk[:, :, 0, :] = h_blk[:, :, 0, :] + self.in_emb_proj(anchor_embs)
+            if self.gdn_out_proj is not None and gdn_anchor_states is not None:
+                h_blk = h_blk + self.forward_gdn_state_summary(gdn_anchor_states).unsqueeze(2)
 
             offs = torch.arange(b_sz, device=device, dtype=torch.int64).view(1, 1, b_sz)
             blk_pos = anchor_positions.unsqueeze(-1) + 1 + offs  # [B, N_anc, B_sz]
@@ -756,6 +839,35 @@ class ZeroMoEDraftRunner:
         self.router_down = _linear_from_raw(raw, "router_down", backend=self.backend, device=self.device)
         self.router_up = _linear_from_raw(raw, "router_up", backend=self.backend, device=self.device)
 
+        has_gdn_keys = (
+            "gdn_q_probe" in raw
+            and "gdn_in_norm.weight" in raw
+            and "gdn_down.weight" in raw
+            and "gdn_out_proj.weight" in raw
+        )
+        valid_gdn_layers = (
+            bool(self.cfg.use_gdn_state_reader)
+            and len(self.cfg.gdn_layer_ids) > 0
+            and max(self.cfg.gdn_layer_ids) < len(model.blocks)
+            and all(hasattr(model.blocks[lid].mixer, "_state") for lid in self.cfg.gdn_layer_ids)
+        )
+        self._has_gdn_reader = bool(valid_gdn_layers and has_gdn_keys)
+        if self._has_gdn_reader:
+            if self.backend == "mlx":
+                self.gdn_q_probe: Any = mx.array(raw["gdn_q_probe"].astype(np.float32))
+            else:
+                self.gdn_q_probe = torch.as_tensor(raw["gdn_q_probe"], device=self.device, dtype=torch.float32)
+            self.gdn_in_norm: RMSNorm | None = _norm_from_raw(
+                raw, "gdn_in_norm", self.cfg.rms_norm_eps, backend=self.backend, device=self.device
+            )
+            self.gdn_down = _linear_from_raw(raw, "gdn_down", backend=self.backend, device=self.device)
+            self.gdn_out_proj = _linear_from_raw(raw, "gdn_out_proj", backend=self.backend, device=self.device)
+        else:
+            self.gdn_q_probe = None
+            self.gdn_in_norm = None
+            self.gdn_down = None
+            self.gdn_out_proj = None
+
         if self.backend == "mlx":
             self.slot_emb = mx.array(raw["slot_emb.weight"].astype(np.float16))
             self.weaver_pos_emb = mx.array(raw["weaver_pos_emb.weight"].astype(np.float16))
@@ -843,6 +955,27 @@ class ZeroMoEDraftRunner:
             layer.ingest_context(ctx_h, cos_c, sin_c)
         self._ctx_pos += s_len
 
+    def _compute_live_gdn_summary(self) -> Any:
+        """Read committed GDN states `S @ q_probe -> low_rank -> d_model` (`0` extra bytes during verify)."""
+        assert (
+            self._has_gdn_reader
+            and self.gdn_q_probe is not None
+            and self.gdn_in_norm is not None
+            and self.gdn_down is not None
+            and self.gdn_out_proj is not None
+        )
+        states = [self.model.blocks[lid].mixer._state for lid in self.cfg.gdn_layer_ids]
+        if self.backend == "mlx":
+            st = mx.stack(states, axis=0).astype(mx.float32)
+            probed = mx.matmul(st, self.gdn_q_probe[..., None]).squeeze(-1)
+            flat = probed.reshape(1, -1).astype(mx.float16)
+            g = self.gdn_down(self.gdn_in_norm(flat))
+            return self.gdn_out_proj(g * mx.sigmoid(g))
+        st_th = torch.stack(states, dim=0).to(torch.float32)
+        probed_th = torch.matmul(st_th, self.gdn_q_probe.unsqueeze(-1)).squeeze(-1)
+        flat_th = probed_th.reshape(1, -1).to(self.slot_emb.dtype)
+        return self.gdn_out_proj(F.silu(self.gdn_down(self.gdn_in_norm(flat_th))))
+
     def draft_block_topk(
         self,
         anchor_token: int,
@@ -873,6 +1006,8 @@ class ZeroMoEDraftRunner:
         else:
             h_blk = self.slot_emb[: k_want + 1].clone()
             h_blk[0:1] = h_blk[0:1] + self.in_emb_proj(anchor_emb)
+        if self._has_gdn_reader:
+            h_blk = h_blk + self._compute_live_gdn_summary()
 
         cos_b, sin_b = self._rope(self._ctx_pos, k_want + 1)
         for layer in self.layers:
