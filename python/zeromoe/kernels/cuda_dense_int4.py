@@ -268,7 +268,10 @@ if HAS_TRITON:
                 ).to(COMPUTE_DT)
                 x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
                 q_sub = tl.reshape(
-                    tl.sum(q_all * (tl.arange(0, GSTEP)[None, :, None] == gs).to(COMPUTE_DT), axis=1),
+                    tl.sum(
+                        tl.where(tl.arange(0, GSTEP)[None, :, None] == gs, q_all.to(tl.float32), 0.0),
+                        axis=1,
+                    ),
                     (BLOCK_N, 64),
                 ).to(COMPUTE_DT)
                 dg = tl.dot(q_sub, x_sub)
@@ -332,7 +335,10 @@ if HAS_TRITON:
                 ).to(COMPUTE_DT)
                 x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
                 q_sub = tl.reshape(
-                    tl.sum(q_all * (tl.arange(0, GSTEP)[None, :, None] == gs).to(COMPUTE_DT), axis=1),
+                    tl.sum(
+                        tl.where(tl.arange(0, GSTEP)[None, :, None] == gs, q_all.to(tl.float32), 0.0),
+                        axis=1,
+                    ),
                     (BLOCK_N, 64),
                 ).to(COMPUTE_DT)
                 dg = tl.dot(q_sub, x_sub)
