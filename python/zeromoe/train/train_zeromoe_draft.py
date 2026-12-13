@@ -1470,6 +1470,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"seq_len={args.seq_len} must exceed block_size + 2 ({cfg.block_size + 2})")
 
     student_passes = max(1, int(args.student_passes_per_batch))
+    if cfg.use_gdn_state_reader and len(cfg.gdn_layer_ids) > 0 and student_passes > 1:
+        print(
+            "[ZeroMoE-Train] Note: enforcing student_passes_per_batch=1 when ReaDy GDN state reader is active.",
+            flush=True,
+        )
+        student_passes = 1
     step = start_step
     teacher_batches = 0
     last_metrics: DraftLossMetrics | None = None

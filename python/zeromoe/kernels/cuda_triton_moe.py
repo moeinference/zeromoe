@@ -235,7 +235,7 @@ if HAS_TRITON:
         acc_u = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
 
         if t_code >= 0:
-            local_slot = t_code
+            local_slot = t_code.to(tl.int64)
             k_words: tl.constexpr = K // 8
             w_base = local_slot * (n2 * k_words)
             s_base = local_slot * (n2 * n_groups)
@@ -269,7 +269,7 @@ if HAS_TRITON:
                 acc_g += dg * sg[:, None] + zg[:, None] * x_sum[None, :]
                 acc_u += du * su[:, None] + zu[:, None] * x_sum[None, :]
         else:
-            local_slot = -(t_code + 2)
+            local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
             w_base = local_slot * (n2 * k_words2)
             s_base = local_slot * (n2 * n_groups)
@@ -359,7 +359,7 @@ if HAS_TRITON:
         acc = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
 
         if t_code >= 0:
-            local_slot = t_code
+            local_slot = t_code.to(tl.int64)
             k_words: tl.constexpr = K // 8
             w_base = local_slot * (N * k_words)
             s_base = local_slot * (N * n_groups)
@@ -384,7 +384,7 @@ if HAS_TRITON:
                 zp = tl.load(hot_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 acc += dot_q * sc[:, None] + zp[:, None] * a_sum[None, :]
         else:
-            local_slot = -(t_code + 2)
+            local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
             w_base = local_slot * (N * k_words2)
             s_base = local_slot * (N * n_groups)
@@ -462,7 +462,7 @@ if HAS_TRITON:
         acc_u = tl.zeros((16, BLOCK_N), dtype=tl.float32)
 
         if t_code >= 0:
-            local_slot = t_code
+            local_slot = t_code.to(tl.int64)
             k_words: tl.constexpr = K // 8
             w_base = local_slot * (n2 * k_words)
             s_base = local_slot * (n2 * n_groups)
@@ -499,7 +499,7 @@ if HAS_TRITON:
                 acc_g += dg * sg[None, :] + x_sum[:, None] * zg[None, :]
                 acc_u += du * su[None, :] + x_sum[:, None] * zu[None, :]
         else:
-            local_slot = -(t_code + 2)
+            local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
             w_base = local_slot * (n2 * k_words2)
             s_base = local_slot * (n2 * n_groups)
@@ -593,7 +593,7 @@ if HAS_TRITON:
         acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
 
         if t_code >= 0:
-            local_slot = t_code
+            local_slot = t_code.to(tl.int64)
             k_words: tl.constexpr = K // 8
             w_base = local_slot * (N * k_words)
             s_base = local_slot * (N * n_groups)
@@ -619,7 +619,7 @@ if HAS_TRITON:
                 zp = tl.load(hot_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 acc += dot_q * sc[None, :] + a_sum[:, None] * zp[None, :]
         else:
-            local_slot = -(t_code + 2)
+            local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
             w_base = local_slot * (N * k_words2)
             s_base = local_slot * (N * n_groups)
@@ -2813,6 +2813,15 @@ class CudaPingPongColdPrefetcher:
 _CUDA_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
 
 
+_CUDA_USE_MONOMOE: bool = True
+
+
+def set_cuda_monomoe_enabled(enabled: bool) -> None:
+    """Enable or disable `MonoMoE` swap-AB weight-major MixMoE kernel (for A/B ablation benchmarking)."""
+    global _CUDA_USE_MONOMOE
+    _CUDA_USE_MONOMOE = bool(enabled)
+
+
 def set_cuda_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
     """Pin `per-slot` vs `dedup` CUDA 2+2 MoE kernel for speculative bucket `m_tok`."""
     m = int(m_tok)
@@ -2952,7 +2961,7 @@ class CudaTwoStreamMoERunner:
             and (bank.cache_map is None or bank.skip_lo_plane)
             and (stage_override is None or bank.skip_lo_plane)
         )
-        can_monomoe = is_mix_hbm and inter >= 32 and k_dim >= 64
+        can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and inter >= 64 and k_dim >= 64
 
         # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` non-det, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
         if deterministic and can_monomoe and force_per_slot is None:

@@ -6,6 +6,7 @@ import gc
 from typing import Any
 
 from zeromoe.blocks import GatedDeltaNetMixer, QwenSparseAttentionMixer, StandardGQAMixer
+from zeromoe.blocks import router_residual as _router_res
 from zeromoe.blocks.linear_norm import preferred_torch_dtype
 from zeromoe.kernels import HAS_TORCH
 
@@ -238,7 +239,7 @@ class CUDAGraphDecodeMixin:
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
-                    can_fuse_nxt = not (
+                    can_fuse_nxt = _router_res._USE_FUSED_MHC and not (
                         in_ple_emb is not None
                         and self.q38_ple_layer is not None
                         and (idx + 1) == self.q38_ple_layer_idx  # type: ignore[attr-defined]
@@ -394,6 +395,7 @@ class CUDAGraphDecodeMixin:
             for _ in range(2):
                 if is_spec:
                     for blk in self.blocks:
+                        blk.moe.spec_verify_active = True
                         blk.mixer.begin_speculative()
                     if self.q38_ple_layer is not None:
                         self.q38_ple_layer.begin_speculative()
@@ -403,6 +405,7 @@ class CUDAGraphDecodeMixin:
 
         if is_spec:
             for blk in self.blocks:
+                blk.moe.spec_verify_active = True
                 blk.mixer.begin_speculative()
             if self.q38_ple_layer is not None:
                 self.q38_ple_layer.begin_speculative()
@@ -428,6 +431,7 @@ class CUDAGraphDecodeMixin:
         self._spec_hist_len = saved_spec_hist_len
         if is_spec:
             for blk in self.blocks:
+                blk.moe.spec_verify_active = True
                 blk.mixer.begin_speculative()
             if self.q38_ple_layer is not None:
                 self.q38_ple_layer.begin_speculative()

@@ -377,3 +377,100 @@ def test_gdn_wy_tree_scan_matches_explicit_ring_snapshots_on_branching_tree() ->
             assert diff_m < 1e-5
 
 
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="No MLX")),
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")),
+    ],
+)
+def test_gdn_sequential_self_draft_and_ring_cap_overflow_regression(backend: str) -> None:
+    """Verify sequential `t_len=1` RSS/BitPlane-Hi self-drafting advances `S_t` and rolls back `seq_len()` cleanly."""
+    rng = np.random.default_rng(88)
+    x_pref = (rng.standard_normal((5, 32)) * 0.2).astype(np.float16)
+    x_d = [(rng.standard_normal((1, 32)) * 0.25).astype(np.float16) for _ in range(3)]
+
+    gdn_ref = _make_gdn(backend)
+    gdn_test = _make_gdn(backend)
+    if backend == "mlx":
+        import mlx.core as mx
+
+        gdn_test.conv_w = gdn_ref.conv_w
+        gdn_test.conv_wt_mlx = gdn_ref.conv_wt_mlx
+        gdn_test.in_proj_lin = gdn_ref.in_proj_lin
+        gdn_test.out_proj_lin = gdn_ref.out_proj_lin
+        gdn_test.out_norm = gdn_ref.out_norm
+        gdn_test.dt_bias = gdn_ref.dt_bias
+        gdn_test.neg_exp_a = gdn_ref.neg_exp_a
+
+        _ = gdn_ref.forward(mx.array(x_pref))
+        _ = gdn_test.forward(mx.array(x_pref))
+        st0 = np.asarray(gdn_test._state, dtype=np.float32).copy()
+        cb0 = np.asarray(gdn_test._conv_buf, dtype=np.float32).copy()
+        assert gdn_test.seq_len() == 5
+
+        # Reference sequential outputs when advancing state step-by-step without speculation
+        ref_outs = [np.asarray(gdn_ref.forward(mx.array(xd)), dtype=np.float32) for xd in x_d]
+
+        # Sequential `t_len=1` self-drafting MUST evolve state across steps 0..2 AND rollback `seq_len()` to 5!
+        gdn_test.begin_speculative(save_base_state=True)
+        draft_outs = [np.asarray(gdn_test.forward(mx.array(xd)), dtype=np.float32) for xd in x_d]
+        for ro, do in zip(ref_outs, draft_outs, strict=True):
+            assert float(np.max(np.abs(ro - do))) < 1e-3
+        gdn_test.commit_speculative(0, 3)
+        assert gdn_test.seq_len() == 5
+        assert np.array_equal(np.asarray(gdn_test._state, dtype=np.float32), st0)
+        assert np.array_equal(np.asarray(gdn_test._conv_buf, dtype=np.float32), cb0)
+
+        # Also verify depth-16 (`T_len = 17`) Metal `TreeWY` bounds safety
+        from zeromoe.kernels.apple_metal_moe import metal_gdn_wy_tree_scan
+
+        q17 = mx.array(rng.standard_normal((17, 4, 16)).astype(np.float32) * 0.2)
+        k17 = mx.array(rng.standard_normal((17, 4, 16)).astype(np.float32) * 0.2)
+        v17 = mx.array(rng.standard_normal((17, 4, 8)).astype(np.float32) * 0.2)
+        a17 = mx.array(rng.uniform(0.8, 0.99, (17, 4)).astype(np.float32))
+        b17 = mx.array(rng.uniform(0.1, 0.8, (17, 4)).astype(np.float32))
+        s17 = mx.array(rng.standard_normal((4, 8, 16)).astype(np.float32) * 0.2)
+        par17 = mx.array(np.arange(-1, 16, dtype=np.int32))
+        y17, u17 = metal_gdn_wy_tree_scan(q17, k17, v17, a17, b17, s17, tree_parent_idx=par17)
+        mx.eval(y17, u17)
+        assert tuple(y17.shape) == (17, 4, 8)
+    else:
+        gdn_test.in_proj_lin = gdn_ref.in_proj_lin
+        gdn_test.conv_w = gdn_ref.conv_w
+        gdn_test.conv_wt_th = gdn_ref.conv_wt_th
+        gdn_test.out_norm = gdn_ref.out_norm
+        gdn_test.out_proj_lin = gdn_ref.out_proj_lin
+        gdn_test.dt_bias = gdn_ref.dt_bias
+        gdn_test.neg_exp_a = gdn_ref.neg_exp_a
+        gdn_test.enable_static_spec_ring(max_m=1)  # Deliberately small `_cg_ring_cap=1` (as in trainer 1-tok CG!)
+
+        dt = gdn_ref._torch_dtype
+        _ = gdn_ref.forward(torch.tensor(x_pref, dtype=dt))
+        _ = gdn_test.forward(torch.tensor(x_pref, dtype=dt))
+        st0 = gdn_test._state.detach().cpu().numpy().copy()
+        cb0 = gdn_test._conv_buf.detach().cpu().numpy().copy()
+
+        # 1) Sequential `t_len=1` self-drafting rollback
+        gdn_test.begin_speculative(save_base_state=True)
+        draft_outs = [gdn_test.forward(torch.tensor(xd, dtype=dt)).detach().float().cpu().numpy() for xd in x_d]
+        gdn_test.commit_speculative(0, 3)
+        assert gdn_test.seq_len() == 5
+        assert np.array_equal(gdn_test._state.detach().cpu().numpy(), st0)
+        assert np.array_equal(gdn_test._conv_buf.detach().cpu().numpy(), cb0)
+
+        # 2) `t_len=3 > _cg_ring_cap=1` speculative verify + partial commit (`n_accepted=2`) matches sequential!
+        x_cat = np.concatenate(x_d, axis=0)
+        for j in range(2):
+            ro = gdn_ref.forward(torch.tensor(x_d[j], dtype=dt)).detach().float().cpu().numpy()
+            assert float(np.max(np.abs(ro - draft_outs[j]))) < 1e-3
+
+        gdn_test.begin_speculative(save_base_state=True)
+        _ = gdn_test.forward(torch.tensor(x_cat, dtype=dt))
+        gdn_test.commit_speculative(2, 3)
+        assert gdn_test.seq_len() == 7
+        st_diff = float(np.max(np.abs(gdn_test._state.detach().cpu().numpy() - gdn_ref._state.detach().cpu().numpy())))
+        assert st_diff < 1e-5
+
+
+

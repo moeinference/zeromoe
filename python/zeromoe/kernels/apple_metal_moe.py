@@ -29,6 +29,13 @@ except ImportError:  # pragma: no cover
 _KERNEL_CACHE: dict[str, Any] = {}
 _PARAMS_CACHE: dict[tuple[int, ...], Any] = {}
 _METAL_BUCKET_SIMDMAT: dict[int, bool] = {}
+_METAL_ALLOW_SIMDMAT: bool = True
+
+
+def set_metal_simdmat_enabled(enabled: bool) -> None:
+    """Global enable/disable switch for Metal `<metal_simdgroup_matrix>` MoE (for A/B ablation benchmarking)."""
+    global _METAL_ALLOW_SIMDMAT
+    _METAL_ALLOW_SIMDMAT = bool(enabled)
 
 
 def set_metal_bucket_simdmat(m_tok: int, use_simdmat: bool) -> bool:
@@ -1028,7 +1035,7 @@ _ZMOE_SIMDMAT_W13_2PLUS2_SOURCE = r"""
         float p_sum = 0.0f;
         if (c_load < cnt) {
             vec<T, 4> xv = *(const device vec<T, 4>*)(xr_load + (g << 6) + k_load);
-            half h0 = (half)xv.x, h1 = (half)xv.y, h2 = (half)xv.z, h3 = (half)xv.w;
+            half h0 = (half)(float)xv.x, h1 = (half)(float)xv.y, h2 = (half)(float)xv.z, h3 = (half)(float)xv.w;
             tg_x[(k_load + 0u) * 8u + c_load] = h0;
             tg_x[(k_load + 1u) * 8u + c_load] = h1;
             tg_x[(k_load + 2u) * 8u + c_load] = h2;
@@ -1222,7 +1229,7 @@ _ZMOE_SIMDMAT_W2_2PLUS2_SOURCE = r"""
         float p_sum = 0.0f;
         if (c_load < cnt) {
             vec<T, 4> av = *(const device vec<T, 4>*)(ar_load + (g << 6) + k_load);
-            half h0 = (half)av.x, h1 = (half)av.y, h2 = (half)av.z, h3 = (half)av.w;
+            half h0 = (half)(float)av.x, h1 = (half)(float)av.y, h2 = (half)(float)av.z, h3 = (half)(float)av.w;
             tg_a[(k_load + 0u) * 8u + c_load] = h0;
             tg_a[(k_load + 1u) * 8u + c_load] = h1;
             tg_a[(k_load + 2u) * 8u + c_load] = h2;
@@ -1442,8 +1449,8 @@ _ZMOE_GDN_WY_TREE_SCAN_F32_SOURCE = r"""
     uint32_t n_chunks = (Dk + 31u) >> 5;
 
     float s_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float u_hist[16];
-    for (uint32_t i = 0u; i < 16u; ++i) {
+    float u_hist[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
         u_hist[i] = 0.0f;
     }
     size_t st_base = ((size_t)h * (size_t)Dv + (size_t)v_row) * (size_t)Dk;
@@ -1479,7 +1486,7 @@ _ZMOE_GDN_WY_TREE_SCAN_F32_SOURCE = r"""
         float pred_wy = 0.0f;
         float out_wy = 0.0f;
         uint32_t guard = 0u;
-        while (curr >= 0 && guard < 16u) {
+        while (curr >= 0 && curr < 32 && guard < 32u) {
             size_t ah = (size_t)curr * (size_t)H + (size_t)h;
             const device float* ka_ptr = k_norm + ah * (size_t)Dk;
             float kk = 0.0f;
@@ -1519,7 +1526,7 @@ _ZMOE_GDN_WY_TREE_SCAN_F32_SOURCE = r"""
 
         float pred = fma(decay, s0_k, pred_wy);
         float ut = beta_t * (vt - pred);
-        if (t < 16u) {
+        if (t < 32u) {
             u_hist[t] = ut;
         }
         float out_v = fma(decay, s0_q, fma(ut, k_dot_q, out_wy));
@@ -1614,8 +1621,10 @@ def metal_gdn_wy_tree_scan(
     *,
     tree_parent_idx: Any | None = None,
 ) -> tuple[Any, Any]:
-    """State-free `TreeWY` GDN scan on Apple Metal (`0` ring-state writes, supports branching trees `T <= 16`)."""
+    """State-free `TreeWY` GDN scan on Apple Metal (`0` ring-state writes, supports branching trees `T <= 32`)."""
     t_len, num_h, dk = int(q_norm.shape[0]), int(q_norm.shape[1]), int(q_norm.shape[2])
+    if dk > 256 or t_len > 32:
+        raise ValueError(f"metal_gdn_wy_tree_scan requires dk <= 256 and t_len <= 32, got dk={dk}, t_len={t_len}")
     dv = int(v_all.shape[2])
     is_tree = 1 if tree_parent_idx is not None else 0
     par_arg = tree_parent_idx.astype(mx.int32) if tree_parent_idx is not None else _get_params(0)
@@ -1644,6 +1653,8 @@ def metal_gdn_wy_commit(
     if n_acc <= 0:
         return state_in
     num_h, dv, dk = int(state_in.shape[0]), int(state_in.shape[1]), int(state_in.shape[2])
+    if dk > 256:
+        raise ValueError(f"metal_gdn_wy_commit requires dk <= 256, got dk={dk}")
     p = _get_params(n_acc, num_h, dk, dv)
     n_tg_v = (dv + 3) // 4
     (state_out,) = _get_gdn_wy_commit_kernel()(
@@ -1835,8 +1846,11 @@ def metal_moe_2plus2_forward(
     if use_simdgroup_matrix is not None:
         eff_simdmat = bool(use_simdgroup_matrix) and (not eff_per_slot) and (num_tok >= 4)
     else:
-        eff_simdmat = (not eff_per_slot) and (num_tok >= 4) and (
-            _METAL_BUCKET_SIMDMAT.get(num_tok, False) or num_slots > 256
+        eff_simdmat = (
+            _METAL_ALLOW_SIMDMAT
+            and (not eff_per_slot)
+            and (num_tok >= 4)
+            and (_METAL_BUCKET_SIMDMAT.get(num_tok, False) or num_slots > 256)
         )
 
     if eff_simdmat:

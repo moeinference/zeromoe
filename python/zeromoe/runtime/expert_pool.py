@@ -218,7 +218,7 @@ class TieredExpertPool:
             else max(self.stage_cap, self.num_experts)
         )
         need_lo_arena = (not self.manifest.hi_only) and (
-            self.hot_cap > 0 or self.policy in ("strict-int4", "nested-4bit")
+            max(self.layer_hot_caps, default=0) > 0 or self.policy in ("strict-int4", "nested-4bit")
         )
         lo_slots = max(self.stage_cap, self.num_experts) if need_lo_arena else 1
         self.hi_arena = PyAlignedArena(hi_slots, self.layout.hi_record_bytes)

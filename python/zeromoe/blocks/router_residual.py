@@ -415,6 +415,15 @@ class SharedExpertFFN:
         return routed_out + shared_out
 
 
+_USE_FUSED_MHC: bool = True
+
+
+def set_fused_mhc_enabled(enabled: bool) -> None:
+    """Enable or disable fused 4-stream `mHC` `apply_and_read_next` (for A/B ablation benchmarking)."""
+    global _USE_FUSED_MHC
+    _USE_FUSED_MHC = bool(enabled)
+
+
 class FourStreamGatedResidual:
     """Exact 4-stream `GatedResidual` (`hyper_connection`, `Qwen3.8-Flash-Next` / `qwen4_exp_text`)."""
 
@@ -632,6 +641,10 @@ class FourStreamGatedResidual:
         next_gr: FourStreamGatedResidual,
     ) -> tuple[Any, Any, Any | None]:
         """Single-pass `mHC` (`arXiv:2512.24880`): fuse `self.apply` + `next_gr.read` without re-reading `[S, 4, H]`."""
+        if not _USE_FUSED_MHC:
+            h_next = self.apply(hyper, block_out, inject)
+            mixed, nxt_inj = next_gr.read(h_next)
+            return h_next, mixed, nxt_inj
         if self.backend == "mlx":
             if next_gr._down_inj_wt is not None:
                 return _mlx_hc_apply_and_read_inj(

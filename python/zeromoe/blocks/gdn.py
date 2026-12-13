@@ -29,6 +29,13 @@ if HAS_MLX:
 
 _COMPILED_GDN_PRE_CACHE: dict[tuple[int, ...], Any] = {}
 _COMPILED_GDN_POST_CACHE: dict[tuple[int, str, bool, float], Any] = {}
+_USE_TREE_WY: bool = True
+
+
+def set_gdn_tree_wy_enabled(enabled: bool) -> None:
+    """Enable or disable state-free `TreeWY` speculative GDN scan (for A/B ablation benchmarking)."""
+    global _USE_TREE_WY
+    _USE_TREE_WY = bool(enabled)
 
 if HAS_TORCH:
     import torch
@@ -131,10 +138,22 @@ class GatedDeltaNetMixer(SequenceMixer):
         self.reset_state()
 
     def enable_static_spec_ring(self, max_m: int = 12) -> None:
-        """Pre-allocate compact `TreeWY` static GPU buffers (`0` `[M+1, H, DV, DK]` ring state!)."""
+        """Pre-allocate compact `TreeWY` static GPU buffers (or legacy ring when `_USE_TREE_WY` is disabled)."""
         if self.backend != "torch" or max_m <= 0:
             return
         cap = int(max_m)
+        if not _USE_TREE_WY:
+            self._cg_wy_u = None
+            self._cg_wy_k = None
+            self._cg_wy_alpha = None
+            self._cg_ring_state = torch.zeros(
+                (cap + 1, self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32
+            )
+            self._cg_ring_conv = torch.zeros(
+                (cap + 1, self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
+            )
+            self._cg_ring_cap = cap
+            return
         if self._cg_ring_cap == cap and self._cg_wy_u is not None:
             return
         self._cg_ring_state = None
@@ -176,9 +195,13 @@ class GatedDeltaNetMixer(SequenceMixer):
     def begin_speculative(self, save_base_state: bool = True) -> None:
         self._spec_active = True
         self._wy_pending = None
-        if self.backend == "torch" and self._cg_ring_cap > 0 and self._cg_wy_u is not None:
+        if self.backend == "torch" and self._cg_ring_cap > 0 and (
+            self._cg_wy_u is not None or self._cg_ring_state is not None
+        ):
             self._cg_spec_base_pos = self._pos
             if save_base_state:
+                if self._cg_ring_state is not None:
+                    self._cg_ring_state[0].copy_(self._state)
                 self._cg_ring_conv[0].copy_(self._conv_buf)
             self._ring_states.clear()
             return
@@ -200,6 +223,21 @@ class GatedDeltaNetMixer(SequenceMixer):
         if not self._spec_active:
             return
         n_acc = len(accepted_path)
+        if (
+            self.backend == "torch"
+            and self._cg_ring_cap > 0
+            and self._cg_ring_state is not None
+            and total_verified <= self._cg_ring_cap
+            and not self._ring_states
+            and self._wy_pending is None
+        ):
+            slot = (int(accepted_path[-1]) + 1) if n_acc > 0 else 0
+            self._state.copy_(self._cg_ring_state[slot])
+            self._conv_buf.copy_(self._cg_ring_conv[slot])
+            self._pos = self._cg_spec_base_pos + n_acc
+            self._spec_active = False
+            return
+
         if (
             self.backend == "torch"
             and self._cg_ring_cap > 0
@@ -406,7 +444,7 @@ class GatedDeltaNetMixer(SequenceMixer):
             alphas_2d = mx.exp(self.neg_exp_a[None, :] * sp)
             betas_2d = mx.sigmoid(b_raw)
 
-            if self.dk <= 256 and t_len <= 16:
+            if _USE_TREE_WY and self.dk <= 256 and t_len <= 16 and self._wy_pending is None:
                 y_f32, u_wy = metal_gdn_wy_tree_scan(
                     q_norm,
                     k_norm,
@@ -454,7 +492,13 @@ class GatedDeltaNetMixer(SequenceMixer):
             q_norm, k_norm, v_all, alphas_2d, betas_2d, z_gate, padded = self._compiled_pre_mlx(
                 proj, self._conv_buf, self.conv_wt_mlx, self.dt_bias, self.neg_exp_a
             )
-            if self._spec_active and t_len <= 16 and len(self._ring_states) == 1:
+            if (
+                _USE_TREE_WY
+                and self._spec_active
+                and 2 <= t_len <= 16
+                and len(self._ring_states) == 1
+                and self._wy_pending is None
+            ):
                 y_f32, u_wy = metal_gdn_wy_tree_scan(q_norm, k_norm, v_all, alphas_2d, betas_2d, self._state)
                 cbs = [self._conv_buf, *(padded[t + 1 : t + self.conv_kernel] for t in range(t_len))]
                 self._wy_pending = (u_wy, k_norm, alphas_2d, cbs, self._pos)
@@ -568,7 +612,7 @@ class GatedDeltaNetMixer(SequenceMixer):
             and self.dk <= 256
             and self.per_head_out_norm
             and self.output_gate_type == "silu"
-            and ((not self._spec_active) or (self._cg_ring_cap > 0 and t_len <= self._cg_ring_cap))
+            and ((not self._spec_active) or (t_len >= 2 and self._cg_ring_cap > 0 and t_len <= self._cg_ring_cap))
         )
         if use_fused_gdn:
             t_meta = self._tree_meta if (self._spec_active and t_len >= 2) else None
@@ -602,6 +646,20 @@ class GatedDeltaNetMixer(SequenceMixer):
                     tree_parent_idx=t_par_dev,
                     u_dst=self._cg_wy_u[:t_len],
                 )
+            elif self._spec_active and self._cg_ring_state is not None and t_len <= self._cg_ring_cap:
+                self._cg_ring_state[0].copy_(self._state)
+                y_f32, _st_out, _ = triton_gdn_recurrent_scan(
+                    q_norm,
+                    k_norm,
+                    v_all,
+                    alphas_2d,
+                    betas_2d,
+                    self._state,
+                    save_ring=True,
+                    ring_dst=self._cg_ring_state[1 : t_len + 1],
+                    tree_parent_idx=t_par_dev,
+                    in_place_state=False,
+                )
             else:
                 y_f32, _st_out, _ = triton_gdn_recurrent_scan(
                     q_norm,
@@ -618,6 +676,11 @@ class GatedDeltaNetMixer(SequenceMixer):
                 y_f32, proj, self.out_norm.weight, self.out_norm.eps, self.qkv_dim, self.num_heads, self.dv
             )
             return self.out_proj_lin(y_gated)
+
+        if self._spec_active and not self._ring_states:
+            # Ensure base snapshot `(S_0, conv_0, pos_0)` is at slot 0 whenever falling back from `_cg_ring_cap`
+            # (e.g. sequential `t_len == 1` RSS/BitPlane-Hi self-drafting or `t_len > _cg_ring_cap`).
+            self._ring_states.append(self._clone_pair())
 
         qkv_raw = proj[:, : self.qkv_dim]
         z_gate = proj[:, self.qkv_dim : self.qkv_dim + self.z_dim].reshape(t_len, self.num_heads, self.dv)

@@ -461,8 +461,11 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 and b.mixer._wy_pending is None
             ]
             if gdn_mixers and win_slot <= gdn_mixers[0]._cg_ring_cap and n_accepted <= gdn_mixers[0]._cg_ring_cap:
-                if not hasattr(self, "_cg_gdn_wy_commit_meta"):
-                    max_c = int(gdn_mixers[0]._cg_ring_cap)
+                max_c = int(gdn_mixers[0]._cg_ring_cap)
+                if (
+                    not hasattr(self, "_cg_gdn_wy_commit_meta")
+                    or int(self._cg_gdn_wy_commit_meta["path_dev"].shape[0]) < max_c
+                ):
                     self._cg_gdn_wy_commit_meta: dict[str, Any] = {
                         "path_dev": torch.zeros((max_c,), device=self.device, dtype=torch.int32),
                         "win_dev": torch.zeros((1,), device=self.device, dtype=torch.int64),
