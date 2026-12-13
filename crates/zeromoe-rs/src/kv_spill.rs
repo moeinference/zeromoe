@@ -21,12 +21,12 @@ const HASH_SEED_A: u64 = 0x9E37_79B9_7F4A_7C15;
 const HASH_SEED_B: u64 = 0xD1B5_4A32_D192_ED03;
 
 #[inline(always)]
-fn align_up_page(n: usize) -> usize {
+fn align_up_page(n: usize) -> Option<usize> {
     let rem = n % PAGE_ALIGN;
     if rem == 0 {
-        n.max(PAGE_ALIGN)
+        Some(n.max(PAGE_ALIGN))
     } else {
-        n + (PAGE_ALIGN - rem)
+        n.checked_add(PAGE_ALIGN - rem)
     }
 }
 
@@ -493,7 +493,8 @@ impl PagedStateSpillStore {
         let raw_total = RECORD_HEADER_BYTES
             .checked_add(payload.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload size overflow"))?;
-        let aligned_len = align_up_page(raw_total);
+        let aligned_len = align_up_page(raw_total)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned payload size overflow"))?;
 
         let offset = {
             let mut meta = self.meta.lock().unwrap();
@@ -561,39 +562,47 @@ impl PagedStateSpillStore {
         Ok((ok, h_a))
     }
 
-    pub fn get(&self, prefix_hash: u64) -> io::Result<Option<Vec<u8>>> {
-        let (offset, byte_len, aligned_len, expected_check) = {
-            let mut meta = self.meta.lock().unwrap();
-            meta.tick += 1;
-            let tick = meta.tick;
-            let Some(entry) = meta.index.get_mut(&prefix_hash) else {
-                return Ok(None);
-            };
-            entry.last_tick = tick;
-            entry.readers += 1;
-            (entry.offset, entry.byte_len, entry.aligned_len, entry.check_hash)
-        };
+    fn begin_read(&self, prefix_hash: u64) -> Option<(u64, usize, usize, u64)> {
+        let mut meta = self.meta.lock().unwrap();
+        meta.tick += 1;
+        let tick = meta.tick;
+        let entry = meta.index.get_mut(&prefix_hash)?;
+        entry.last_tick = tick;
+        entry.readers += 1;
+        Some((entry.offset, entry.byte_len, entry.aligned_len, entry.check_hash))
+    }
 
-        let mut io_buf = AlignedIoBuf::new_zeroed(aligned_len);
-        let read_res = self.pread_aligned(&mut io_buf, offset);
-
-        {
-            let mut meta = self.meta.lock().unwrap();
-            if let Some(entry) = meta.index.get_mut(&prefix_hash) {
-                if entry.offset == offset {
-                    entry.readers = entry.readers.saturating_sub(1);
-                }
-            } else if let Some(pos) = meta.deferred_evicted.iter().position(|e| e.offset == offset) {
+    fn finish_read(&self, prefix_hash: u64, offset: u64, aligned_len: usize, read_ok: bool) {
+        let mut meta = self.meta.lock().unwrap();
+        let mut decremented = false;
+        if let Some(entry) = meta.index.get_mut(&prefix_hash) {
+            if entry.offset == offset {
+                entry.readers = entry.readers.saturating_sub(1);
+                decremented = true;
+            }
+        }
+        if !decremented {
+            if let Some(pos) = meta.deferred_evicted.iter().position(|e| e.offset == offset) {
                 meta.deferred_evicted[pos].readers = meta.deferred_evicted[pos].readers.saturating_sub(1);
                 if meta.deferred_evicted[pos].readers == 0 {
                     let done_entry = meta.deferred_evicted.swap_remove(pos);
                     meta.free_extent(done_entry.offset, done_entry.aligned_len);
                 }
             }
-            if read_res.is_ok() {
-                meta.total_bytes_read += aligned_len as u64;
-            }
         }
+        if read_ok {
+            meta.total_bytes_read += aligned_len as u64;
+        }
+    }
+
+    pub fn get(&self, prefix_hash: u64) -> io::Result<Option<Vec<u8>>> {
+        let Some((offset, byte_len, aligned_len, expected_check)) = self.begin_read(prefix_hash) else {
+            return Ok(None);
+        };
+
+        let mut io_buf = AlignedIoBuf::new_zeroed(aligned_len);
+        let read_res = self.pread_aligned(&mut io_buf, offset);
+        self.finish_read(prefix_hash, offset, aligned_len, read_res.is_ok());
 
         read_res?;
         let raw = io_buf.as_slice();
@@ -1081,5 +1090,53 @@ mod tests {
             assert_eq!(bits, half::bf16::from_f32(orig).to_bits());
             assert!((orig - got).abs() <= orig.abs() * 4e-3 + 1e-7);
         }
+    }
+
+    #[test]
+    fn test_interleaved_read_and_overwrite_put_frees_deferred_extent() {
+        let dir = std::env::temp_dir().join("zeromoe_kv_spill_rust_test_deferred_overwrite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cap = 2 * PAGE_ALIGN; // exactly 2 pages: fits old (1 page) + new (1 page) concurrently
+        let store = PagedStateSpillStore::open(&dir, cap, true).unwrap();
+
+        let h = 42u64;
+        let old_payload = vec![0xAAu8; 512];
+        let new_payload = vec![0xBBu8; 512];
+        assert!(store.put(h, &old_payload).unwrap());
+        assert_eq!(store.high_water_bytes(), PAGE_ALIGN);
+
+        // Simulate Thread A entering get(h) and holding reader pin during pread_aligned
+        let (old_offset, _, old_aligned_len, _) = store.begin_read(h).unwrap();
+        assert_eq!(old_offset, 0);
+
+        // Simulate Thread B overwriting the exact same prefix_hash while Thread A reads old_offset
+        assert!(store.put(h, &new_payload).unwrap());
+        assert_eq!(store.used_disk_bytes(), PAGE_ALIGN);
+        assert_eq!(store.high_water_bytes(), 2 * PAGE_ALIGN);
+        assert_eq!(store.meta.lock().unwrap().deferred_evicted.len(), 1);
+
+        // Thread A completes pread_aligned and releases its reader pin
+        let mut io_buf = AlignedIoBuf::new_zeroed(old_aligned_len);
+        store.pread_aligned(&mut io_buf, old_offset).unwrap();
+        store.finish_read(h, old_offset, old_aligned_len, true);
+
+        // Old deferred extent must be freed with 0 leaked bytes, allowing subsequent full-cap reuse
+        assert!(
+            store.meta.lock().unwrap().deferred_evicted.is_empty(),
+            "deferred_evicted leaked old extent after overwrite put"
+        );
+        assert_eq!(store.free_extent_count(), 1);
+        assert_eq!(store.used_disk_bytes(), PAGE_ALIGN);
+
+        // Verify another 1-page entry fits into the reclaimed offset 0 without exceeding cap
+        let other_payload = vec![0xCCu8; 512];
+        assert!(store.put(99u64, &other_payload).unwrap());
+        assert_eq!(store.entry_info(99u64).unwrap().0, 0);
+        assert_eq!(store.used_disk_bytes(), 2 * PAGE_ALIGN);
+        assert_eq!(store.high_water_bytes(), 2 * PAGE_ALIGN);
+        assert_eq!(store.get(h).unwrap().unwrap(), new_payload);
+        assert_eq!(store.get(99u64).unwrap().unwrap(), other_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

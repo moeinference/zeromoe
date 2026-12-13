@@ -200,6 +200,8 @@ def _inspect_tensor_meta(t: Any) -> tuple[int, str, tuple[int, ...], str]:
         return _BACKEND_TORCH, dt_name, shape, str(t.device)
     if HAS_MLX and isinstance(t, mx.array):
         dt_name = str(t.dtype).replace("mlx.core.", "")
+        if dt_name == "bool_":
+            dt_name = "bool"
         if dt_name not in _DTYPE_TO_CODE:
             raise TypeError(f"Unsupported mlx dtype for spill: {t.dtype}")
         return _BACKEND_MLX, dt_name, shape, ""
@@ -278,7 +280,7 @@ def _reconstruct_from_raw_bytes(
     if eff_backend == "mlx":
         if not HAS_MLX:
             return _reconstruct_from_raw_bytes(raw, dtype_name, shape, "numpy", "")
-        mx_dt = getattr(mx, dtype_name)
+        mx_dt = mx.bool_ if dtype_name == "bool" else getattr(mx, dtype_name)
         if num_elems == 0:
             return mx.zeros(shape, dtype=mx_dt)
         if dtype_name == "bfloat16":
@@ -307,7 +309,8 @@ def _reconstruct_from_f32_bytes(
     if eff_backend == "torch" and HAS_TORCH:
         return arr_f32.to(dtype=getattr(torch, orig_dtype_name))
     if eff_backend == "mlx" and HAS_MLX:
-        return arr_f32.astype(getattr(mx, orig_dtype_name))
+        mx_dt = mx.bool_ if orig_dtype_name == "bool" else getattr(mx, orig_dtype_name)
+        return arr_f32.astype(mx_dt)
     return arr_f32
 
 

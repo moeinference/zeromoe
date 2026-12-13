@@ -176,6 +176,13 @@ def test_hybrid_state_cache_spills_to_l2_ssd_and_restores_cleanly(tmp_path: Path
         ple_ring = _make_tensor((rng.standard_normal((3, 4, 64)) * seed_scale).astype(np.float16), backend)
         df_k = _make_tensor((rng.standard_normal((256, 2, 16)) * seed_scale).astype(np.float16), backend)
         df_v = _make_tensor((rng.standard_normal((256, 2, 16)) * seed_scale).astype(np.float16), backend)
+        bool_arr = np.array([[True, False, True], [False, True, False]], dtype=np.bool_)
+        if backend == "torch":
+            bool_tensor: Any = torch.as_tensor(bool_arr, dtype=torch.bool)
+        elif backend == "mlx":
+            bool_tensor = mx.array(bool_arr, dtype=mx.bool_)
+        else:
+            bool_tensor = bool_arr.copy()
         return HybridPrefixSnapshot(
             kv_caches=[(gqa_k, gqa_v, 256)],
             gdn_states=[gdn_s0, gdn_s1],
@@ -184,6 +191,7 @@ def test_hybrid_state_cache_spills_to_l2_ssd_and_restores_cleanly(tmp_path: Path
             ple_state=([11, 22], ple_ring),
             dflash_state=(256, False, [(df_k, df_v)]),
             token_history=[1, 2, 3, 4] * 64,
+            extra={"mask": bool_tensor},
         )
 
     state_a = _build_snapshot(0.5)
@@ -227,6 +235,14 @@ def test_hybrid_state_cache_spills_to_l2_ssd_and_restores_cleanly(tmp_path: Path
         _to_f32_np(restored_a.dflash_state[2][0][0]),
         _to_f32_np(state_a.dflash_state[2][0][0]),
     )
+    assert isinstance(restored_a.extra["mask"], expected_type)
+    if backend == "mlx":
+        assert restored_a.extra["mask"].dtype == mx.bool_
+    elif backend == "torch":
+        assert restored_a.extra["mask"].dtype == torch.bool
+    else:
+        assert restored_a.extra["mask"].dtype == np.bool_
+    np.testing.assert_array_equal(_to_f32_np(restored_a.extra["mask"]), _to_f32_np(state_a.extra["mask"]))
 
     # state_a was promoted back to L1 RAM, so an immediate lookup hits L1 RAM (0 extra ssd_hits)!
     hit_len_2, _ = cache.lookup(prefix_a + [100, 101])
