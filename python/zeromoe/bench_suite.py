@@ -182,6 +182,23 @@ def compute_effective_bpw(model: HybridMoEModel, profile_tag: str) -> float:
     return round(hot_frac * 4.5 + (1.0 - hot_frac) * cold_bpw, 2)
 
 
+def _release_model_memory(model: Any = None) -> None:
+    import gc
+
+    if model is not None:
+        if hasattr(model, "_reset_cuda_graphs"):
+            model._reset_cuda_graphs()
+        model._mtp_observer = None
+        model._dflash_observer = None
+    gc.collect()
+    if HAS_TORCH:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+
 def _load_model_for_profile(
     slab_dir: Path,
     profile_tag: str,
@@ -464,7 +481,9 @@ def run_standardized_benchmark(
             raw_eids = (raw_eids * 8)[:8] if raw_eids else [1, 2, 3, 4, 5, 6, 7, 8]
         ref_eval_tokens = raw_eids[: max(8, int(max_eval_tokens))]
         _, ref_log_probs = evaluate_ppl_and_logprobs(ref_model, ref_eval_tokens)
+        _release_model_memory(ref_model)
         del ref_model
+        _release_model_memory()
 
     profile_reports: dict[str, dict[str, Any]] = {}
     git_sha = _detect_git_sha()
@@ -611,8 +630,11 @@ def run_standardized_benchmark(
             "parity": parity_block,
             "quality": quality_block,
         }
+        _release_model_memory(model)
         del engine
+        del tok
         del model
+        _release_model_memory()
 
     primary = profile_reports[norm_profiles[0]]
     return {

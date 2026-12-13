@@ -84,24 +84,27 @@ def render_olmoe_card(bench_dir: Path) -> str:
         "# OLMoE-1B-7B-0125-Instruct (`.zmoe v2` `2+1+1` bit-plane slab)",
         "",
         (
-            "Pre-calibrated `.zmoe v2` checkpoint of "
+            "This repository holds a pre-calibrated `.zmoe v2` checkpoint of "
             "[`allenai/OLMoE-1B-7B-0125-Instruct`](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct) "
             "(`16` layers, `64` experts per layer, `top-8` routing) built for "
             "[ZeroMoE v1.0.0](https://github.com/moeinference/zeromoe). "
-            "Every routed expert is stored across three 4 KB-aligned progressive bit-plane files "
-            "(`experts_hi.bin` at `2.50` bits/weight, `experts_mid.bin` at `1.00` bit/weight, and "
-            "`experts_lo1.bin` at `1.00` bit/weight) plus `outliers.safetensors` (`FP16` outlier columns) "
-            "and KLD-protected `INT8` dense projections, physically ordered by offline Zipf routing frequency."
+            "Instead of storing one fixed 4-bit tensor, ZeroMoE splits every routed expert across three "
+            "4 KB-aligned bit-plane files (`experts_hi.bin` at `2.50` bits/weight, `experts_mid.bin` at `1.00` "
+            "bit/weight, and `experts_lo1.bin` at `1.00` bit/weight) while keeping top-8 `FP16` outlier columns "
+            "in `outliers.safetensors` and KLD-sensitive dense weights in `INT8`. "
+            "We calibrate routing frequencies offline and physically sort experts on disk so that index `0` is "
+            "always the hottest expert in each layer."
         ),
         "",
         "## Runtime profiles and quality",
         "",
         (
-            "One downloaded directory supports all runtime profiles (`L`, `N`, `N-FAST`, `M3`, `M`, `S`) "
-            "at load time without re-quantizing. Because `OLMoE-1B-7B` routes `8` of `64` experts per token, "
+            "One download works across all runtime profiles (`L`, `N`, `N-FAST`, `M3`, `M`, and `S`) "
+            "without re-quantizing. Because `OLMoE-1B-7B` activates `8` out of `64` experts on every token, "
             "`zmoe run olmoe` defaults to full 4-bit `Profile L` (`WikiText-2` 102K-token PPL `"
-            f"{ppl_l}`) when memory allows, while `Profile M3` (`25%` 4-bit hot + `75%` 3-bit `Hi+Mid` cold "
-            f"with `FP16` outliers) cuts memory footprint with `{rtx_m3_kld}` nats/token mean KLD vs `Profile L`."
+            f"{ppl_l}`) whenever memory allows. If you need a smaller footprint, `Profile M3` keeps the top "
+            "`25%` Zipf experts in 4-bit and runs the `75%` tail in 3-bit (`Hi + Mid` plus `FP16` outliers), "
+            f"which holds forward KLD at `{rtx_m3_kld}` nats/token relative to `Profile L`."
         ),
         "",
         "| Profile | Precision & memory placement | MoE bits/weight | Reference quality |",
@@ -123,10 +126,10 @@ def render_olmoe_card(bench_dir: Path) -> str:
         "## Throughput on Apple M5 and NVIDIA RTX 3090",
         "",
         (
-            "Raw JSON logs live in [`benchmarks/v100/`]"
-            "(https://github.com/moeinference/zeromoe/tree/main/benchmarks/v100) "
-            "(`3` runs per context length after untimed graph/shader warmup, "
-            "`5/5` verified deterministic greedy parity)."
+            "All numbers below come from `zmoe bench run` (`temperature=0`, `3` runs per context length after "
+            "untimed graph and shader warmup). Raw JSON outputs sit in [`benchmarks/v100/`]"
+            "(https://github.com/moeinference/zeromoe/tree/main/benchmarks/v100), and deterministic verification "
+            "matches `1-tok` greedy output on `5/5` prompts."
         ),
         "",
         (
@@ -142,6 +145,11 @@ def render_olmoe_card(bench_dir: Path) -> str:
         ),
         "",
         "## Quick start",
+        "",
+        (
+            "Install `zeromoe` and launch `olmoe` from the terminal. The CLI downloads this pre-calibrated "
+            "slab into `~/.cache/zeromoe/models/` on first run."
+        ),
         "",
         "```bash",
         "pip install zeromoe",
@@ -359,13 +367,14 @@ def render_qwen4_card(bench_dir: Path) -> str:
         "# Qwen4-35B-A3B (`.zmoe v2` `2+1+1` slab with `DFlash 2` and `NativeMTP`)",
         "",
         (
-            "Pre-calibrated `.zmoe v2` checkpoint of "
+            "This repository holds a pre-calibrated `.zmoe v2` checkpoint of "
             "[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`40` layers cycling "
             "`3 x GatedDeltaNet + 1 x QwenSparseAttention`, `4`-stream `HyperConnection`, `256` routed experts "
             "`top-8` + `SharedExpert` + `PLE`) for [ZeroMoE v1.0.0](https://github.com/moeinference/zeromoe). "
-            "Bundles INT4-packed [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) "
+            "It bundles INT4-packed [`incoai/Qwen4-35B-A3B-DFlash2`]"
+            "(https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) "
             "(`~270 MiB` causal 2-tap depthwise conv + rank-256 `INT8` candidate selector in `dflash.safetensors`) "
-            "alongside `NativeMTP` weights."
+            "alongside `NativeMTP` weights so speculative tree decoding works out of the box."
         ),
         "",
         "## Progressive `2+1+1` layout and KLD-protected dense trunk",
@@ -373,9 +382,9 @@ def render_qwen4_card(bench_dir: Path) -> str:
         (
             "Each routed expert is split into 4 KB-aligned `experts_hi.bin` (`2.50 bpw`), `experts_mid.bin` "
             "(`1.00 bpw`), and `experts_lo1.bin` (`1.00 bpw`) after extracting top-8 `FP16` outlier columns "
-            "into `outliers.safetensors` (`RCO` priority on `down_proj`). Router gates, `HyperConnection` mixers, "
-            "and `GatedDeltaNet` recurrent state projections stay in `FP16`/`INT8` (`dense.safetensors`), "
-            "while bulk attention projections pack into group-64 `INT4`."
+            "into `outliers.safetensors` (`RCO` priority on `down_proj`). Because router gates, `HyperConnection` "
+            "mixers, and `GatedDeltaNet` recurrent projections are sensitive to 4-bit noise, ZeroMoE keeps them "
+            "in `FP16` or group-32 `INT8` (`dense.safetensors`) while packing bulk attention projections to `INT4`."
         ),
         "",
         "| Mode on RTX 3090 24 GB (`ctx=512`) | Peak VRAM (`MiB`) | Decode `tok/s` | Reference quality |",
@@ -398,6 +407,11 @@ def render_qwen4_card(bench_dir: Path) -> str:
         ),
         "",
         "## Quick start",
+        "",
+        (
+            "Install `zeromoe` and run `qwen4-35b` directly. You can cap VRAM with `--vram-budget-gb` when you "
+            "want extra GPU headroom for long coding-agent contexts."
+        ),
         "",
         "```bash",
         "pip install zeromoe",
