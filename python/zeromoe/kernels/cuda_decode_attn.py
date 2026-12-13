@@ -89,29 +89,30 @@ if HAS_TRITON:
         acc = tl.zeros((BLOCK_R, D), tl.float32)
 
         for s0 in range(s_begin, s_begin + SPLIT, BLOCK_S):
-            offs_s = s0 + tl.arange(0, BLOCK_S)
-            s_ok = (offs_s < kv_len) & (offs_s < CAP)
-            k = tl.load(k_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
-            v = tl.load(v_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
-            sc = tl.dot(q, tl.trans(k)).to(tl.float32) * scale  # [BLOCK_R, BLOCK_S]
-            if HAS_TREE_MASK:
-                is_prefix = offs_s[None, :] < kv_base
-                s_local = tl.maximum(offs_s[None, :] - kv_base, 0)
-                in_tree = (offs_s[None, :] >= kv_base) & (offs_s[None, :] < kv_len)
-                tree_ok = (((anc_m[:, None] >> s_local) & 1) != 0) & in_tree
-                valid = s_ok[None, :] & (is_prefix | tree_ok) & row_ok[:, None]
-            else:
-                valid = s_ok[None, :] & (offs_s[None, :] <= q_pos[:, None]) & row_ok[:, None]
-            if WINDOW > 0:
-                valid = valid & ((q_pos[:, None] - offs_s[None, :]) < WINDOW)
-            sc = tl.where(valid, sc, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(sc, axis=1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            alpha = tl.exp(m_i - m_safe)
-            p = tl.exp(sc - m_safe[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v).to(tl.float32)
-            m_i = m_new
+            if s0 < kv_len:
+                offs_s = s0 + tl.arange(0, BLOCK_S)
+                s_ok = (offs_s < kv_len) & (offs_s < CAP)
+                k = tl.load(k_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
+                v = tl.load(v_ptr + (offs_s[:, None] * HKV + hkv) * D + offs_d[None, :], mask=s_ok[:, None], other=0.0)
+                sc = tl.dot(q, tl.trans(k)).to(tl.float32) * scale  # [BLOCK_R, BLOCK_S]
+                if HAS_TREE_MASK:
+                    is_prefix = offs_s[None, :] < kv_base
+                    s_local = tl.maximum(offs_s[None, :] - kv_base, 0)
+                    in_tree = (offs_s[None, :] >= kv_base) & (offs_s[None, :] < kv_len)
+                    tree_ok = (((anc_m[:, None] >> s_local) & 1) != 0) & in_tree
+                    valid = s_ok[None, :] & (is_prefix | tree_ok) & row_ok[:, None]
+                else:
+                    valid = s_ok[None, :] & (offs_s[None, :] <= q_pos[:, None]) & row_ok[:, None]
+                if WINDOW > 0:
+                    valid = valid & ((q_pos[:, None] - offs_s[None, :]) < WINDOW)
+                sc = tl.where(valid, sc, float("-inf"))
+                m_new = tl.maximum(m_i, tl.max(sc, axis=1))
+                m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+                alpha = tl.exp(m_i - m_safe)
+                p = tl.exp(sc - m_safe[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v).to(tl.float32)
+                m_i = m_new
 
         tl.store(part_acc_ptr + part_row[:, None] * D + offs_d[None, :], acc)
         tl.store(part_ml_ptr + part_row * 2, m_i)
@@ -287,6 +288,7 @@ def triton_gqa_decode_attention(
     scale: float,
     window: int = 0,
     tree_anc_mask: Any | None = None,
+    num_splits: int | None = None,
 ) -> Any:
     """`q` [T, Hq, D] (T <= ws.max_t), caches [CAP, Hkv, D]; `kv_len_dev` int64 [1] includes the T new tokens."""
     t_len, hq, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -297,7 +299,9 @@ def triton_gqa_decode_attention(
     block_s = 32 if d >= 256 else 64
     has_tree = tree_anc_mask is not None
     anc_arg = tree_anc_mask if has_tree else kv_len_dev
-    _decode_attn_split_kernel[(ws.ns, ws.hkv * nrb)](
+    eff_ns = 1 if (num_splits is not None and int(num_splits) <= 1) else ws.ns
+    eff_split = ws.cap if eff_ns == 1 else ws.split
+    _decode_attn_split_kernel[(eff_ns, ws.hkv * nrb)](
         q_c,
         k_cache,
         v_cache,
@@ -311,7 +315,7 @@ def triton_gqa_decode_attention(
         HKV=ws.hkv,
         D=d,
         CAP=ws.cap,
-        SPLIT=ws.split,
+        SPLIT=eff_split,
         BLOCK_S=block_s,
         BLOCK_R=ws.block_r,
         NRB=nrb,
@@ -328,8 +332,8 @@ def triton_gqa_decode_attention(
         HQ=hq,
         HKV=ws.hkv,
         D=d,
-        NS=ws.ns,
-        NS_PAD=triton.next_power_of_2(ws.ns),
+        NS=eff_ns,
+        NS_PAD=triton.next_power_of_2(eff_ns),
         BLOCK_R=ws.block_r,
         NRB=nrb,
         num_warps=4,

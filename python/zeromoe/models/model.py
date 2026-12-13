@@ -291,21 +291,38 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self._reset_cuda_graphs()
 
     def set_deterministic(self, enabled: bool = True) -> None:
-        """Enable/disable deterministic MoE + FP32 Dense GEMV (replaces `atomic_add` for strict batch-invariance)."""
+        """Enable/disable bit-exact batch-invariant deterministic mode across Dense, MoE, GDN, and Attention."""
         det = bool(enabled)
         changed = False
         try:
-            from zeromoe.kernels.cuda_dense_int4 import set_dense_deterministic
+            from zeromoe.kernels.cuda_dense_int4 import set_dense_deterministic_fp32
 
-            if set_dense_deterministic(det):
+            if set_dense_deterministic_fp32(det):
                 changed = True
         except ImportError:
             pass
-        for blk in self.blocks:
+        try:
+            from zeromoe.kernels.cuda_triton_moe import set_moe_deterministic_fp32
+
+            if set_moe_deterministic_fp32(det):
+                changed = True
+        except ImportError:
+            pass
+        all_blocks = list(self.blocks)
+        if self.mtp_weights is not None and self.mtp_weights.mtp_block is not None:
+            all_blocks.append(self.mtp_weights.mtp_block)
+        for blk in all_blocks:
             runner = getattr(blk.moe, "cuda_runner", None)
             if runner is not None and bool(getattr(runner, "deterministic", False)) != det:
                 runner.deterministic = det
                 changed = True
+            if isinstance(blk.mixer, GatedDeltaNetMixer):
+                if blk.mixer.set_use_tree_wy(not det):
+                    changed = True
+            elif isinstance(blk.mixer, StandardGQAMixer):
+                if bool(getattr(blk.mixer, "force_single_split", False)) != det:
+                    blk.mixer.force_single_split = det
+                    changed = True
         if changed and self._cg_enabled and self._cg_graphs:
             self._reset_cuda_graphs()
 

@@ -26,12 +26,17 @@ _PREFILL_GEMM_MIN_M = 64
 _DENSE_DETERMINISTIC_FP32 = False
 
 
-def set_dense_deterministic(enabled: bool = True) -> bool:
-    """Force exact FP32 multi-row GEMV (`M=2..16`) matching `M=1` summation order when `deterministic=True`."""
+def set_dense_deterministic_fp32(enabled: bool = True) -> bool:
+    """Force exact FP32 scalar GEMV (`M=1..16`) matching `M=1` summation order when `deterministic=True`."""
     global _DENSE_DETERMINISTIC_FP32
     prev = _DENSE_DETERMINISTIC_FP32
     _DENSE_DETERMINISTIC_FP32 = bool(enabled)
     return prev != _DENSE_DETERMINISTIC_FP32
+
+
+def set_dense_deterministic(enabled: bool = True) -> bool:
+    """Backwards-compatible alias for `set_dense_deterministic_fp32`."""
+    return set_dense_deterministic_fp32(enabled)
 
 
 def select_hot_gstep(num_groups: int) -> int:
@@ -97,6 +102,63 @@ if HAS_TRITON:
 
         out_val = acc.to(tl.bfloat16) if USE_BF16 else acc.to(tl.float16)
         tl.store(out_ptr + offs_n, out_val, mask=mask_n)
+
+    @triton.jit
+    def _dense_int4_g64_gemv_det_fp32_kernel(
+        x_ptr,
+        qw_ptr,
+        sc_ptr,
+        zr_ptr,
+        out_ptr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        GSTEP: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Batch-invariant `(N, M)` FP32 scalar GEMV (`M=1..16`) running exact `M=1` reduction order per row."""
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        n_groups: tl.constexpr = K // 64
+        k_words: tl.constexpr = K // 8
+        words_step: tl.constexpr = GSTEP * 8
+        n_steps: tl.constexpr = n_groups // GSTEP
+
+        offs_w = tl.arange(0, words_step)
+        offs_gs = tl.arange(0, GSTEP)
+        offs_x = tl.arange(0, GSTEP * 64)
+        x_row_ptr = x_ptr + pid_m * K
+        out_row_ptr = out_ptr + pid_m * N
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for st in range(0, n_steps):
+            g0 = st * GSTEP
+            x_vec = tl.load(x_row_ptr + g0 * 64 + offs_x).to(tl.float32)
+            x_w = tl.reshape(x_vec, (words_step, 8))
+            x_sum = tl.sum(tl.reshape(x_vec, (GSTEP, 64)), axis=1)
+
+            packed = tl.load(
+                qw_ptr + offs_n[:, None] * k_words + (g0 * 8 + offs_w)[None, :],
+                mask=mask_n[:, None],
+                other=0,
+            )
+            dot_w = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
+            for j in tl.static_range(8):
+                x_j = tl.sum(x_w * (tl.arange(0, 8)[None, :] == j).to(tl.float32), axis=1)
+                dot_w += ((packed >> (j * 4)) & 0xF).to(tl.float32) * x_j[None, :]
+            dot_g = tl.sum(tl.reshape(dot_w, (BLOCK_N, GSTEP, 8)), axis=2)
+
+            col_g = (g0 + offs_gs)[None, :]
+            sc = tl.load(sc_ptr + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            zp = tl.load(zr_ptr + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            acc += tl.sum(dot_g * sc + zp * x_sum[None, :], axis=1)
+
+        out_val = acc.to(tl.bfloat16) if USE_BF16 else acc.to(tl.float16)
+        tl.store(out_row_ptr + offs_n, out_val, mask=mask_n)
 
     @triton.jit
     def _dense_int4_g64_gemv_multirow_kernel(
@@ -331,7 +393,11 @@ def triton_int4_g64_matmul(
         shifts = (torch.arange(8, device=x_2d.device, dtype=torch.int32) * 4).view(1, 1, 8)
         q_u = ((qweight.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF).reshape(n_out, k_dim // 64, 64)
         w = biases.to(torch.float32).unsqueeze(-1) + scales.to(torch.float32).unsqueeze(-1) * q_u.to(torch.float32)
-        out = x_2d.to(torch.float32) @ w.reshape(n_out, k_dim).T
+        w_t = w.reshape(n_out, k_dim).T
+        if 1 < m_tok <= 16 and _DENSE_DETERMINISTIC_FP32:
+            out = torch.cat([x_2d[i : i + 1].to(torch.float32) @ w_t for i in range(m_tok)], dim=0)
+        else:
+            out = x_2d.to(torch.float32) @ w_t
         return out.to(x.dtype).reshape(*orig_shape, n_out)
 
     out = torch.empty((m_tok, n_out), device=x_2d.device, dtype=x_2d.dtype)
@@ -351,36 +417,17 @@ def triton_int4_g64_matmul(
         return out.reshape(*orig_shape, n_out)
 
     if _DENSE_DETERMINISTIC_FP32 and 1 <= m_tok <= 16:
-        if (k_dim // 64) >= 4 and n_out >= 32:
-            gstep = select_hot_gstep(k_dim // 64)
-            _dense_int4_g64_gemv_mb_kernel[(triton.cdiv(n_out, 32),)](
-                x_2d,
-                qweight,
-                scales,
-                biases,
-                out,
-                m_tok,
-                N=n_out,
-                K=k_dim,
-                BLOCK_N=32,
-                GSTEP=gstep,
-                USE_BF16=use_bf16,
-                num_warps=2,
-            )
-            return out.reshape(*orig_shape, n_out)
         gstep = select_hot_gstep(k_dim // 64)
         block_n = 8 if n_out <= 4096 else 16
         num_warps = 2 if block_n == 8 else 4
-        _dense_int4_g64_gemv_multirow_kernel[(triton.cdiv(n_out, block_n),)](
+        _dense_int4_g64_gemv_det_fp32_kernel[(triton.cdiv(n_out, block_n), m_tok)](
             x_2d,
             qweight,
             scales,
             biases,
             out,
-            m_tok,
             N=n_out,
             K=k_dim,
-            M_PAD=16,
             BLOCK_N=block_n,
             GSTEP=gstep,
             USE_BF16=use_bf16,

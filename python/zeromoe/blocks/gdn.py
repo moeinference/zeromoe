@@ -135,26 +135,37 @@ class GatedDeltaNetMixer(SequenceMixer):
         self._cg_ring_conv: Any = None
         self._cg_spec_base_pos: int = 0
         self._tree_meta: dict[str, Any] | None = None
+        self.use_tree_wy: bool = bool(_USE_TREE_WY)
         self.reset_state()
 
+    def set_use_tree_wy(self, enabled: bool) -> bool:
+        """Enable/disable `TreeWY` vs sequential recurrent ring scan (updates static spec buffers if allocated)."""
+        val = bool(enabled)
+        prev = self.use_tree_wy
+        self.use_tree_wy = val
+        if prev != val and self.backend == "torch" and self._cg_ring_cap > 0:
+            self.enable_static_spec_ring(self._cg_ring_cap)
+        return prev != val
+
     def enable_static_spec_ring(self, max_m: int = 12) -> None:
-        """Pre-allocate compact `TreeWY` static GPU buffers (or legacy ring when `_USE_TREE_WY` is disabled)."""
+        """Pre-allocate compact `TreeWY` static GPU buffers (or sequential ring when `use_tree_wy` is disabled)."""
         if self.backend != "torch" or max_m <= 0:
             return
         cap = int(max_m)
-        if not _USE_TREE_WY:
+        if not (_USE_TREE_WY and self.use_tree_wy):
             self._cg_wy_u = None
             self._cg_wy_k = None
             self._cg_wy_alpha = None
-            self._cg_ring_state = torch.zeros(
-                (cap + 1, self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32
-            )
-            self._cg_ring_conv = torch.zeros(
-                (cap + 1, self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
-            )
+            if self._cg_ring_cap != cap or self._cg_ring_state is None:
+                self._cg_ring_state = torch.zeros(
+                    (cap + 1, self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32
+                )
+                self._cg_ring_conv = torch.zeros(
+                    (cap + 1, self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
+                )
             self._cg_ring_cap = cap
             return
-        if self._cg_ring_cap == cap and self._cg_wy_u is not None:
+        if self._cg_ring_cap == cap and self._cg_wy_u is not None and self._cg_ring_state is None:
             return
         self._cg_ring_state = None
         self._cg_wy_u = torch.zeros((cap, self.num_heads, self.dv), device=self.device, dtype=torch.float32)
@@ -635,7 +646,7 @@ class GatedDeltaNetMixer(SequenceMixer):
                 ring_conv=ring_cb,
                 tree_conv_src=t_conv_dev,
             )
-            if self._spec_active and self._cg_wy_u is not None and t_len <= self._cg_ring_cap:
+            if self._spec_active and self.use_tree_wy and self._cg_wy_u is not None and t_len <= self._cg_ring_cap:
                 self._cg_wy_k[:t_len].copy_(k_norm)
                 self._cg_wy_alpha[:t_len].copy_(alphas_2d)
                 y_f32, _ = triton_gdn_wy_tree_scan(
@@ -688,6 +699,7 @@ class GatedDeltaNetMixer(SequenceMixer):
 
         use_static_wy = (
             self._spec_active
+            and self.use_tree_wy
             and t_len >= 2
             and self._cg_ring_cap > 0
             and t_len <= self._cg_ring_cap
@@ -727,7 +739,8 @@ class GatedDeltaNetMixer(SequenceMixer):
                     row = self._conv_buf[k_m1 + s_val] if s_val < 0 else qkv_raw[s_val]
                     if tap_i >= 1:
                         rows_cb.append(row)
-                    acc_c = acc_c + row * cw_t[tap_i]
+                    term = row * cw_t[tap_i]
+                    acc_c = term if tap_i == 0 else (acc_c + term)
                 qkv_convs.append(acc_c)
                 post_cbs.append(torch.stack(rows_cb, dim=0))
             qkv_conv = torch.stack(qkv_convs, dim=0)
@@ -856,8 +869,9 @@ class GatedDeltaNetMixer(SequenceMixer):
                         cb_t = padded[t + 1 : t + self.conv_kernel].clone()
                         self._ring_states.append((ring_out[t], cb_t, base_pos + t + 1))
             self._pos += t_len
-            self._state.copy_(st_out)
-            self._conv_buf.copy_(padded[t_len : t_len + self.conv_kernel - 1])
+            if not use_static_ring:
+                self._state.copy_(st_out)
+                self._conv_buf.copy_(padded[t_len : t_len + self.conv_kernel - 1])
             y = y_f32.to(x.dtype)
         else:
             alphas = alphas_2d[:, :, None, None]
@@ -877,9 +891,14 @@ class GatedDeltaNetMixer(SequenceMixer):
                 self._pos += 1
                 if self._spec_active:
                     cb_t = padded[t + 1 : t + self.conv_kernel].clone()
-                    self._ring_states.append((st.clone(), cb_t, self._pos))
-            self._state = st
-            self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1].clone()
+                    if use_static_ring:
+                        self._cg_ring_state[t + 1].copy_(st)
+                        self._cg_ring_conv[t + 1].copy_(cb_t)
+                    else:
+                        self._ring_states.append((st.clone(), cb_t, self._pos))
+            if not use_static_ring:
+                self._state = st
+                self._conv_buf = padded[t_len : t_len + self.conv_kernel - 1].clone()
             y = torch.stack(outs, dim=0).to(x.dtype)
 
         z_act = torch.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else F.silu(z_gate)
