@@ -133,30 +133,25 @@ if HAS_TRITON:
 
         for st in range(0, n_steps):
             g0 = st * GSTEP
-            x_tile = tl.load(
-                x_ptr + offs_m[:, None] * K + (g0 * 64 + offs_x)[None, :],
-                mask=mask_m[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            x_w = tl.reshape(x_tile, (M_PAD, words_step, 8))
-            x_sum = tl.sum(tl.reshape(x_tile, (M_PAD, GSTEP, 64)), axis=2)
-
             packed = tl.load(
                 qw_ptr + offs_n[:, None] * k_words + (g0 * 8 + offs_w)[None, :],
                 mask=mask_n[:, None],
                 other=0,
             )
-            dot_w = tl.zeros((M_PAD, BLOCK_N, words_step), dtype=tl.float32)
-            for j in tl.static_range(8):
-                q_j = ((packed >> (j * 4)) & 0xF).to(tl.float32)
-                x_j = tl.sum(x_w * (tl.arange(0, 8)[None, None, :] == j).to(tl.float32), axis=2)
-                dot_w += q_j[None, :, :] * x_j[:, None, :]
-            dot_g = tl.sum(tl.reshape(dot_w, (M_PAD, BLOCK_N, GSTEP, 8)), axis=3)
-
             col_g = (g0 + offs_gs)[None, :]
             sc = tl.load(sc_ptr + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0).to(tl.float32)
             zp = tl.load(zr_ptr + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0).to(tl.float32)
-            acc += tl.sum(dot_g * sc[None, :, :] + zp[None, :, :] * x_sum[:, None, :], axis=2)
+            for m in range(0, M_actual):
+                x_vec = tl.load(x_ptr + m * K + g0 * 64 + offs_x).to(tl.float32)
+                x_w = tl.reshape(x_vec, (words_step, 8))
+                x_sum = tl.sum(tl.reshape(x_vec, (GSTEP, 64)), axis=1)
+                dot_w = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
+                for j in tl.static_range(8):
+                    x_j = tl.sum(x_w * (tl.arange(0, 8)[None, :] == j).to(tl.float32), axis=1)
+                    dot_w += ((packed >> (j * 4)) & 0xF).to(tl.float32) * x_j[None, :]
+                dot_g = tl.sum(tl.reshape(dot_w, (BLOCK_N, GSTEP, 8)), axis=2)
+                v = tl.sum(dot_g * sc + zp * x_sum[None, :], axis=1)
+                acc = tl.where((offs_m == m)[:, None], acc + v[None, :], acc)
 
         out_val = acc.to(tl.bfloat16) if USE_BF16 else acc.to(tl.float16)
         tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], out_val, mask=mask_m[:, None] & mask_n[None, :])
@@ -355,6 +350,27 @@ def triton_int4_g64_matmul(
             torch.matmul(x_2d, w.t(), out=out)
         return out.reshape(*orig_shape, n_out)
 
+    if _DENSE_DETERMINISTIC_FP32 and 1 <= m_tok <= 16:
+        gstep = select_hot_gstep(k_dim // 64)
+        block_n = 8 if n_out <= 4096 else 16
+        num_warps = 2 if block_n == 8 else 4
+        _dense_int4_g64_gemv_multirow_kernel[(triton.cdiv(n_out, block_n),)](
+            x_2d,
+            qweight,
+            scales,
+            biases,
+            out,
+            m_tok,
+            N=n_out,
+            K=k_dim,
+            M_PAD=16,
+            BLOCK_N=block_n,
+            GSTEP=gstep,
+            USE_BF16=use_bf16,
+            num_warps=num_warps,
+        )
+        return out.reshape(*orig_shape, n_out)
+
     if m_tok == 1:
         gstep = select_hot_gstep(k_dim // 64)
         block_n = 8 if n_out <= 4096 else 16
@@ -374,9 +390,9 @@ def triton_int4_g64_matmul(
         )
         return out.reshape(*orig_shape, n_out)
 
-    if 2 <= m_tok <= 3 or (_DENSE_DETERMINISTIC_FP32 and 2 <= m_tok <= 16):
+    if 2 <= m_tok <= 3:
         gstep = select_hot_gstep(k_dim // 64)
-        m_pad = 2 if m_tok <= 2 else (4 if m_tok <= 4 else (8 if m_tok <= 8 else 16))
+        m_pad = 2 if m_tok <= 2 else 4
         block_n = 8 if n_out <= 4096 else 16
         num_warps = 2 if block_n == 8 else 4
         _dense_int4_g64_gemv_multirow_kernel[(triton.cdiv(n_out, block_n),)](

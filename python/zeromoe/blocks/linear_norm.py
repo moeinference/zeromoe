@@ -18,7 +18,7 @@ if HAS_TORCH:
     import torch
 
 try:
-    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON, triton_rmsnorm
+    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON, triton_batch_invariant_linear, triton_rmsnorm
 except ImportError:  # pragma: no cover
     HAS_FUSED_TRITON = False
 
@@ -121,6 +121,7 @@ class TorchDenseLinear:
             self.is_quant = True
             self.qw, self.scales, self.biases = prepacked
             self.wt = None
+            self.wt_nk: Any = None
             return
         if isinstance(weight, PrepackedInt4Weight):
             if use_cuda_int4:
@@ -129,10 +130,15 @@ class TorchDenseLinear:
                 self.scales = torch.as_tensor(weight.scales, device=device, dtype=torch.float16).contiguous()
                 self.biases = torch.as_tensor(weight.biases, device=device, dtype=torch.float16).contiguous()
                 self.wt = None
+                self.wt_nk = None
                 return
             arr = weight.dequantize_f32()
             self.is_quant = False
-            self.wt = torch.as_tensor(arr.T, device=device, dtype=preferred_torch_dtype(device)).contiguous()
+            dt = preferred_torch_dtype(device)
+            self.wt = torch.as_tensor(arr.T, device=device, dtype=dt).contiguous()
+            self.wt_nk = (
+                torch.as_tensor(arr, device=device, dtype=dt).contiguous() if str(device).startswith("cuda") else None
+            )
             self.qw = self.scales = self.biases = None
             return
 
@@ -145,14 +151,27 @@ class TorchDenseLinear:
             self.scales = torch.as_tensor(p4.scales, device=device, dtype=torch.float16).contiguous()
             self.biases = torch.as_tensor(p4.biases, device=device, dtype=torch.float16).contiguous()
             self.wt = None
+            self.wt_nk = None
         else:
             self.is_quant = False
-            self.wt = torch.as_tensor(weight.T, device=device, dtype=preferred_torch_dtype(device)).contiguous()
+            dt = preferred_torch_dtype(device)
+            self.wt = torch.as_tensor(weight.T, device=device, dtype=dt).contiguous()
+            self.wt_nk = (
+                torch.as_tensor(weight, device=device, dtype=dt).contiguous()
+                if str(device).startswith("cuda")
+                else None
+            )
             self.qw = self.scales = self.biases = None
 
     def __call__(self, x: Any) -> Any:
         if self.is_quant:
             return triton_int4_g64_matmul(x, self.qw, self.scales, self.biases)
+        if HAS_FUSED_TRITON and x.is_cuda:
+            if getattr(self, "wt_nk", None) is None:
+                self.wt_nk = self.wt.t().contiguous()
+            m_tok = int(x.numel() // int(x.shape[-1]))
+            if 1 <= m_tok <= 16:
+                return triton_batch_invariant_linear(x, self.wt_nk)
         return x @ self.wt
 
     def take_rows(self, row_ids: Any) -> TorchDenseLinear:
@@ -169,6 +188,7 @@ class TorchDenseLinear:
         inst.device = self.device
         inst.is_quant = False
         inst.wt = self.wt.index_select(1, row_ids)
+        inst.wt_nk = inst.wt.t().contiguous() if inst.wt.is_cuda else None
         inst.qw = inst.scales = inst.biases = None
         return inst
 

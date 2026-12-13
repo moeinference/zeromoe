@@ -349,6 +349,43 @@ if HAS_FUSED_TRITON:
             tl.store(out_ptr + base + offs, y_out, mask=mask)
 
     @triton.jit
+    def _batch_invariant_fp_gemv_kernel(
+        x_ptr,  # [M_actual, K]
+        w_nk_ptr,  # [N, K] row-major contiguous
+        out_ptr,  # [M_actual, N]
+        M_actual,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Batch-invariant 1-read FP16/BF16 linear (`1 <= M <= 16`, 0 cuBLAS split-K, 0.0 ULP M=1 vs M>1 drift)."""
+        pid_n = tl.program_id(0)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_k = tl.arange(0, BLOCK_K)
+        offs_m = tl.arange(0, 16)
+
+        acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            cols = k0 + offs_k
+            mask_k = cols < K
+            w_tile = tl.load(
+                w_nk_ptr + offs_n[:, None] * K + cols[None, :],
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            for m in range(0, M_actual):
+                x_vec = tl.load(x_ptr + m * K + cols, mask=mask_k, other=0.0).to(tl.float32)
+                v = tl.sum(w_tile * x_vec[None, :], axis=1)
+                acc = tl.where((offs_m == m)[:, None], acc + v[None, :], acc)
+
+        mask_m = offs_m < M_actual
+        out_val = acc.to(tl.bfloat16) if USE_BF16 else acc.to(tl.float16)
+        tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], out_val, mask=mask_m[:, None] & mask_n[None, :])
+
+    @triton.jit
     def _gqa_qk_norm_rope_kv_write_kernel(
         q_raw_ptr,  # [T, Hq * (2*D if HAS_GATE else D)]
         k_raw_ptr,  # [T, Hkv * D]
@@ -853,3 +890,31 @@ def triton_hc_apply(hyper: Any, block_out: Any, inject: Any) -> Any:
         num_warps=4,
     )
     return out
+
+
+def triton_batch_invariant_linear(x: Any, weight_nk: Any) -> Any:
+    """Batch-invariant 1-read FP16/BF16 projection `x [..., K] @ weight_nk.T [K, N]` for `1 <= M <= 16`."""
+    orig_shape = x.shape[:-1]
+    k_dim = int(x.shape[-1])
+    n_out = int(weight_nk.shape[0])
+    x_2d = x.reshape(-1, k_dim).contiguous()
+    m_tok = int(x_2d.shape[0])
+    if m_tok == 0 or m_tok > 16:
+        return (x_2d @ weight_nk.t()).reshape(*orig_shape, n_out)
+    out = torch.empty((m_tok, n_out), device=x_2d.device, dtype=x_2d.dtype)
+    block_n = 1 if n_out == 1 else (4 if n_out <= 16 else (8 if n_out <= 512 else 16))
+    block_k = 256 if k_dim >= 2048 else 128
+    nw = 2 if block_n <= 4 else 4
+    _batch_invariant_fp_gemv_kernel[(triton.cdiv(n_out, block_n),)](
+        x_2d,
+        weight_nk,
+        out,
+        m_tok,
+        N=n_out,
+        K=k_dim,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        USE_BF16=x_2d.dtype == torch.bfloat16,
+        num_warps=nw,
+    )
+    return out.reshape(*orig_shape, n_out)

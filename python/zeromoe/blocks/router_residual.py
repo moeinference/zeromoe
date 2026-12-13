@@ -54,6 +54,7 @@ if HAS_TORCH:
 try:
     from zeromoe.kernels.cuda_fused_ops import (
         HAS_FUSED_TRITON,
+        triton_batch_invariant_linear,
         triton_hc_apply,
         triton_hc_mix_mean,
         triton_hc_rmsnorm,
@@ -101,10 +102,16 @@ class MoERouter:
 
         if backend == "mlx":
             self.wt = mx.array(weight.T.astype(np.float16))
+            self.wt_nk: Any = None
             self.bias = mx.array(score_bias.astype(np.float32)) if score_bias is not None else None
         else:
             dt = preferred_torch_dtype(device)
             self.wt = torch.as_tensor(weight.T, device=device, dtype=dt)
+            self.wt_nk = (
+                torch.as_tensor(weight, device=device, dtype=dt).contiguous()
+                if str(device).startswith("cuda")
+                else None
+            )
             self.bias = (
                 torch.as_tensor(score_bias.astype(np.float32), device=device) if score_bias is not None else None
             )
@@ -155,7 +162,10 @@ class MoERouter:
                 topk_w = topk_w * self.routed_scaling_factor
             return topk_ids, topk_w.astype(x.dtype)
 
-        logits_raw = x @ self.wt
+        if HAS_FUSED_TRITON and x.is_cuda and self.wt_nk is not None and 1 <= int(x.shape[0]) <= 16:
+            logits_raw = triton_batch_invariant_linear(x, self.wt_nk)
+        else:
+            logits_raw = x @ self.wt
         if (
             HAS_FUSED_TRITON
             and x.is_cuda
@@ -237,7 +247,11 @@ class MoERouter:
             ord_idx = mx.argsort(-t_w, axis=-1)[:, : min(eff_m, self.top_k)]
             return mx.take_along_axis(t_ids, ord_idx, axis=-1)
         if self.bias is None and self.n_group == 1:
-            return torch.topk(x @ self.wt, k=eff_m, dim=-1).indices.to(torch.int32)
+            if HAS_FUSED_TRITON and x.is_cuda and self.wt_nk is not None and 1 <= int(x.shape[0]) <= 16:
+                r_lg = triton_batch_invariant_linear(x, self.wt_nk)
+            else:
+                r_lg = x @ self.wt
+            return torch.topk(r_lg, k=eff_m, dim=-1).indices.to(torch.int32)
         t_ids, t_w = self(x)
         ord_idx = torch.argsort(t_w, dim=-1, descending=True)[:, : min(eff_m, self.top_k)]
         return torch.gather(t_ids, dim=-1, index=ord_idx)
@@ -273,6 +287,11 @@ class SharedExpertFFN:
             self.w13_lin = TorchDenseLinear(w13, device=device)
             self.w2_lin = TorchDenseLinear(w2, device=device)
             self.gate_wt = torch.as_tensor(gate_w.T, device=device, dtype=dt) if gate_w is not None else None
+            self.gate_wt_nk: Any = (
+                torch.as_tensor(gate_w, device=device, dtype=dt).contiguous()
+                if (gate_w is not None and str(device).startswith("cuda"))
+                else None
+            )
             self._swiglu_mlx = None
 
     def __call__(self, x: Any) -> Any:
@@ -287,7 +306,12 @@ class SharedExpertFFN:
             act = triton_swiglu_mul(gu, self.inter_dim)
             out = self.w2_lin(act)
             if self.gate_wt is not None:
-                out = out * torch.sigmoid(x @ self.gate_wt)
+                g_lg = (
+                    triton_batch_invariant_linear(x, self.gate_wt_nk)
+                    if (self.gate_wt_nk is not None and 1 <= int(x.shape[0]) <= 16)
+                    else (x @ self.gate_wt)
+                )
+                out = out * torch.sigmoid(g_lg)
             return out
         g, u = gu[:, : self.inter_dim], gu[:, self.inter_dim :]
         act_f32 = F.silu(g.to(torch.float32)) * u.to(torch.float32)
@@ -304,7 +328,12 @@ class SharedExpertFFN:
         act = triton_swiglu_mul(gu, self.inter_dim)
         shared_out = self.w2_lin(act)
         if self.gate_wt is not None:
-            return triton_shared_gate_add(routed_out, shared_out, x @ self.gate_wt)
+            g_lg = (
+                triton_batch_invariant_linear(x, self.gate_wt_nk)
+                if (self.gate_wt_nk is not None and 1 <= int(x.shape[0]) <= 16)
+                else (x @ self.gate_wt)
+            )
+            return triton_shared_gate_add(routed_out, shared_out, g_lg)
         return routed_out + shared_out
 
 
@@ -374,6 +403,13 @@ class FourStreamGatedResidual:
             self._down_inj_wt = (
                 torch.cat([self.down_wt, self.inj_wt], dim=1).contiguous() if self.inj_wt is not None else None
             )
+            is_cu = str(device).startswith("cuda")
+            self.down_nk: Any = self.down_wt.t().contiguous() if is_cu else None
+            self.up_nk: Any = self.up_wt.t().contiguous() if is_cu else None
+            self.inj_nk: Any = (self.inj_wt.t().contiguous() if self.inj_wt is not None else None) if is_cu else None
+            self._down_inj_nk: Any = (
+                (self._down_inj_wt.t().contiguous() if self._down_inj_wt is not None else None) if is_cu else None
+            )
 
     def read(self, hyper: Any) -> tuple[Any, Any | None]:
         """Compute `(mixed [S, H], inject [S, 4] | None)` from `hyper [S, 4, H]`."""
@@ -388,18 +424,41 @@ class FourStreamGatedResidual:
         if HAS_FUSED_TRITON and hyper.is_cuda and c <= 8 and h <= 4096:
             norm = triton_hc_rmsnorm(hyper, self.hc_norm_w, self.eps)
             norm_flat = norm.reshape(s_len, c * h)
+            use_bi = 1 <= s_len <= 16
             if self._down_inj_wt is not None:
-                di = norm_flat @ self._down_inj_wt
+                di = (
+                    triton_batch_invariant_linear(norm_flat, self._down_inj_nk)
+                    if (use_bi and self._down_inj_nk is not None)
+                    else (norm_flat @ self._down_inj_wt)
+                )
                 low, inj = triton_hc_silu_inj(di, c)
-                mix = (low @ self.up_wt).reshape(s_len, c, h)
-                mixed = triton_hc_mix_mean(mix, norm)
+                mix_flat = (
+                    triton_batch_invariant_linear(low, self.up_nk)
+                    if (use_bi and self.up_nk is not None)
+                    else (low @ self.up_wt)
+                )
+                mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
                 return mixed, inj
-            low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(hyper.dtype)
-            mix = (low @ self.up_wt).reshape(s_len, c, h)
-            mixed = triton_hc_mix_mean(mix, norm)
+            d_out = (
+                triton_batch_invariant_linear(norm_flat, self.down_nk)
+                if (use_bi and self.down_nk is not None)
+                else (norm_flat @ self.down_wt)
+            )
+            low = F.silu(d_out.to(torch.float32)).to(hyper.dtype)
+            mix_flat = (
+                triton_batch_invariant_linear(low, self.up_nk)
+                if (use_bi and self.up_nk is not None)
+                else (low @ self.up_wt)
+            )
+            mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
             if self.inj_wt is None:
                 return mixed, None
-            inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
+            i_out = (
+                triton_batch_invariant_linear(norm_flat, self.inj_nk)
+                if (use_bi and self.inj_nk is not None)
+                else (norm_flat @ self.inj_wt)
+            )
+            inj = (2.0 * torch.sigmoid(i_out.to(torch.float32))).to(hyper.dtype)
             return mixed, inj
 
         hf = hyper.to(torch.float32)
