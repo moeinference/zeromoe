@@ -250,6 +250,12 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._cold_cache_tick: list[list[int]] = []
         self._cold_cache_step: int = 0
         self._cold_cache_win_start: int = 0
+        self._cold_class_lru: Any = None
+        self._cold_pending_promotions: list[tuple[Any, dict[int, list[tuple[int, int]]]]] = []
+        self._cold_pending_lslots: list[dict[int, int]] = []
+        self._cold_pending_cslots: list[set[int]] = []
+        self._cold_win_lslots: list[set[int]] = []
+        self._cuda_event_factory: Any = None
         self._rebalance_interval: int = 256
         self._mlx_decode_lfu_step: int = 0
         self._lfu_hist_gpu: Any = None
@@ -715,6 +721,8 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         cg_res = self._try_replay_cuda_graph(ids_list, tree_plan=tree_plan)
         if cg_res is not None:
             return cg_res
+        if self._cold_cache_enabled:
+            self.poll_ready_cold_promotions()
 
         h_emb = self.embed_tokens(ids_list)
         s_len = len(ids_list)
@@ -872,6 +880,134 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             stride = max(1, int(self._rebalance_interval) // 16)
             if (self._mlx_decode_lfu_step % stride) == 0:
                 self._harvest_mlx_sampled_lfu(weight=stride)
+
+        self.pool.step_lfu_decay()
+        return logits, out_hidden
+
+    def forward_prefill_chunked_ram_offload(
+        self,
+        token_ids: list[int] | np.ndarray,
+        layer_group: int = 4,
+        *,
+        sub_chunk_size: int = 256,
+        last_logits_only: bool = False,
+        _stage_hook: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Layer-group (`G=4`) RAM-offload prefill: stages each layer once across all prompt sub-chunks."""
+        ids_list = [int(t) for t in token_ids]
+        s_len = len(ids_list)
+        if s_len == 0:
+            raise ValueError("token_ids must be non-empty")
+        if self._cold_cache_enabled:
+            self.poll_ready_cold_promotions()
+
+        chunk_sz = max(1, int(sub_chunk_size))
+        id_chunks = [ids_list[i : i + chunk_sz] for i in range(0, s_len, chunk_sz)]
+        num_chunks = len(id_chunks)
+
+        h_chunks: list[Any] = []
+        for c_ids in id_chunks:
+            h_emb = self.embed_tokens(c_ids)
+            c_len = len(c_ids)
+            if self.final_gr is not None:
+                if self.backend == "mlx":
+                    hc: Any = mx.broadcast_to(h_emb[:, None, :], (c_len, self.num_streams, self.hidden_dim))
+                else:
+                    hc = h_emb.unsqueeze(1).expand(c_len, self.num_streams, self.hidden_dim).clone()
+            else:
+                hc = h_emb
+            h_chunks.append(hc)
+
+        n_layers = len(self.blocks)
+        stager = None
+        if self.backend == "torch" and s_len > 16 and self.is_mode_a and self.blocks:
+            runner = getattr(self.blocks[0].moe, "cuda_runner", None)
+            stager = getattr(runner, "stager", None)
+            if stager is not None:
+                stager.reset()
+                stager.prefetch(self.blocks[0].moe.cuda_bank)
+
+        cap_ids = self._dflash_capture_ids
+        cap_set = set(cap_ids) if cap_ids else None
+        cap_chunks: dict[int, list[Any]] = {lid: [] for lid in cap_ids}
+        next_attn_reads: list[tuple[Any, Any] | None] = [None] * num_chunks
+        g_size = max(1, int(layer_group))
+
+        for g_start in range(0, n_layers, g_size):
+            g_end = min(n_layers, g_start + g_size)
+            for idx in range(g_start, g_end):
+                blk = self.blocks[idx]
+                if stager is not None and (idx + 1) < n_layers:
+                    stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
+                if _stage_hook is not None:
+                    _stage_hook(idx)
+                can_fuse_nxt_hc = (
+                    blk.mlp_gr is not None
+                    and (not blk.skip_moe_in_draft)
+                    and not (self.q38_ple_layer is not None and (idx + 1) == self.q38_ple_layer_idx)
+                )
+                nxt_gr = (
+                    (self.blocks[idx + 1].attn_gr if (idx + 1) < n_layers else self.final_gr)
+                    if can_fuse_nxt_hc
+                    else None
+                )
+                is_q38_layer = self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx
+                for c_idx in range(num_chunks):
+                    h_c = h_chunks[c_idx]
+                    if is_q38_layer:
+                        assert self.q38_ple_layer is not None
+                        h_c = h_c + self.q38_ple_layer.forward(id_chunks[c_idx], h_c)
+                        next_attn_reads[c_idx] = None
+                    h_mid, pre_read = blk.forward_mixer_and_read_mlp(
+                        h_c, precomputed_attn_read=next_attn_reads[c_idx]
+                    )
+                    next_attn_reads[c_idx] = None
+                    if nxt_gr is not None and blk.mlp_gr is not None:
+                        m_in, m_inj = pre_read if pre_read is not None else blk.mlp_gr.read(h_mid)
+                        moe_out = blk.moe.forward(m_in)
+                        h_c, nxt_mix, nxt_inj = blk.mlp_gr.apply_and_read_next(h_mid, moe_out, m_inj, nxt_gr)
+                        next_attn_reads[c_idx] = (nxt_mix, nxt_inj)
+                    else:
+                        h_c = blk.forward_moe_stage(h_mid, precomputed_read=pre_read)
+                    h_chunks[c_idx] = h_c
+                    if cap_set is not None and idx in cap_set:
+                        if self.final_gr is not None:
+                            cap_chunks[idx].append(mx.mean(h_c, axis=1) if self.backend == "mlx" else h_c.mean(dim=1))
+                        else:
+                            cap_chunks[idx].append(h_c)
+
+        if cap_ids:
+            if self.backend == "mlx":
+                self._dflash_captured_layers = [mx.concatenate(cap_chunks[i], axis=0) for i in cap_ids if cap_chunks[i]]
+            else:
+                self._dflash_captured_layers = [torch.cat(cap_chunks[i], dim=0) for i in cap_ids if cap_chunks[i]]
+        else:
+            self._dflash_captured_layers = []
+
+        h_all = mx.concatenate(h_chunks, axis=0) if self.backend == "mlx" else torch.cat(h_chunks, dim=0)
+        if self.final_gr is not None:
+            if all(r is not None for r in next_attn_reads):
+                mixed_list = [r[0] for r in next_attn_reads if r is not None]
+                mixed_all = (
+                    mx.concatenate(mixed_list, axis=0)
+                    if self.backend == "mlx"
+                    else torch.cat(mixed_list, dim=0)
+                )
+            else:
+                mixed_all, _ = self.final_gr.read(h_all)
+            logits = self.project_logits(mixed_all[-1:] if last_logits_only else mixed_all, already_normed=True)
+            out_hidden = h_all.reshape(s_len, self.num_streams * self.hidden_dim)
+        else:
+            assert self.final_norm is not None
+            normed = self.final_norm(h_all)
+            logits = self.project_logits(normed[-1:] if last_logits_only else normed, already_normed=True)
+            out_hidden = normed if (self.mtp_weights is not None and self.mtp_weights.kind == "qwen3_next") else h_all
+
+        if self._spec_hist_len is not None:
+            self._spec_verify_tokens = ids_list
+            self._spec_verify_hidden = out_hidden
+        elif self._mtp_observer is not None:
+            self._advance_mtp_verified(ids_list, out_hidden)
 
         self.pool.step_lfu_decay()
         return logits, out_hidden

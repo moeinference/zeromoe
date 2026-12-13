@@ -56,7 +56,6 @@ class CUDAGraphDecodeMixin:
             or not HAS_TORCH
             or not torch.cuda.is_available()
             or not getattr(self, "is_mode_a", False)
-            or self.ple_layer is not None
         ):
             return False
         for blk in self.blocks:
@@ -89,6 +88,9 @@ class CUDAGraphDecodeMixin:
             self._cg_tree_bufs.clear()
         if hasattr(self, "_cg_ple_bufs"):
             self._cg_ple_bufs.clear()
+        if hasattr(self, "_cg_engram_bufs"):
+            self._cg_engram_bufs.clear()
+        self._cg_skip_sig: tuple[int, int] | None = None
         if hasattr(self, "_cg_gdn_commit_graphs"):
             self._cg_gdn_commit_graphs.clear()
         if hasattr(self, "_cg_gdn_wy_commit_meta"):
@@ -180,9 +182,19 @@ class CUDAGraphDecodeMixin:
             if self.q38_ple_layer is not None
             else None
         )
+        in_engram_feat = (
+            torch.zeros((m_tok, self.ple_layer.feat_dim), device=self.device, dtype=dt)
+            if self.ple_layer is not None
+            else None
+        )
+        pinned_engram_cpu = (
+            torch.zeros((m_tok, self.ple_layer.feat_dim), dtype=dt).pin_memory()
+            if self.ple_layer is not None
+            else None
+        )
 
         tree_bufs: dict[str, Any] | None = None
-        if is_spec and (draft_kind == 0) and m_tok >= 2:
+        if is_spec and (draft_kind in (0, 3)) and m_tok >= 2:
             # Single contiguous packed GPU buffer `[7 * m_tok]` + pinned CPU staging for 1-shot async H2D copy!
             packed_dev = torch.zeros((7 * m_tok,), device=self.device, dtype=torch.int32)
             t_parent = packed_dev[0:m_tok]
@@ -208,8 +220,13 @@ class CUDAGraphDecodeMixin:
                     blk.mixer.set_tree_metadata(tree_bufs)
 
         def _body() -> tuple[Any, Any]:
+            h_entry = (
+                in_h + self.ple_layer.forward_from_feat_gpu(in_engram_feat)
+                if (in_engram_feat is not None and self.ple_layer is not None)
+                else in_h
+            )
             if self.final_gr is not None:
-                h4 = in_h.unsqueeze(1).expand(m_tok, self.num_streams, self.hidden_dim).clone()  # type: ignore[attr-defined]
+                h4 = h_entry.unsqueeze(1).expand(m_tok, self.num_streams, self.hidden_dim).clone()  # type: ignore[attr-defined]
                 n_blk = len(self.blocks)
                 pf_armed = [False, False]
                 p_dev = tree_bufs["parent_dev"] if tree_bufs is not None else None
@@ -257,7 +274,18 @@ class CUDAGraphDecodeMixin:
                         if can_fuse_nxt
                         else None
                     )
-                    if HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16 and mlp_inj is not None:
+                    if bool(getattr(blk, "skip_moe_in_draft", False)):
+                        if blk.moe.shared_expert is None:
+                            h4 = h_mid
+                            next_attn_read = nxt_gr.read(h4) if nxt_gr is not None else None
+                        else:
+                            sh_out = y_shared if y_shared is not None else blk.moe.shared_expert(moe_in)
+                            if nxt_gr is not None:
+                                h4, nxt_mix, nxt_inj = blk.mlp_gr.apply_and_read_next(h_mid, sh_out, mlp_inj, nxt_gr)
+                                next_attn_read = (nxt_mix, nxt_inj)
+                            else:
+                                h4 = blk.mlp_gr.apply(h_mid, sh_out, mlp_inj)
+                    elif HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16 and mlp_inj is not None:
                         slot_out, sh_out, sh_gate = blk.moe.forward_slots(
                             moe_in,
                             stage_override=st_ov,
@@ -299,7 +327,7 @@ class CUDAGraphDecodeMixin:
                 out_h = h4.reshape(m_tok, self.num_streams * self.hidden_dim)  # type: ignore[attr-defined]
                 return logits, out_h
 
-            h = in_h
+            h = h_entry
             can_fuse_res = (
                 HAS_FUSED_TRITON
                 and bool(self.blocks)
@@ -340,7 +368,30 @@ class CUDAGraphDecodeMixin:
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
-                    if HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16:
+                    if bool(getattr(blk, "skip_moe_in_draft", False)):
+                        if blk.moe.shared_expert is None:
+                            h = h_mid
+                            if idx + 1 < n_blk:
+                                nxt_norm = self.blocks[idx + 1].input_norm
+                                assert nxt_norm is not None
+                                normed_in = nxt_norm(h)
+                            else:
+                                assert self.final_norm is not None
+                                normed_final = self.final_norm(h)
+                        else:
+                            moe_out = y_shared if y_shared is not None else blk.moe.shared_expert(moe_in)
+                            if idx + 1 < n_blk:
+                                nxt_norm = self.blocks[idx + 1].input_norm
+                                assert nxt_norm is not None
+                                h, normed_in = triton_residual_add_rmsnorm(
+                                    h_mid, moe_out, nxt_norm.weight, nxt_norm.eps
+                                )
+                            else:
+                                assert self.final_norm is not None
+                                h, normed_final = triton_residual_add_rmsnorm(
+                                    h_mid, moe_out, self.final_norm.weight, self.final_norm.eps
+                                )
+                    elif HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16:
                         slot_out, sh_out, sh_gate = blk.moe.forward_slots(
                             moe_in,
                             stage_override=st_ov,
@@ -461,6 +512,10 @@ class CUDAGraphDecodeMixin:
             self._cg_ple_bufs: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
         if in_ple_emb is not None and pinned_ple_cpu is not None:
             self._cg_ple_bufs[(m_tok, is_spec, draft_kind)] = (in_ple_emb, pinned_ple_cpu)
+        if not hasattr(self, "_cg_engram_bufs"):
+            self._cg_engram_bufs: dict[tuple[int, bool, int], tuple[Any, Any]] = {}
+        if in_engram_feat is not None and pinned_engram_cpu is not None:
+            self._cg_engram_bufs[(m_tok, is_spec, draft_kind)] = (in_engram_feat, pinned_engram_cpu)
         return entry
 
     def _try_replay_cuda_graph(self, ids_list: list[int], tree_plan: Any | None = None) -> tuple[Any, Any] | None:
@@ -470,18 +525,34 @@ class CUDAGraphDecodeMixin:
         eff_max_seq = min(self._cg_max_seq_len, qsa_b) if qsa_b > 0 else self._cg_max_seq_len
         if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= eff_max_seq):
             return None
-        if any(bool(getattr(b, "skip_moe_in_draft", False)) for b in self.blocks):
-            return None
         is_spec = self._spec_hist_len is not None
         if (not is_spec) and m_tok > 1:
             return None
+        if getattr(self, "_cold_cache_enabled", False) and hasattr(self, "poll_ready_cold_promotions"):
+            self.poll_ready_cold_promotions()  # type: ignore[attr-defined]
         is_rss = bool(self.blocks and self.blocks[0].moe.router.draft_mask is not None)
         is_bp_hi = bool(
             self.blocks
             and self.blocks[0].moe.cuda_bank is not None
             and self.blocks[0].moe.cuda_bank.skip_lo_plane
         )
-        draft_kind = 1 if is_rss else (2 if is_bp_hi else 0)
+        skip_mask = 0
+        for idx_b, b in enumerate(self.blocks):
+            if bool(getattr(b, "skip_moe_in_draft", False)):
+                skip_mask |= 1 << idx_b
+        base_kind = 1 if is_rss else (2 if is_bp_hi else 0)
+        if skip_mask != 0:
+            draft_kind = 3
+            skip_sig = (base_kind, skip_mask)
+            if getattr(self, "_cg_skip_sig", None) != skip_sig:
+                for tbl_attr in ("_cg_graphs", "_cg_dflash_caps", "_cg_tree_bufs", "_cg_ple_bufs", "_cg_engram_bufs"):
+                    tbl = getattr(self, tbl_attr, None)
+                    if isinstance(tbl, dict):
+                        for k_old in [k for k in tbl if len(k) == 3 and k[2] == 3]:
+                            del tbl[k_old]
+                self._cg_skip_sig = skip_sig
+        else:
+            draft_kind = base_kind
         if is_spec and draft_kind == 0 and m_tok > 1:
             m_bucket = next(
                 (b for b in (2, 3, 4, 5, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
@@ -528,7 +599,17 @@ class CUDAGraphDecodeMixin:
             ple_np = self.q38_ple_layer.gather_embeddings_cpu(run_ids, tree_plan=tree_plan)
             pinned_ple_cpu.copy_(torch.from_numpy(ple_np).to(dtype=pinned_ple_cpu.dtype))
             in_ple_emb.copy_(pinned_ple_cpu, non_blocking=True)
-        h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
+        engram_pair = getattr(self, "_cg_engram_bufs", {}).get(key)
+        if engram_pair is not None and self.ple_layer is not None:
+            in_engram_feat, pinned_engram_cpu = engram_pair
+            ctx_before = list(self._token_history[-2:])  # type: ignore[attr-defined]
+            self._token_history.extend(run_ids)  # type: ignore[attr-defined]
+            engram_np = self.ple_layer.gather_features_cpu(ctx_before, run_ids, tree_plan=tree_plan)
+            pinned_engram_cpu.copy_(torch.from_numpy(engram_np).to(dtype=pinned_engram_cpu.dtype))
+            in_engram_feat.copy_(pinned_engram_cpu, non_blocking=True)
+            h_in = self.lookup_token_embeddings(run_ids)  # type: ignore[attr-defined]
+        else:
+            h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
         in_h.copy_(h_in)
         g.replay()
         for blk in self.blocks:

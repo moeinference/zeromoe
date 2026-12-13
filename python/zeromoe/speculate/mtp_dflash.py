@@ -447,6 +447,14 @@ class NativeMTPRunner:
                         toks_b = [int(self.fr_head._active_ids_np[int(si)]) for si in idxs_cpu]
                         cand_toks.append(toks_b)
                         cand_probs.append(probs_b)
+                        if getattr(self.model, "q38_ple_layer", None) is not None:
+                            self.model.q38_ple_layer.prefetch_draft_tokens_async(cand_toks, cur_tok=cur_token)
+                        if getattr(self.model, "ple_layer", None) is not None:
+                            self.model.ple_layer.prefetch_draft_tokens_async(
+                                cand_toks,
+                                cur_tok=cur_token,
+                                context_tail=list(getattr(self.model, "_token_history", ()))[-2:],
+                            )
                         if not self.gate.accepts(probs_b[0], depth):
                             break
                         h_cur = out_state
@@ -470,6 +478,14 @@ class NativeMTPRunner:
                         )
                         cand_toks.append(toks_b)
                         cand_probs.append(probs_b)
+                        if getattr(self.model, "q38_ple_layer", None) is not None:
+                            self.model.q38_ple_layer.prefetch_draft_tokens_async(cand_toks, cur_tok=cur_token)
+                        if getattr(self.model, "ple_layer", None) is not None:
+                            self.model.ple_layer.prefetch_draft_tokens_async(
+                                cand_toks,
+                                cur_tok=cur_token,
+                                context_tail=list(getattr(self.model, "_token_history", ()))[-2:],
+                            )
                         if not self.gate.accepts(probs_b[0], depth):
                             break
                         h_cur = next_state
@@ -486,6 +502,14 @@ class NativeMTPRunner:
             toks_b, probs_b = self.fr_head.predict_topk_and_probs(h_next[0], top_b=top_b, already_normed=False)
             cand_toks.append(toks_b)
             cand_probs.append(probs_b)
+            if getattr(self.model, "q38_ple_layer", None) is not None:
+                self.model.q38_ple_layer.prefetch_draft_tokens_async(cand_toks, cur_tok=cur_token)
+            if getattr(self.model, "ple_layer", None) is not None:
+                self.model.ple_layer.prefetch_draft_tokens_async(
+                    cand_toks,
+                    cur_tok=cur_token,
+                    context_tail=list(getattr(self.model, "_token_history", ()))[-2:],
+                )
             if not self.gate.accepts(probs_b[0], depth):
                 break
             h_cur = h_next
