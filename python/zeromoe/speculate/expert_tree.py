@@ -888,25 +888,51 @@ class KFlashExpertTreeBuilder:
         self._resident_bitmask_cache: np.ndarray | None = None
         self._num_experts_total: int = int(getattr(oracle, "num_experts", 0) or 0)
         self._last_node_depth_logits: list[tuple[int, float]] = []
+        self._last_built_plan: SpecTreePlan | None = None
+        self.gpu_builder: Any = None
+
+    def invalidate_resident_cache(self) -> None:
+        self._resident_bitmask_cache = None
 
     def record_cycle(self, observations: list[tuple[int, float, int]], *, selected_m: int) -> bool:
-        return self.calibrator.record_cycle(observations, selected_m=selected_m)
+        updated = self.calibrator.record_cycle(observations, selected_m=selected_m)
+        if updated and self.gpu_builder is not None:
+            self.gpu_builder.calibrator.alpha[:] = self.calibrator.alpha
+            self.gpu_builder.calibrator.beta[:] = self.calibrator.beta
+            self.gpu_builder.sync_calibrator_to_device()
+        return updated
 
     def _get_resident_bitmask(self) -> np.ndarray:
         if self._resident_bitmask_cache is not None:
             return self._resident_bitmask_cache
         if self.oracle is not None and getattr(self.oracle, "model", None) is not None:
-            blocks = getattr(self.oracle.model, "blocks", ())
+            model = self.oracle.model
+            blocks = getattr(model, "blocks", ())
             if blocks:
                 tmap = np.asarray(blocks[0].moe.pool.tier_map[0], dtype=np.int32)
                 num_e = int(tmap.shape[0])
                 self._num_experts_total = num_e
                 is_mode_a = bool(getattr(blocks[0].moe, "is_mode_a", True))
                 is_uva = bool(getattr(blocks[0].moe, "use_cuda_uva_for_warm", False))
+                cold_cached: set[int] = set()
+                if bool(getattr(model, "_cold_cache_enabled", False)):
+                    maps = getattr(model, "_cold_cache_map_cpu", ())
+                    if maps and maps[0] is not None:
+                        cm0 = maps[0]
+                        for e in range(num_e):
+                            code = int(tmap[e])
+                            if code <= -2:
+                                l_slot = -(code + 2)
+                                if 0 <= l_slot < int(cm0.shape[0]) and int(cm0[l_slot].item()) >= 0:
+                                    cold_cached.add(e)
                 res_ids = [
                     e
                     for e in range(num_e)
-                    if (int(tmap[e]) >= 0 or (is_mode_a and not is_uva))
+                    if (
+                        int(tmap[e]) >= 0
+                        or (int(tmap[e]) <= -2 and is_mode_a and not is_uva)
+                        or (e in cold_cached)
+                    )
                 ]
                 from zeromoe.kernels.cuda_kflash_tree import pack_expert_ids_to_bitmask_words
 
@@ -963,13 +989,15 @@ class KFlashExpertTreeBuilder:
                 if anchor_expert_bitmask is not None
                 else np.zeros((w_cnt,), dtype=np.int32)
             )
-            e_cold_tree = (a_exp & (~res_w)).copy()
+            anchor_cold_init = (a_exp & (~res_w)).copy()
+            e_cold_tree = anchor_cold_init.copy()
             e_all_tree = a_exp.copy()
         else:
             w_cnt = 1
             cold_masks = np.zeros((d_cnt, b_cnt, 1), dtype=np.int32)
             exp_masks = cold_masks
-            e_cold_tree = np.zeros((1,), dtype=np.int32)
+            anchor_cold_init = np.zeros((1,), dtype=np.int32)
+            e_cold_tree = anchor_cold_init.copy()
             e_all_tree = np.zeros((1,), dtype=np.int32)
 
         # Calibrated step probabilities [D, B]
@@ -1028,7 +1056,31 @@ class KFlashExpertTreeBuilder:
         self._last_node_depth_logits = node_depth_logits
         n_uniq = int(_popcount_words_np(e_all_tree)) if pred_expert_bitmasks is not None else 0
         n_cold = int(_popcount_words_np(e_cold_tree)) if pred_expert_bitmasks is not None else 0
-        return compile_tree_metadata(
+        if (
+            self.gpu_builder is not None
+            and HAS_TORCH
+            and str(getattr(self.gpu_builder, "device", "")).startswith("cuda")
+            and len(tokens) >= 2
+        ):
+            dev = self.gpu_builder.device
+            m_gpu = len(tokens)
+            packed_dev = torch.empty((7 * m_gpu,), device=dev, dtype=torch.int32)
+            out_toks_dev = torch.empty((m_gpu,), device=dev, dtype=torch.int32)
+            self.gpu_builder.build_tree_into_device_buffers(
+                anchor_token=int(anchor_token),
+                cand_ids_dev=torch.as_tensor(ids_arr, device=dev, dtype=torch.int32),
+                cand_logits_dev=torch.as_tensor(logits_arr, device=dev, dtype=torch.float32),
+                pred_cold_masks_dev=torch.as_tensor(cold_masks, device=dev, dtype=torch.int32),
+                packed_tree_dev=packed_dev,
+                out_tokens_dev=out_toks_dev,
+                m_bucket=m_gpu,
+                anchor_cold_mask_dev=(
+                    torch.as_tensor(anchor_cold_init, device=dev, dtype=torch.int32)
+                    if pred_expert_bitmasks is not None
+                    else None
+                ),
+            )
+        plan = compile_tree_metadata(
             tokens,
             parent_idx,
             conv_kernel=conv_kernel,
@@ -1036,6 +1088,8 @@ class KFlashExpertTreeBuilder:
             predicted_unique_experts=n_uniq,
             predicted_cold_experts=n_cold,
         )
+        self._last_built_plan = plan
+        return plan
 
     def _oracle_bitmasks_for_cands(
         self,
@@ -1156,6 +1210,7 @@ class KFlashExpertTreeBuilder:
         if m_built < 2:
             return None
         if force_probe:
+            self._last_built_plan = full_plan
             return full_plan
 
         # Evaluate expected tokens at each prefix `m in valid_buckets` using calibrated step probabilities
@@ -1207,9 +1262,10 @@ class KFlashExpertTreeBuilder:
         if best_m < 2:
             return None
         if best_m == m_built:
+            self._last_built_plan = full_plan
             return full_plan
         self._last_node_depth_logits = self._last_node_depth_logits[:best_m]
-        return compile_tree_metadata(
+        plan = compile_tree_metadata(
             full_plan.tokens[:best_m],
             full_plan.parent_idx[:best_m],
             conv_kernel=conv_kernel,
@@ -1217,3 +1273,5 @@ class KFlashExpertTreeBuilder:
             predicted_unique_experts=full_plan.predicted_unique_experts,
             predicted_cold_experts=full_plan.predicted_cold_experts,
         )
+        self._last_built_plan = plan
+        return plan

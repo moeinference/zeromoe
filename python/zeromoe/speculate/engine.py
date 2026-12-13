@@ -245,10 +245,13 @@ class MoESpecEngine:
         self.sketch_oracle: AllLayerSketchOracle | None = None
         self.tree_builder: ExpertTreeBuilder | KFlashExpertTreeBuilder | None = None
         self.kflash_builder: KFlashExpertTreeBuilder | None = None
+        self.gpu_kflash_builder: Any = None
         if self.zmoe_draft_runner is not None:
             t_costs = default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm)
             self.sketch_oracle = AllLayerSketchOracle(model, self.zmoe_draft_runner, tier_costs=t_costs)
-        if self.tree_mode in ("expert", "prob", "kflash") and self.max_draft_tokens > 0:
+        is_dflash2_active = isinstance(self.dflash_runner, DFlashRunner) and self.dflash_runner.cfg.is_dflash2
+        use_kflash = (self.tree_mode == "kflash") or (self.tree_mode == "expert" and is_dflash2_active)
+        if (use_kflash or self.tree_mode in ("expert", "prob")) and self.max_draft_tokens > 0:
             oracle: Any = (
                 self.sketch_oracle
                 if self.sketch_oracle is not None
@@ -257,19 +260,36 @@ class MoESpecEngine:
                     tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
                 )
             )
-            if self.tree_mode == "kflash":
+            if use_kflash:
                 kf_pen = (
                     0.30
                     if self.survival_policy.regime == "nvme_ssd"
                     else (0.18 if self.survival_policy.regime == "pcie_uva" else 0.04)
                 )
+                max_m_kf = max(4, self.max_draft_tokens + 1)
                 self.kflash_builder = KFlashExpertTreeBuilder(
                     oracle=oracle,
-                    max_m=max(4, self.max_draft_tokens + 1),
+                    max_m=max_m_kf,
                     cold_miss_penalty=kf_pen,
                     lockout_cycles=32,
                     update_interval=16,
                 )
+                if (
+                    HAS_TORCH
+                    and model.backend == "torch"
+                    and str(getattr(model, "device", "")).startswith("cuda")
+                    and torch.cuda.is_available()
+                ):
+                    from zeromoe.kernels.cuda_kflash_tree import GpuKFlashExpertTreeBuilder
+
+                    self.gpu_kflash_builder = GpuKFlashExpertTreeBuilder(
+                        max_m=max_m_kf,
+                        cold_miss_penalty=kf_pen,
+                        lockout_cycles=32,
+                        update_interval=16,
+                        device=model.device,
+                    )
+                    self.kflash_builder.gpu_builder = self.gpu_kflash_builder
                 self.tree_builder = self.kflash_builder
             else:
                 self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
@@ -570,7 +590,7 @@ class MoESpecEngine:
                         df_top_b = (
                             max(4, min(16, self.dflash_runner.cfg.selector_top_k or 16))
                             if (
-                                self.tree_mode == "kflash"
+                                self.kflash_builder is not None
                                 and isinstance(self.dflash_runner, DFlashRunner)
                                 and self.dflash_runner.cfg.is_dflash2
                             )
@@ -769,6 +789,8 @@ class MoESpecEngine:
                         self.elb.release_belady_pins()
                 if self.model.has_selective_cold_cache and draft_src != "rss":
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
+                    if self.kflash_builder is not None:
+                        self.kflash_builder.invalidate_resident_cache()
                 if self.margin_gate_tau > 0.0:
                     acc_path, raw_emitted, needs_exact_m1 = verify_tree_greedy_with_margin(
                         active_tree,
@@ -814,6 +836,8 @@ class MoESpecEngine:
                                 > 0
                             ):
                                 self._res_masks = None
+                                if self.kflash_builder is not None:
+                                    self.kflash_builder.invalidate_resident_cache()
                             if self.dflash_runner is not None:
                                 caps_now = self.model._dflash_captured_layers
                                 if commit_path != list(range(len(commit_path))):
@@ -872,7 +896,14 @@ class MoESpecEngine:
                         > 0
                     ):
                         self._res_masks = None
-                    if self.kflash_builder is not None and active_tree.num_nodes >= 2:
+                        if self.kflash_builder is not None:
+                            self.kflash_builder.invalidate_resident_cache()
+                    if (
+                        self.kflash_builder is not None
+                        and draft_src == "mtp"
+                        and active_tree is self.kflash_builder._last_built_plan
+                        and active_tree.num_nodes >= 2
+                    ):
                         acc_set = set(commit_path)
                         d_logits = self.kflash_builder._last_node_depth_logits
                         obs_kf: list[tuple[int, float, int]] = []
@@ -910,11 +941,15 @@ class MoESpecEngine:
                 pending_df_caps = (self.model._dflash_captured_layers, 1, None)
             if self.model.has_selective_cold_cache:
                 self.model.maybe_warm_selective_cold_cache(verify_steps)
+                if self.kflash_builder is not None:
+                    self.kflash_builder.invalidate_resident_cache()
             if (
                 self.rebalance_interval > 0
                 and self.model.maybe_rebalance_hot_experts_inplace(verify_steps, interval=self.rebalance_interval) > 0
             ):
                 self._res_masks = None
+                if self.kflash_builder is not None:
+                    self.kflash_builder.invalidate_resident_cache()
             next_tok = self._select_token(
                 logits_1[0],
                 temperature=temperature,

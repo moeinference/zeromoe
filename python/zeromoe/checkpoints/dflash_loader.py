@@ -106,10 +106,17 @@ def pack_dflash_checkpoint_to_zmoe(
     else:
         eff_sw = 0
 
+    raw_is_causal = raw_cfg.get("is_causal", df_cfg.get("is_causal"))
+    if raw_is_causal is None:
+        eff_is_causal = bool(is_dflash2 or int(df_cfg.get("conv_kernel_size", 0) or 0) > 0)
+    else:
+        eff_is_causal = bool(raw_is_causal)
+
     dflash_meta: dict[str, Any] = {
         "repo_id": str(dflash_repo_or_dir),
         "architectures": archs,
         "is_dflash2": bool(is_dflash2),
+        "is_causal": bool(eff_is_causal),
         "vocab_size": int(raw_cfg.get("vocab_size", 0) or 0),
         "block_size": int(df_cfg.get("block_size", 8 if is_dflash2 else 16)),
         "mask_token_id": int(df_cfg.get("mask_token_id", 0)),

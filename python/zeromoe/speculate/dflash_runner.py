@@ -34,25 +34,35 @@ if HAS_TRITON:
         N_KV: tl.constexpr,
         HD: tl.constexpr,
         MAX_CTX: tl.constexpr,
+        B_SZ: tl.constexpr,
+        SLIDING_WINDOW: tl.constexpr,
         WRITE_MASK: tl.constexpr,
     ) -> None:
-        """Zero-sync ring-buffer KV + bool-mask scatter for fused CUDAGraph DFlash ingest+draft."""
+        """Zero-sync ring-buffer KV + 2D causal/sliding-window bool-mask scatter for fused CUDAGraph DFlash."""
         t = tl.program_id(0)
         h = tl.program_id(1)
         pos0 = tl.load(meta_ptr + 0)
         n_valid = tl.load(meta_ptr + 1)
         if t >= n_valid:
             return
-        dst_slot = (pos0 + t) % MAX_CTX
+        cur_pos = pos0 + t
+        dst_slot = cur_pos % MAX_CTX
         offs_d = tl.arange(0, HD)
         src_off = (t * N_KV + h) * HD + offs_d
-        dst_off = (h * (MAX_CTX + 16) + dst_slot) * HD + offs_d
+        dst_off = (h * (MAX_CTX + B_SZ) + dst_slot) * HD + offs_d
         kv = tl.load(k_in_ptr + src_off)
         vv = tl.load(v_in_ptr + src_off)
         tl.store(k_buf_ptr + dst_off, kv)
         tl.store(v_buf_ptr + dst_off, vv)
         if WRITE_MASK and h == 0:
-            tl.store(mask_ptr + dst_slot, True)
+            mask_stride = MAX_CTX + B_SZ
+            for q_r in tl.static_range(B_SZ):
+                tl.store(mask_ptr + q_r * mask_stride + dst_slot, True)
+            if SLIDING_WINDOW > 0 and SLIDING_WINDOW < MAX_CTX:
+                if cur_pos >= SLIDING_WINDOW:
+                    exp_slot = (cur_pos - SLIDING_WINDOW) % MAX_CTX
+                    for q_r in tl.static_range(B_SZ):
+                        tl.store(mask_ptr + q_r * mask_stride + exp_slot, False)
 
 
 @dataclass(frozen=True)
@@ -71,6 +81,7 @@ class DFlashConfig:
     sliding_window: int
     layer_types: tuple[str, ...]
     is_dflash2: bool = False
+    is_causal: bool = False
     conv_kernel_size: int = 0
     conv_group_size: int = 0
     selector_rank: int = 0
@@ -326,6 +337,82 @@ class DFlash2CandidateSelector:
             rows = rows * sc
         return rows
 
+    def select_topk_tensors(
+        self,
+        unary_logits: Any,
+        hidden_states: Any,
+        *,
+        anchor_token: int,
+        top_b: int = 4,
+        active_ids: np.ndarray | None = None,
+    ) -> tuple[Any, Any]:
+        """GPU-native PyTorch Viterbi selector returning `(cand_toks [K, B], cand_probs [K, B])` with 0 CPU syncs."""
+        k_pos = int(unary_logits.shape[0])
+        v_sub = int(unary_logits.shape[1])
+        dev = unary_logits.device
+        if k_pos == 0 or v_sub == 0:
+            return (
+                torch.empty((0, 0), device=dev, dtype=torch.int32),
+                torch.empty((0, 0), device=dev, dtype=torch.float32),
+            )
+        b_use = max(1, min(v_sub, int(top_b)))
+        pool_k = max(b_use, min(v_sub, self.top_k))
+        safe_anchor = max(0, min(self.cb_vocab - 1, int(anchor_token)))
+
+        if not self.hidden_proj.is_quant and self.hidden_proj.wt.dtype != hidden_states.dtype:
+            h_in = hidden_states.to(self.hidden_proj.wt.dtype)
+        else:
+            h_in = hidden_states
+        g = self.hidden_proj(h_in).to(torch.float32)  # [K, R]
+        lf = unary_logits.to(torch.float32)
+        top_v, part_idx = torch.topk(lf, k=pool_k, dim=-1)
+        if active_ids is None:
+            pool_toks_t = part_idx.to(torch.int64)
+        else:
+            lut_t = torch.as_tensor(active_ids, device=dev, dtype=torch.int64)
+            pool_toks_t = lut_t[part_idx]
+
+        clamped_toks = pool_toks_t.clamp(0, self.cb_vocab - 1)
+        p_anc = self._gather_cb(
+            self.pred_cb, self.pred_scale, torch.tensor([safe_anchor], device=dev, dtype=torch.int64)
+        )[0]
+        p_vecs = self._gather_cb(self.pred_cb, self.pred_scale, clamped_toks)
+        s_vecs = self._gather_cb(self.succ_cb, self.succ_scale, clamped_toks)
+
+        step0_pair = torch.mv(s_vecs[0], g[0] * p_anc)
+        dp_cur = top_v[0] + step0_pair
+        bp_list: list[Any] = []
+        trans_mats: Any = None
+        if k_pos > 1:
+            gated_p = g[1:].unsqueeze(1) * p_vecs[:-1]
+            trans_mats = torch.bmm(gated_p, s_vecs[1:].transpose(1, 2))
+            for t in range(1, k_pos):
+                cand_scores = dp_cur.unsqueeze(1) + trans_mats[t - 1] + top_v[t].unsqueeze(0)
+                dp_cur, best_prev = torch.max(cand_scores, dim=0)
+                bp_list.append(best_prev)
+
+        best_path: list[Any] = [None] * k_pos
+        cur_s = torch.argmax(dp_cur)
+        for t in range(k_pos - 1, -1, -1):
+            best_path[t] = cur_s
+            if t > 0:
+                cur_s = bp_list[t - 1][cur_s]
+
+        row_scores_list = [top_v[0] + step0_pair]
+        if trans_mats is not None:
+            for t in range(1, k_pos):
+                row_scores_list.append(top_v[t] + trans_mats[t - 1, best_path[t - 1]])
+        row_scores = torch.stack(row_scores_list, dim=0)
+        probs_all = torch.softmax(row_scores, dim=-1)
+
+        best_path_t = torch.stack(best_path, dim=0)
+        sort_key = row_scores.clone()
+        sort_key[torch.arange(k_pos, device=dev, dtype=torch.int64), best_path_t] = 1.0e9
+        order = torch.topk(sort_key, k=b_use, dim=-1).indices
+        chosen_toks = torch.gather(pool_toks_t, 1, order).to(torch.int32)
+        chosen_probs = torch.gather(probs_all, 1, order)
+        return chosen_toks, chosen_probs
+
     def select_topk(
         self,
         unary_logits: Any,
@@ -344,72 +431,49 @@ class DFlash2CandidateSelector:
         pool_k = max(b_use, min(v_sub, self.top_k))
         safe_anchor = max(0, min(self.cb_vocab - 1, int(anchor_token)))
 
-        if self.backend == "mlx":
-            g = self.hidden_proj(hidden_states).astype(mx.float32)  # [K, R]
-            lf = unary_logits.astype(mx.float32)
-            if pool_k < v_sub:
-                part_idx = mx.argpartition(-lf, pool_k - 1, axis=-1)[:, :pool_k]
-                top_v = mx.take_along_axis(lf, part_idx, axis=-1)
-            else:
-                part_idx = mx.broadcast_to(mx.arange(v_sub, dtype=mx.int32)[None, :], (k_pos, v_sub))
-                top_v = lf
+        if self.backend != "mlx":
+            chosen_toks, chosen_probs = self.select_topk_tensors(
+                unary_logits,
+                hidden_states,
+                anchor_token=anchor_token,
+                top_b=b_use,
+                active_ids=active_ids,
+            )
+            return chosen_toks.detach().cpu().tolist(), chosen_probs.detach().cpu().tolist()
 
-            if active_ids is None:
-                pool_toks_m = part_idx.astype(mx.int32)
-            else:
-                lut_m = mx.array(active_ids.astype(np.int32))
-                pool_toks_m = lut_m[part_idx]
-
-            clamped_toks = mx.clip(pool_toks_m, 0, self.cb_vocab - 1)
-            p_anc = self._gather_cb(self.pred_cb, self.pred_scale, mx.array([safe_anchor], dtype=mx.int32))[0]
-            p_vecs = self._gather_cb(self.pred_cb, self.pred_scale, clamped_toks)  # [K, P, R]
-            s_vecs = self._gather_cb(self.succ_cb, self.succ_scale, clamped_toks)  # [K, P, R]
-
-            step0_pair = mx.matmul(s_vecs[0], (g[0] * p_anc)[:, None])[:, 0]  # [P]
-            if k_pos > 1:
-                gated_p = g[1:, None, :] * p_vecs[:-1]  # [K-1, P, R]
-                trans_mats = mx.matmul(gated_p, mx.transpose(s_vecs[1:], (0, 2, 1)))  # [K-1, P, P]
-                mx.eval(top_v, pool_toks_m, step0_pair, trans_mats)
-                trans_np = np.asarray(trans_mats, dtype=np.float32)
-            else:
-                mx.eval(top_v, pool_toks_m, step0_pair)
-                trans_np = np.zeros((0, pool_k, pool_k), dtype=np.float32)
-
-            unary_np = np.asarray(top_v, dtype=np.float32)
-            toks_np = np.asarray(pool_toks_m, dtype=np.int64)
-            step0_np = np.asarray(step0_pair, dtype=np.float32)
+        g = self.hidden_proj(hidden_states).astype(mx.float32)  # [K, R]
+        lf = unary_logits.astype(mx.float32)
+        if pool_k < v_sub:
+            part_idx = mx.argpartition(-lf, pool_k - 1, axis=-1)[:, :pool_k]
+            top_v = mx.take_along_axis(lf, part_idx, axis=-1)
         else:
-            if not self.hidden_proj.is_quant and self.hidden_proj.wt.dtype != hidden_states.dtype:
-                h_in = hidden_states.to(self.hidden_proj.wt.dtype)
-            else:
-                h_in = hidden_states
-            g = self.hidden_proj(h_in).to(torch.float32)  # [K, R]
-            lf = unary_logits.to(torch.float32)
-            top_v, part_idx = torch.topk(lf, k=pool_k, dim=-1)
-            if active_ids is None:
-                pool_toks_t = part_idx.to(torch.int64)
-            else:
-                lut_t = torch.as_tensor(active_ids, device=part_idx.device, dtype=torch.int64)
-                pool_toks_t = lut_t[part_idx]
+            part_idx = mx.broadcast_to(mx.arange(v_sub, dtype=mx.int32)[None, :], (k_pos, v_sub))
+            top_v = lf
 
-            clamped_toks = pool_toks_t.clamp(0, self.cb_vocab - 1)
-            p_anc = self._gather_cb(
-                self.pred_cb, self.pred_scale, torch.tensor([safe_anchor], device=part_idx.device, dtype=torch.int64)
-            )[0]
-            p_vecs = self._gather_cb(self.pred_cb, self.pred_scale, clamped_toks)
-            s_vecs = self._gather_cb(self.succ_cb, self.succ_scale, clamped_toks)
+        if active_ids is None:
+            pool_toks_m = part_idx.astype(mx.int32)
+        else:
+            lut_m = mx.array(active_ids.astype(np.int32))
+            pool_toks_m = lut_m[part_idx]
 
-            step0_pair = torch.mv(s_vecs[0], g[0] * p_anc)
-            if k_pos > 1:
-                gated_p = g[1:].unsqueeze(1) * p_vecs[:-1]
-                trans_mats = torch.bmm(gated_p, s_vecs[1:].transpose(1, 2))
-                trans_np = trans_mats.detach().cpu().numpy().astype(np.float32)
-            else:
-                trans_np = np.zeros((0, pool_k, pool_k), dtype=np.float32)
+        clamped_toks = mx.clip(pool_toks_m, 0, self.cb_vocab - 1)
+        p_anc = self._gather_cb(self.pred_cb, self.pred_scale, mx.array([safe_anchor], dtype=mx.int32))[0]
+        p_vecs = self._gather_cb(self.pred_cb, self.pred_scale, clamped_toks)  # [K, P, R]
+        s_vecs = self._gather_cb(self.succ_cb, self.succ_scale, clamped_toks)  # [K, P, R]
 
-            unary_np = top_v.detach().cpu().numpy().astype(np.float32)
-            toks_np = pool_toks_t.detach().cpu().numpy().astype(np.int64)
-            step0_np = step0_pair.detach().cpu().numpy().astype(np.float32)
+        step0_pair = mx.matmul(s_vecs[0], (g[0] * p_anc)[:, None])[:, 0]  # [P]
+        if k_pos > 1:
+            gated_p = g[1:, None, :] * p_vecs[:-1]  # [K-1, P, R]
+            trans_mats = mx.matmul(gated_p, mx.transpose(s_vecs[1:], (0, 2, 1)))  # [K-1, P, P]
+            mx.eval(top_v, pool_toks_m, step0_pair, trans_mats)
+            trans_np = np.asarray(trans_mats, dtype=np.float32)
+        else:
+            mx.eval(top_v, pool_toks_m, step0_pair)
+            trans_np = np.zeros((0, pool_k, pool_k), dtype=np.float32)
+
+        unary_np = np.asarray(top_v, dtype=np.float32)
+        toks_np = np.asarray(pool_toks_m, dtype=np.int64)
+        step0_np = np.asarray(step0_pair, dtype=np.float32)
 
         # Exact Viterbi DP over the top-`pool_k` candidate lattice [K, P]
         dp = np.empty((k_pos, pool_k), dtype=np.float32)
@@ -724,6 +788,8 @@ class _DFlashLayer:
             N_KV=self.n_kv,
             HD=self.hd,
             MAX_CTX=self._static_max_ctx,
+            B_SZ=self.cfg.block_size,
+            SLIDING_WINDOW=self.cfg.sliding_window,
             WRITE_MASK=write_mask,
         )
 
@@ -736,7 +802,7 @@ class _DFlashLayer:
             q_t,
             self._static_k,
             self._static_v,
-            attn_mask=attn_mask,
+            attn_mask=attn_mask[:, :, :b_len, :],
             is_causal=False,
             scale=self.hd**-0.5,
             enable_gqa=True,
@@ -748,7 +814,7 @@ class _DFlashLayer:
         return self._torch_mlp(h)
 
     def forward_block_static(self, h: Any, cos_blk: Any, sin_blk: Any, attn_mask: Any) -> Any:
-        """Zero-alloc CUDAGraph-safe bidirectional block-diffusion layer over static KV buffer."""
+        """Zero-alloc CUDAGraph-safe block-diffusion layer over static KV buffer."""
         b_len = int(h.shape[0])
         x = self.in_norm(h)
         attn_state = None
@@ -769,7 +835,7 @@ class _DFlashLayer:
             q_t,
             self._static_k,
             self._static_v,
-            attn_mask=attn_mask,
+            attn_mask=attn_mask[:, :, :b_len, :],
             is_causal=False,
             scale=self.hd**-0.5,
             enable_gqa=True,
@@ -812,7 +878,7 @@ class _DFlashLayer:
         self._static_v[0, :, base : base + b_len, :] = mx.transpose(v_n, (1, 0, 2))
 
         attn_out = mx.fast.scaled_dot_product_attention(
-            q_m, self._static_k, self._static_v, scale=self.hd**-0.5, mask=attn_mask
+            q_m, self._static_k, self._static_v, scale=self.hd**-0.5, mask=attn_mask[:, :, :b_len, :]
         )[0]
         attn_out = self.o_proj(mx.transpose(attn_out, (1, 0, 2)).reshape(b_len, self.n_q * self.hd))
         if self.attention_conv is not None:
@@ -869,7 +935,7 @@ class _DFlashLayer:
         self._static_v[0, :, base : base + b_len, :] = mx.transpose(v_n, (1, 0, 2))
 
         attn_out = mx.fast.scaled_dot_product_attention(
-            q_m, self._static_k, self._static_v, scale=self.hd**-0.5, mask=attn_mask
+            q_m, self._static_k, self._static_v, scale=self.hd**-0.5, mask=attn_mask[:, :, :b_len, :]
         )[0]
         attn_out = self.o_proj(mx.transpose(attn_out, (1, 0, 2)).reshape(b_len, self.n_q * self.hd))
         if self.attention_conv is not None:
@@ -915,7 +981,13 @@ class _DFlashLayer:
         q_m = mx.transpose(q, (1, 0, 2))[None, :, :, :]
         k_m = mx.transpose(k_all, (1, 0, 2))[None, :, :, :]
         v_m = mx.transpose(v_all, (1, 0, 2))[None, :, :, :]
-        attn_out = mx.fast.scaled_dot_product_attention(q_m, k_m, v_m, scale=scale)[0]
+        eff_mask = None
+        if self.cfg.is_causal:
+            ctx_n = int(k_hist.shape[0])
+            m_np = np.ones((1, 1, b_len, ctx_n + b_len), dtype=np.bool_)
+            m_np[0, 0, :, ctx_n:] = np.tril(np.ones((b_len, b_len), dtype=np.bool_))
+            eff_mask = mx.array(m_np)
+        attn_out = mx.fast.scaled_dot_product_attention(q_m, k_m, v_m, scale=scale, mask=eff_mask)[0]
         attn_out = self.o_proj(mx.transpose(attn_out, (1, 0, 2)).reshape(b_len, self.n_q * self.hd))
         if self.attention_conv is not None:
             attn_out = self.attention_conv.finish(attn_out, attn_state)
@@ -950,11 +1022,17 @@ class _DFlashLayer:
             k_all, v_all = k_n, v_n
 
         scale = self.hd**-0.5
+        eff_mask_np: np.ndarray | None = None
+        if self.cfg.is_causal:
+            ctx_n = int(k_all.shape[0]) - b_len
+            eff_mask_np = np.ones((1, 1, b_len, ctx_n + b_len), dtype=np.bool_)
+            eff_mask_np[0, 0, :, ctx_n:] = np.tril(np.ones((b_len, b_len), dtype=np.bool_))
         if self.backend == "mlx":
             q_m = mx.transpose(q, (1, 0, 2))[None, :, :, :]
             k_m = mx.transpose(k_all, (1, 0, 2))[None, :, :, :]
             v_m = mx.transpose(v_all, (1, 0, 2))[None, :, :, :]
-            attn_out = mx.fast.scaled_dot_product_attention(q_m, k_m, v_m, scale=scale)[0]
+            eff_mask = mx.array(eff_mask_np) if eff_mask_np is not None else None
+            attn_out = mx.fast.scaled_dot_product_attention(q_m, k_m, v_m, scale=scale, mask=eff_mask)[0]
             attn_out = self.o_proj(mx.transpose(attn_out, (1, 0, 2)).reshape(b_len, self.n_q * self.hd))
             if self.attention_conv is not None:
                 attn_out = self.attention_conv.finish(attn_out, attn_state)
@@ -967,7 +1045,8 @@ class _DFlashLayer:
         if self.kv_rep > 1:
             k_t = k_t.repeat_interleave(self.kv_rep, dim=1)
             v_t = v_t.repeat_interleave(self.kv_rep, dim=1)
-        attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=False, scale=scale)
+        eff_mask_t = torch.as_tensor(eff_mask_np, device=q_t.device) if eff_mask_np is not None else None
+        attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=eff_mask_t, is_causal=False, scale=scale)
         attn_out = self.o_proj(attn_out.squeeze(0).transpose(0, 1).contiguous().reshape(b_len, self.n_q * self.hd))
         if self.attention_conv is not None:
             attn_out = self.attention_conv.finish(attn_out, attn_state)
@@ -1035,6 +1114,8 @@ class DFlashRunner:
             "attention_conv." in k or "candidate_selector." in k for k in raw_t
         )
         is_df2 = bool(raw_cfg.get("is_dflash2", False)) or has_df2_tensors
+        raw_is_causal = raw_cfg.get("is_causal")
+        is_causal = bool(is_df2 if raw_is_causal is None else raw_is_causal)
 
         self.cfg = DFlashConfig(
             block_size=int(raw_cfg["block_size"]),
@@ -1051,6 +1132,7 @@ class DFlashRunner:
             sliding_window=int(raw_cfg.get("sliding_window", 0)),
             layer_types=tuple(str(x) for x in raw_cfg.get("layer_types", [])),
             is_dflash2=is_df2,
+            is_causal=is_causal,
             conv_kernel_size=int(raw_cfg.get("conv_kernel_size", 2 if is_df2 else 0)),
             conv_group_size=int(raw_cfg.get("conv_group_size", 16 if is_df2 else 0)),
             selector_rank=int(raw_cfg.get("selector_rank", 256 if is_df2 else 0)),
@@ -1147,6 +1229,14 @@ class DFlashRunner:
         elif self.backend == "mlx" and HAS_MLX and eff_max_ctx > 0:
             self._init_mlx_static_ring(max_ctx=eff_max_ctx)
 
+    def _build_block_mask_2d_np(self, b_sz: int, b_act: int) -> np.ndarray:
+        blk = np.zeros((b_sz, b_sz), dtype=np.bool_)
+        if self.cfg.is_causal:
+            blk[:b_act, :b_act] = np.tril(np.ones((b_act, b_act), dtype=np.bool_))
+        else:
+            blk[:, :b_act] = True
+        return blk
+
     def _init_mlx_static_ring(self, max_ctx: int = 4096) -> None:
         """Preallocate static circular ring KV buffers on MLX (`0` `mx.concatenate` during decode)."""
         b_sz = self.cfg.block_size
@@ -1155,8 +1245,8 @@ class DFlashRunner:
             layer.enable_static_kv(self._mlx_max_ctx, b_sz, mx.float16)
         n_cap = max(1, len(self.cfg.target_layer_ids))
         self._mlx_ing_buf = mx.zeros((max(32, b_sz * 2), n_cap * self.cfg.hidden_size), dtype=mx.float16)
-        mask_np = np.zeros((1, 1, 1, self._mlx_max_ctx + b_sz), dtype=np.bool_)
-        mask_np[0, 0, 0, self._mlx_max_ctx :] = True
+        mask_np = np.zeros((1, 1, b_sz, self._mlx_max_ctx + b_sz), dtype=np.bool_)
+        mask_np[0, 0, :, self._mlx_max_ctx :] = self._build_block_mask_2d_np(b_sz, b_sz)
         self._mlx_attn_mask = mx.array(mask_np)
         mx.eval(self._mlx_ing_buf, self._mlx_attn_mask)
         self._mlx_static_enabled = True
@@ -1177,8 +1267,9 @@ class DFlashRunner:
         self._cg_blk_emb = torch.zeros((b_sz, self.cfg.hidden_size), device=self.device, dtype=dtype)
         self._cg_cos_b = torch.zeros((b_sz, 1, self.cfg.head_dim // 2), device=self.device, dtype=torch.float32)
         self._cg_sin_b = torch.zeros((b_sz, 1, self.cfg.head_dim // 2), device=self.device, dtype=torch.float32)
-        self._cg_attn_mask = torch.zeros((1, 1, 1, self._cg_max_ctx + b_sz), device=self.device, dtype=torch.bool)
-        self._cg_attn_mask[0, 0, 0, self._cg_max_ctx :] = True
+        self._cg_attn_mask = torch.zeros((1, 1, b_sz, self._cg_max_ctx + b_sz), device=self.device, dtype=torch.bool)
+        blk_t = torch.as_tensor(self._build_block_mask_2d_np(b_sz, b_sz), device=self.device, dtype=torch.bool)
+        self._cg_attn_mask[0, 0, :, self._cg_max_ctx :] = blk_t
         lookup_fn = getattr(self.model, "lookup_token_embeddings", self.model.embed_tokens)
         self._cg_mask_emb = lookup_fn([self.cfg.mask_token_id])[0].to(dtype)
         n_cap = max(1, len(self.cfg.target_layer_ids))
@@ -1204,12 +1295,12 @@ class DFlashRunner:
             sw = self.cfg.sliding_window
             eff_win = min(cap, sw) if sw > 0 else cap
             n_vis = min(self._ctx_pos, eff_win)
-            mask_np = np.zeros((1, 1, 1, cap + b_sz), dtype=np.bool_)
+            mask_np = np.zeros((1, 1, b_sz, cap + b_sz), dtype=np.bool_)
             if n_vis > 0:
                 p_start = self._ctx_pos - n_vis
                 slots = np.arange(p_start, self._ctx_pos, dtype=np.int64) % cap
-                mask_np[0, 0, 0, slots] = True
-            mask_np[0, 0, 0, cap : cap + b_act] = True
+                mask_np[0, 0, :, slots] = True
+            mask_np[0, 0, :, cap:] = self._build_block_mask_2d_np(b_sz, b_act)
             self._mlx_attn_mask = mx.array(mask_np)
             return
 
@@ -1219,17 +1310,16 @@ class DFlashRunner:
         sw = self.cfg.sliding_window
         eff_win = min(cap, sw) if sw > 0 else cap
         n_vis = min(self._ctx_pos, eff_win)
-        self._cg_attn_mask[0, 0, 0, :cap].zero_()
+        self._cg_attn_mask[0, 0, :, :cap].zero_()
         if n_vis > 0:
             p_start = self._ctx_pos - n_vis
             if self._ctx_pos <= cap and p_start == 0:
-                self._cg_attn_mask[0, 0, 0, :n_vis] = True
+                self._cg_attn_mask[0, 0, :, :n_vis] = True
             else:
                 slots = torch.arange(p_start, self._ctx_pos, device=self.device, dtype=torch.int64) % cap
-                self._cg_attn_mask[0, 0, 0, slots] = True
-        self._cg_attn_mask[0, 0, 0, cap : cap + b_act] = True
-        if b_act < b_sz:
-            self._cg_attn_mask[0, 0, 0, cap + b_act :] = False
+                self._cg_attn_mask[0, 0, :, slots] = True
+        blk_t = torch.as_tensor(self._build_block_mask_2d_np(b_sz, b_act), device=self.device, dtype=torch.bool)
+        self._cg_attn_mask[0, 0, :, cap:] = blk_t
 
     def _capture_draft_graph(self) -> None:
         """Capture entire DFlash/DFlash2 forward + FRVocabHead into one static CUDAGraph."""

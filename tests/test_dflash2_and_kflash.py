@@ -811,3 +811,216 @@ def test_dflash2_int8_codebook_packing_and_selection_accuracy(tmp_path: Path, ba
     assert len(toks_2d) == 3
     assert all(len(r) == 4 for r in toks_2d)
     assert all(0.0 < r[0] <= 1.0 for r in probs_2d)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")),
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="No MLX")),
+    ],
+)
+def test_dflash2_is_causal_block_mask_and_sliding_window_expiry(tmp_path: Path, backend: str) -> None:
+    """Findings #1 & #2: `is_causal=True` isolates future block tokens; sliding window expires old ctx."""
+    # 1. Loader default: DFlash2 -> is_causal=True; DFlash1 -> is_causal=False
+    hf_df2 = tmp_path / f"hf_causal_df2_{backend}"
+    _write_synthetic_dflash2_hf_dir(
+        hf_df2,
+        num_layers=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        vocab_size=128,
+        block_size=6,
+        target_layer_ids=[0, 1],
+        mask_token_id=120,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=16,
+        selector_top_k=8,
+        sliding_window=4,  # strictly < static_max_ctx=24 so slot 0 is NOT overwritten by wrap-around!
+    )
+    slab_df2 = tmp_path / f"causal_df2_{backend}.zmoe"
+    meta_df2 = pack_dflash_checkpoint_to_zmoe(hf_df2, slab_df2, quantize_int4=False, delete_hf_cache=False)
+    assert meta_df2["is_causal"] is True
+
+    target = _SharedTargetMockModel(backend=backend, vocab_size=128, hidden_size=64)
+    runner = DFlashRunner(target, slab_df2, fr_vocab_size=128, static_max_ctx=24)
+    assert runner.cfg.is_causal is True
+
+    rng = np.random.default_rng(777)
+    ctx_np = (rng.standard_normal((6, 2, 64)) * 0.2).astype(np.float32)
+
+    def _to_dev(arr: np.ndarray) -> Any:
+        if backend == "mlx":
+            import mlx.core as mx
+
+            return mx.array(arr.astype(np.float16))
+        import torch
+
+        return torch.as_tensor(arr, dtype=torch.float32)
+
+    # Check causal block attention inside layer directly:
+    # Perturb block positions j >= 2 in `h` -> position 1 output MUST be identical (0.0 diff) when is_causal=True!
+    h_a = (rng.standard_normal((6, 64)) * 0.3).astype(np.float32)
+    h_b = h_a.copy()
+    h_b[2:] += 5.0  # Massive perturbation on future block slots 2..5
+    runner.ingest_target_features([_to_dev(ctx_np[:3, 0]), _to_dev(ctx_np[:3, 1])])
+
+    if backend == "mlx":
+        import mlx.core as mx
+
+        runner._update_static_mask(active_blk_len=6)
+        out_a = runner.layers[0].forward_block_mlx_static(_to_dev(h_a), runner._ctx_pos, runner._mlx_attn_mask)
+        out_b = runner.layers[0].forward_block_mlx_static(_to_dev(h_b), runner._ctx_pos, runner._mlx_attn_mask)
+        mx.eval(out_a, out_b)
+        diff_pos1 = float(
+            np.max(np.abs(np.asarray(out_a[1], dtype=np.float32) - np.asarray(out_b[1], dtype=np.float32)))
+        )
+    else:
+        cos_b, sin_b = (
+            runner._cg_rope_cos[runner._ctx_pos : runner._ctx_pos + 6]
+            if runner._cg_enabled
+            else (None, None)
+        )
+        if cos_b is None:
+            from zeromoe.speculate.dflash_runner import _rope_cos_sin
+
+            cos_b, sin_b = _rope_cos_sin(runner._ctx_pos, 6, 16, runner.cfg.rope_theta, backend="torch", device="cpu")
+        out_a = runner.layers[0].forward_block(_to_dev(h_a), cos_b, sin_b)
+        out_b = runner.layers[0].forward_block(_to_dev(h_b), cos_b, sin_b)
+        diff_pos1 = float((out_a[1] - out_b[1]).abs().max().item())
+
+    assert diff_pos1 < 1e-5, f"Future block slots leaked into position 1 under is_causal=True: diff={diff_pos1}"
+
+    # Check Sliding-Window expiry: sliding_window=4, static_max_ctx=24.
+    # Ingest 6 tokens (positions 0..5); positions 0 & 1 are OUTSIDE sliding_window=4 ([2,3,4,5])!
+    # Perturbing position 0 context must cause 0.0 change in static mask / draft output.
+    ctx_alt = ctx_np.copy()
+    ctx_alt[0] += 8.0
+    runner_1 = DFlashRunner(target, slab_df2, fr_vocab_size=128, static_max_ctx=24)
+    runner_2 = DFlashRunner(target, slab_df2, fr_vocab_size=128, static_max_ctx=24)
+    runner_1.ingest_target_features([_to_dev(ctx_np[:, 0]), _to_dev(ctx_np[:, 1])])
+    runner_2.ingest_target_features([_to_dev(ctx_alt[:, 0]), _to_dev(ctx_alt[:, 1])])
+    t1, p1 = runner_1.draft_block_topk(anchor_token=7, top_b=4)
+    t2, p2 = runner_2.draft_block_topk(anchor_token=7, top_b=4)
+    assert t1 == t2
+    np.testing.assert_allclose(p1, p2, rtol=1e-5, atol=1e-5)
+
+
+def test_cli_tree_mode_kflash_and_engine_auto_kflash_and_calibrator_isolation(tmp_path: Path) -> None:
+    """Findings #3 & #4: `--tree-mode kflash`, auto-KFlash for DFlash2, SA never contaminates calibrator."""
+    from tests.test_blocks_and_models import _build_synthetic_qwen4_slab
+    from zeromoe.cli import build_parser
+    from zeromoe.models.model import HybridMoEModel
+
+    args = build_parser().parse_args(["run", "qwen4-35b", "--tree-mode", "kflash"])
+    assert args.tree_mode == "kflash"
+
+    backend = "mlx" if HAS_MLX else "torch"
+    slab = tmp_path / "q4_kflash_auto.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend=backend, device="cpu")
+
+    hf_df2 = tmp_path / "hf_q4_df2_auto"
+    _write_synthetic_dflash2_hf_dir(
+        hf_df2,
+        num_layers=2,
+        hidden_size=model.hidden_dim,
+        intermediate_size=model.hidden_dim * 2,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim=model.hidden_dim // 4,
+        vocab_size=model.vocab_size,
+        block_size=8,
+        target_layer_ids=[0, 1],
+        mask_token_id=model.vocab_size - 1,
+        conv_kernel_size=2,
+        conv_group_size=min(16, model.hidden_dim),
+        selector_rank=16,
+        selector_top_k=8,
+        sliding_window=32,
+    )
+    pack_dflash_checkpoint_to_zmoe(hf_df2, slab, quantize_int4=False, delete_hf_cache=False)
+
+    # Default tree_mode="expert" auto-upgrades to KFlash when DFlash 2 is loaded!
+    eng = MoESpecEngine(model, max_draft_tokens=7, enable_suffix_automaton=True, enable_dflash=True, tree_mode="expert")
+    assert eng.kflash_builder is not None
+
+    # Resident bitmask cache invalidation reflects updated tier_map
+    res_before = eng.kflash_builder._get_resident_bitmask().copy()
+    model.blocks[0].moe.pool.tier_map[0][:] = -1  # mark all SSD cold
+    eng.kflash_builder.invalidate_resident_cache()
+    res_after = eng.kflash_builder._get_resident_bitmask()
+    assert not np.array_equal(res_before, res_after)
+    assert int(res_after[0]) == 0
+
+    # SelectiveColdCache residency invalidation also updates bitmask
+    model.blocks[0].moe.pool.tier_map[0][0] = -2
+    model.blocks[0].moe.use_cuda_uva_for_warm = True
+    model._cold_cache_enabled = True
+    model._cold_cache_map_cpu = [np.array([0], dtype=np.int32)]
+    eng.kflash_builder.invalidate_resident_cache()
+    res_cold_cached = eng.kflash_builder._get_resident_bitmask()
+    assert int(res_cold_cached[0]) & 1 == 1
+
+    # SuffixAutomaton draft must NEVER record into kflash_builder.calibrator
+    eng.kflash_builder.calibrator._cycle_count = 0
+    _ = eng.generate([1, 2, 3, 4] * 4, max_new_tokens=6, temperature=0.0, use_radix_cache=False)
+    # Only actual kflash-built steps increment calibrator; on repeated prompt SA fires with 0 kflash contamination
+    assert eng.kflash_builder.calibrator._cycle_count == 0
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")
+def test_dflash2_candidate_selector_torch_select_topk_tensors_zero_cpu_sync() -> None:
+    """Finding #3: Torch `select_topk_tensors` runs Viterbi on-device with zero `.numpy()` syncs."""
+    import torch
+
+    vocab_size, h_dim, rank, top_k = 128, 32, 32, 8
+    pred_cb = np.zeros((vocab_size, rank), dtype=np.float32)
+    succ_cb = np.zeros((vocab_size, rank), dtype=np.float32)
+    hid_w = np.zeros((rank, h_dim), dtype=np.float32)
+    hid_w[0, 0] = 1.0
+    pred_cb[5, 0], succ_cb[21, 0] = 2.0, 2.0
+    pred_cb[21, 0], succ_cb[42, 0] = 2.5, 2.5
+
+    selector = DFlash2CandidateSelector(
+        raw={
+            "candidate_selector.hidden_projection.weight": hid_w,
+            "candidate_selector.predecessor_codebook": pred_cb,
+            "candidate_selector.successor_codebook": succ_cb,
+        },
+        rank=rank,
+        top_k=top_k,
+        backend="torch",
+        device="cpu",
+    )
+    h_t = torch.ones((2, h_dim), dtype=torch.float32)
+    unary_t = torch.full((2, vocab_size), -5.0, dtype=torch.float32)
+    unary_t[0, 10], unary_t[0, 21] = 3.0, 2.2
+    unary_t[1, 20], unary_t[1, 42] = 3.0, 2.2
+
+    orig_item, orig_np, orig_tl = torch.Tensor.item, torch.Tensor.numpy, torch.Tensor.tolist
+    sync_calls = 0
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        raise AssertionError("CPU sync forbidden inside select_topk_tensors")
+
+    torch.Tensor.item = _forbid  # type: ignore[method-assign]
+    torch.Tensor.numpy = _forbid  # type: ignore[method-assign]
+    torch.Tensor.tolist = _forbid  # type: ignore[method-assign]
+    try:
+        toks_t, probs_t = selector.select_topk_tensors(unary_t, h_t, anchor_token=5, top_b=4)
+    finally:
+        torch.Tensor.item = orig_item  # type: ignore[method-assign]
+        torch.Tensor.numpy = orig_np  # type: ignore[method-assign]
+        torch.Tensor.tolist = orig_tl  # type: ignore[method-assign]
+
+    assert sync_calls == 0
+    assert toks_t.shape == (2, 4)
+    assert probs_t.shape == (2, 4)
+    assert toks_t[:, 0].tolist() == [21, 42]

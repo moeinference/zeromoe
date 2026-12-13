@@ -119,33 +119,34 @@ if HAS_TRITON:
                     best_prob = tl.where(better, p_cum, best_prob)
                     found = tl.where(better, 1, found)
 
-            p_node = tl.load(scratch_parent_ptr + best_d)
-            tok_sel = tl.load(cand_ids_ptr + best_d * B + best_b)
-            p_depth = tl.load(packed_tree_ptr + M_BUCKET + p_node)
-            p_anc = tl.load(packed_tree_ptr + 2 * M_BUCKET + p_node)
-            c1 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 1)
-            c2 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 2)
-            c3 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 3)
+            has_node = found != 0
+            p_node = tl.load(scratch_parent_ptr + best_d, mask=has_node, other=0)
+            tok_sel = tl.load(cand_ids_ptr + best_d * B + best_b, mask=has_node, other=anchor_token)
+            p_depth = tl.load(packed_tree_ptr + M_BUCKET + p_node, mask=has_node, other=0)
+            p_anc = tl.load(packed_tree_ptr + 2 * M_BUCKET + p_node, mask=has_node, other=1)
+            c1 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 1, mask=has_node, other=-2)
+            c2 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 2, mask=has_node, other=-1)
+            c3 = tl.load(packed_tree_ptr + 3 * M_BUCKET + p_node * 4 + 3, mask=has_node, other=0)
 
-            tl.store(out_tokens_ptr + node_idx, tok_sel)
-            tl.store(packed_tree_ptr + node_idx, p_node)
-            tl.store(packed_tree_ptr + M_BUCKET + node_idx, p_depth + 1)
-            tl.store(packed_tree_ptr + 2 * M_BUCKET + node_idx, p_anc | (1 << node_idx))
-            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 0, c1)
-            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 1, c2)
-            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 2, c3)
-            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 3, node_idx)
+            tl.store(out_tokens_ptr + node_idx, tok_sel, mask=has_node)
+            tl.store(packed_tree_ptr + node_idx, p_node, mask=has_node)
+            tl.store(packed_tree_ptr + M_BUCKET + node_idx, p_depth + 1, mask=has_node)
+            tl.store(packed_tree_ptr + 2 * M_BUCKET + node_idx, p_anc | (1 << node_idx), mask=has_node)
+            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 0, c1, mask=has_node)
+            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 1, c2, mask=has_node)
+            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 2, c3, mask=has_node)
+            tl.store(packed_tree_ptr + 3 * M_BUCKET + node_idx * 4 + 3, node_idx, mask=has_node)
 
             base_sel = (best_d * B + best_b) * W
-            sel_m = tl.load(pred_cold_masks_ptr + base_sel + lanes, mask=w_active, other=0)
-            e_tree = e_tree | tl.where(w_active & (found != 0), sel_m, 0)
-            tl.store(scratch_avail_ptr + best_d * B + best_b, 0)
+            sel_m = tl.load(pred_cold_masks_ptr + base_sel + lanes, mask=w_active & has_node, other=0)
+            e_tree = e_tree | tl.where(w_active & has_node, sel_m, 0)
+            tl.store(scratch_avail_ptr + best_d * B + best_b, 0, mask=has_node)
 
             nxt_d = best_d + 1
             in_bounds = nxt_d < D
             nxt_clamped = tl.where(in_bounds, nxt_d, 0)
             was_open = tl.load(scratch_opened_ptr + nxt_clamped)
-            should_open = (found != 0) & in_bounds & (was_open == 0)
+            should_open = has_node & in_bounds & (was_open == 0)
             tl.store(scratch_opened_ptr + nxt_clamped, tl.where(should_open, 1, was_open))
             prev_p = tl.load(scratch_parent_ptr + nxt_clamped)
             tl.store(scratch_parent_ptr + nxt_clamped, tl.where(should_open, node_idx, prev_p))
@@ -445,20 +446,22 @@ class GpuKFlashExpertTreeBuilder:
             scores = torch.where(avail.reshape(d_cnt * b_cnt), utility, neg_inf)
 
             best_flat = torch.argmax(scores)
+            has_cand = scores[best_flat] > -0.5e9
             best_d = torch.div(best_flat, b_cnt, rounding_mode="floor")
             p_node_i64 = parent_of_d[best_d].to(torch.int64)
 
-            out_tokens_dev[node_idx] = flat_ids[best_flat]
-            t_parent[node_idx] = parent_of_d[best_d]
-            t_depth[node_idx] = t_depth[p_node_i64] + 1
-            t_anc[node_idx] = t_anc[p_node_i64] | (1 << node_idx)
-            t_conv[node_idx, 0:3] = t_conv[p_node_i64, 1:4]
-            t_conv[node_idx, 3] = node_idx
+            out_tokens_dev[node_idx] = torch.where(has_cand, flat_ids[best_flat], out_tokens_dev[node_idx])
+            t_parent[node_idx] = torch.where(has_cand, parent_of_d[best_d], t_parent[node_idx])
+            t_depth[node_idx] = torch.where(has_cand, t_depth[p_node_i64] + 1, t_depth[node_idx])
+            t_anc[node_idx] = torch.where(has_cand, t_anc[p_node_i64] | (1 << node_idx), t_anc[node_idx])
+            t_conv[node_idx, 0:3] = torch.where(has_cand, t_conv[p_node_i64, 1:4], t_conv[node_idx, 0:3])
+            node_idx_t = torch.tensor(node_idx, device=dev, dtype=torch.int32)
+            t_conv[node_idx, 3] = torch.where(has_cand, node_idx_t, t_conv[node_idx, 3])
 
-            e_tree = e_tree | flat_masks[best_flat]
-            avail = avail & (flat_range != best_flat).view(d_cnt, b_cnt)
+            e_tree = torch.where(has_cand, e_tree | flat_masks[best_flat], e_tree)
+            avail = avail & ((~has_cand) | (flat_range != best_flat).view(d_cnt, b_cnt))
 
-            next_d_mask = (d_range == (best_d + 1)) & (~depth_opened)
+            next_d_mask = has_cand & (d_range == (best_d + 1)) & (~depth_opened)
             depth_opened = depth_opened | next_d_mask
             parent_of_d = torch.where(
                 next_d_mask,
