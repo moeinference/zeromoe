@@ -395,6 +395,14 @@ impl PyNvmeSlabReader {
         self.inner.stride_bytes()
     }
 
+    fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.inner.set_max_inflight_pread_bytes(max_bytes);
+    }
+
+    fn max_inflight_pread_bytes(&self) -> usize {
+        self.inner.max_inflight_pread_bytes()
+    }
+
     fn advise_prefetch(&self, py: Python<'_>, requests: Vec<(usize, usize)>) {
         py.allow_threads(|| self.inner.advise_prefetch(&requests));
     }
@@ -440,6 +448,14 @@ impl PyAsyncSlabPrefetcher {
 
     fn stride_bytes(&self) -> usize {
         self.inner.stride_bytes()
+    }
+
+    fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.inner.set_max_inflight_pread_bytes(max_bytes);
+    }
+
+    fn max_inflight_pread_bytes(&self) -> usize {
+        self.inner.max_inflight_pread_bytes()
     }
 
     fn arena_ptr(&self, buf_idx: usize) -> usize {
@@ -497,6 +513,14 @@ impl PyDirectArenaPrefetcher {
         py.allow_threads(|| self.inner.wait())
             .map_err(|e| PyIOError::new_err(e.to_string()))
     }
+
+    fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.inner.set_max_inflight_pread_bytes(max_bytes);
+    }
+
+    fn max_inflight_pread_bytes(&self) -> usize {
+        self.inner.max_inflight_pread_bytes()
+    }
 }
 
 #[pyclass]
@@ -540,10 +564,30 @@ pub struct PyPleMmapTable {
 #[pymethods]
 impl PyPleMmapTable {
     #[new]
-    fn new(path: String, row_bytes: usize) -> PyResult<Self> {
-        let inner = PleMmapTable::open(&PathBuf::from(path), row_bytes)
+    #[pyo3(signature = (path, row_bytes, direct_threshold_bytes=None, cache_budget_bytes=None))]
+    fn new(
+        path: String,
+        row_bytes: usize,
+        direct_threshold_bytes: Option<usize>,
+        cache_budget_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        let thresh = direct_threshold_bytes.unwrap_or(ple_mmap::DEFAULT_PLE_DIRECT_THRESHOLD_BYTES);
+        let budget = cache_budget_bytes.unwrap_or(ple_mmap::DEFAULT_PLE_CLOCK_CACHE_BYTES);
+        let inner = PleMmapTable::open_with_options(&PathBuf::from(path), row_bytes, thresh, budget)
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(Self { inner })
+    }
+
+    fn is_direct_cached(&self) -> bool {
+        self.inner.is_direct_cached()
+    }
+
+    fn direct_nocache_active(&self) -> bool {
+        self.inner.direct_nocache_active()
+    }
+
+    fn cache_capacity_bytes(&self) -> usize {
+        self.inner.cache_capacity_bytes()
     }
 
     fn num_rows(&self) -> usize {
@@ -627,6 +671,23 @@ impl PyOnlineLfuTracker {
 
     fn layer_counts(&self, layer_idx: usize) -> Vec<u32> {
         self.inner.layer_counts(layer_idx).to_vec()
+    }
+
+    #[pyo3(signature = (layer_idx, top_m=4))]
+    fn predict_markov_next(&self, layer_idx: usize, top_m: usize) -> Vec<usize> {
+        self.inner.predict_markov_next(layer_idx, top_m)
+    }
+
+    fn set_belady_pins(&mut self, layer_idx: usize, expert_ids: Vec<i32>) {
+        self.inner.set_belady_pins(layer_idx, &expert_ids);
+    }
+
+    fn clear_belady_pins(&mut self) {
+        self.inner.clear_belady_pins();
+    }
+
+    fn is_belady_pinned(&self, layer_idx: usize, expert_id: usize) -> bool {
+        self.inner.is_belady_pinned(layer_idx, expert_id)
     }
 
     #[pyo3(signature = (layer_idx, is_hot, hot_cap, hysteresis=2))]

@@ -8,11 +8,16 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub const PAGE_ALIGN: usize = 4096;
 pub const METAL_PAGE_ALIGN: usize = 16384;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MAX_INFLIGHT_PREAD_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_MAX_INFLIGHT_PREAD_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct AlignedArena {
     ptr: *mut u8,
@@ -88,6 +93,7 @@ pub struct NvmeSlabFile {
     record_bytes: usize,
     stride_bytes: usize,
     direct_active: bool,
+    max_inflight_pread_bytes: AtomicUsize,
 }
 
 impl NvmeSlabFile {
@@ -141,7 +147,18 @@ impl NvmeSlabFile {
             record_bytes,
             stride_bytes,
             direct_active,
+            max_inflight_pread_bytes: AtomicUsize::new(DEFAULT_MAX_INFLIGHT_PREAD_BYTES),
         })
+    }
+
+    #[inline]
+    pub fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.max_inflight_pread_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn max_inflight_pread_bytes(&self) -> usize {
+        self.max_inflight_pread_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -217,41 +234,49 @@ impl NvmeSlabFile {
             self.record_bytes
         };
 
-        let results: Vec<io::Result<usize>> = tasks
-            .par_iter()
-            .map(|&(layer_idx, expert_id, slot)| {
-                assert!(slot < num_slots);
-                let dst = (base_ptr + slot * slot_stride) as *mut u8;
-                let mut done = 0usize;
-                let base_off = self.offset(layer_idx, expert_id);
-                while done < read_len {
-                    let n = unsafe {
-                        libc::pread(
-                            self.fd,
-                            dst.add(done) as *mut libc::c_void,
-                            read_len - done,
-                            base_off + (done as libc::off_t),
-                        )
-                    };
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    done += n as usize;
-                }
-                Ok(done.min(self.record_bytes))
-            })
-            .collect();
+        let cap_bytes = self.max_inflight_pread_bytes.load(Ordering::Relaxed);
+        let wave_tasks = if cap_bytes == 0 {
+            tasks.len().max(1)
+        } else {
+            (cap_bytes / read_len.max(1)).max(1)
+        };
 
         let mut total = 0usize;
-        for r in results {
-            total += r?;
+        for wave in tasks.chunks(wave_tasks) {
+            let results: Vec<io::Result<usize>> = wave
+                .par_iter()
+                .map(|&(layer_idx, expert_id, slot)| {
+                    assert!(slot < num_slots);
+                    let dst = (base_ptr + slot * slot_stride) as *mut u8;
+                    let mut done = 0usize;
+                    let base_off = self.offset(layer_idx, expert_id);
+                    while done < read_len {
+                        let n = unsafe {
+                            libc::pread(
+                                self.fd,
+                                dst.add(done) as *mut libc::c_void,
+                                read_len - done,
+                                base_off + (done as libc::off_t),
+                            )
+                        };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        done += n as usize;
+                    }
+                    Ok(done.min(self.record_bytes))
+                })
+                .collect();
+            for r in results {
+                total += r?;
+            }
         }
         Ok(total)
     }
@@ -293,6 +318,7 @@ struct SharedPrefetchState {
 /// Overlaps `Layer l+1` parallel `rayon` `pread` directly behind `Layer l` GPU MoE compute using
 /// alternating 4KB-aligned `AlignedArena[0..1]` buffers with zero thread-spawn overhead per layer.
 pub struct AsyncSlabPrefetcher {
+    slab: Arc<NvmeSlabFile>,
     arenas: [Arc<AlignedArena>; 2],
     state: Arc<(Mutex<SharedPrefetchState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -399,12 +425,23 @@ impl AsyncSlabPrefetcher {
         });
 
         Ok(Self {
+            slab,
             arenas,
             state,
             worker: Some(worker),
             direct_active,
             stride_bytes,
         })
+    }
+
+    #[inline]
+    pub fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.slab.set_max_inflight_pread_bytes(max_bytes);
+    }
+
+    #[inline]
+    pub fn max_inflight_pread_bytes(&self) -> usize {
+        self.slab.max_inflight_pread_bytes()
     }
 
     #[inline]
@@ -630,6 +667,7 @@ struct DirectPfState {
 
 /// Zero-copy background NVMe prefetcher DMAing directly into disjoint `AlignedArena` slots (`mx.from_dlpack`).
 pub struct DirectArenaPrefetcher {
+    slab: Arc<NvmeSlabFile>,
     state: Arc<(Mutex<DirectPfState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
@@ -659,6 +697,7 @@ impl DirectArenaPrefetcher {
             }),
             Condvar::new(),
         ));
+        let slab_w = Arc::clone(&slab);
         let st_w = Arc::clone(&state);
         let worker = thread::spawn(move || loop {
             let job = {
@@ -674,7 +713,7 @@ impl DirectArenaPrefetcher {
                 g.pending.take().unwrap()
             };
 
-            let res = slab.pread_batch_into_raw_ptr(job.base_ptr, job.slot_stride, job.num_slots, &job.tasks);
+            let res = slab_w.pread_batch_into_raw_ptr(job.base_ptr, job.slot_stride, job.num_slots, &job.tasks);
             let (lock, cvar) = &*st_w;
             let mut g = lock.lock().unwrap();
             g.in_flight = false;
@@ -690,9 +729,20 @@ impl DirectArenaPrefetcher {
             cvar.notify_all();
         });
         Ok(Self {
+            slab,
             state,
             worker: Some(worker),
         })
+    }
+
+    #[inline]
+    pub fn set_max_inflight_pread_bytes(&self, max_bytes: usize) {
+        self.slab.set_max_inflight_pread_bytes(max_bytes);
+    }
+
+    #[inline]
+    pub fn max_inflight_pread_bytes(&self) -> usize {
+        self.slab.max_inflight_pread_bytes()
     }
 
     pub fn submit(&self, arena: &AlignedArena, tasks: Vec<(usize, usize, usize)>) {

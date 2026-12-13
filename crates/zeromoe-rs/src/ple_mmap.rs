@@ -1,35 +1,254 @@
-//! Zero-VRAM `memmap2` Reader for `Qwen4` (`20B`) & `Qwen3.8-Flash-Next` (`51B`) PLE / Engram Tables.
+//! Zero-VRAM Reader for `Qwen4` (`20B`) & `Qwen3.8-Flash-Next` (`51B`) PLE / Engram Tables.
 //!
-//! Computes deterministic rolling bigram/trigram hashes across `[M]` speculative candidate tokens
-//! and gathers `num_heads` (`16`) fixed-width (`160` or `264` byte) rows directly from OS-mapped
-//! NVMe pages (`MADV_RANDOM` so random table lookups do not evict hot MoE pages).
+//! Automatically switches large (`>= 1 GiB`, e.g. `30-32 GB`) `ple_ngram.bin` tables to a bounded
+//! `F_NOCACHE` 8-way Set-Associative Clock Cache + `pread`, preventing macOS unified page-cache
+//! eviction of resident Metal MoE experts while remaining 100% bit-for-bit identical to `Mmap`.
 
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
+
+pub const DEFAULT_PLE_DIRECT_THRESHOLD_BYTES: usize = 1 << 30; // 1 GiB
+pub const DEFAULT_PLE_CLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB fixed ceiling
+const CLOCK_WAYS: usize = 8;
+const NUM_SHARDS: usize = 64;
+
+struct ClockSet {
+    tags: [u64; CLOCK_WAYS],
+    ref_bits: u8,
+    hand: u8,
+}
+
+impl ClockSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tags: [u64::MAX; CLOCK_WAYS],
+            ref_bits: 0,
+            hand: 0,
+        }
+    }
+}
+
+struct ClockShard {
+    sets: Vec<ClockSet>,
+    data: Vec<u8>,
+}
+
+pub struct PleDirectClockTable {
+    fd: libc::c_int,
+    row_bytes: usize,
+    sets_per_shard: usize,
+    cache_capacity_bytes: usize,
+    direct_nocache: bool,
+    shards: Vec<Mutex<ClockShard>>,
+}
+
+impl PleDirectClockTable {
+    pub fn open(path: &Path, row_bytes: usize, file_len: usize, cache_budget_bytes: usize) -> io::Result<Self> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut direct_nocache = false;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            if libc::fcntl(fd, libc::F_NOCACHE, 1) == 0 {
+                direct_nocache = true;
+            }
+        }
+        let _ = file_len;
+        let min_set_bytes = CLOCK_WAYS * row_bytes;
+        let target_sets = (cache_budget_bytes.max(NUM_SHARDS * min_set_bytes)) / min_set_bytes;
+        let sets_per_shard = (target_sets / NUM_SHARDS).max(1).next_power_of_two();
+        let shard_bytes = sets_per_shard * min_set_bytes;
+        let cache_capacity_bytes = shard_bytes * NUM_SHARDS;
+
+        let mut shards = Vec::with_capacity(NUM_SHARDS);
+        for _ in 0..NUM_SHARDS {
+            let mut sets = Vec::with_capacity(sets_per_shard);
+            for _ in 0..sets_per_shard {
+                sets.push(ClockSet::new());
+            }
+            shards.push(Mutex::new(ClockShard {
+                sets,
+                data: vec![0u8; shard_bytes],
+            }));
+        }
+
+        Ok(Self {
+            fd,
+            row_bytes,
+            sets_per_shard,
+            cache_capacity_bytes,
+            direct_nocache,
+            shards,
+        })
+    }
+
+    #[inline(always)]
+    fn mix_row(row_idx: usize) -> u64 {
+        let mut x = (row_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^ (x >> 27)
+    }
+
+    fn pread_exact(&self, row_idx: usize, dst: &mut [u8]) {
+        let mut done = 0usize;
+        let base_off = (row_idx * self.row_bytes) as libc::off_t;
+        while done < self.row_bytes {
+            let n = unsafe {
+                libc::pread(
+                    self.fd,
+                    dst.as_mut_ptr().add(done) as *mut libc::c_void,
+                    self.row_bytes - done,
+                    base_off + (done as libc::off_t),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("PLE pread failed at row {}: {}", row_idx, err);
+            }
+            if n == 0 {
+                break;
+            }
+            done += n as usize;
+        }
+    }
+
+    #[inline]
+    pub fn read_row_into(&self, row_idx: usize, dst: &mut [u8]) {
+        let h = Self::mix_row(row_idx);
+        let shard_idx = (h as usize) & (NUM_SHARDS - 1);
+        let set_idx = ((h >> 6) as usize) & (self.sets_per_shard - 1);
+        let tag = row_idx as u64;
+        let rb = self.row_bytes;
+
+        {
+            let mut sh = self.shards[shard_idx].lock().unwrap();
+            let set = &mut sh.sets[set_idx];
+            for w in 0..CLOCK_WAYS {
+                if set.tags[w] == tag {
+                    set.ref_bits |= 1u8 << w;
+                    let off = (set_idx * CLOCK_WAYS + w) * rb;
+                    dst.copy_from_slice(&sh.data[off..off + rb]);
+                    return;
+                }
+            }
+        }
+
+        // Cache miss: issue pread OUTSIDE shard lock so concurrent hits never stall on NVMe!
+        self.pread_exact(row_idx, dst);
+
+        let mut sh = self.shards[shard_idx].lock().unwrap();
+        for w in 0..CLOCK_WAYS {
+            if sh.sets[set_idx].tags[w] == tag {
+                sh.sets[set_idx].ref_bits |= 1u8 << w;
+                return;
+            }
+        }
+        let victim_way = {
+            let set = &mut sh.sets[set_idx];
+            let mut found = None;
+            for w in 0..CLOCK_WAYS {
+                if set.tags[w] == u64::MAX {
+                    found = Some(w);
+                    break;
+                }
+            }
+            if let Some(w) = found {
+                set.tags[w] = tag;
+                set.ref_bits |= 1u8 << w;
+                w
+            } else {
+                loop {
+                    let h_way = (set.hand as usize) & (CLOCK_WAYS - 1);
+                    set.hand = ((h_way + 1) & (CLOCK_WAYS - 1)) as u8;
+                    if (set.ref_bits & (1u8 << h_way)) != 0 {
+                        set.ref_bits &= !(1u8 << h_way);
+                    } else {
+                        set.tags[h_way] = tag;
+                        set.ref_bits |= 1u8 << h_way;
+                        break h_way;
+                    }
+                }
+            }
+        };
+        let off = (set_idx * CLOCK_WAYS + victim_way) * rb;
+        sh.data[off..off + rb].copy_from_slice(dst);
+    }
+}
+
+impl Drop for PleDirectClockTable {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+enum PleStorage {
+    Mapped(Mmap),
+    DirectClock(PleDirectClockTable),
+}
 
 pub struct PleMmapTable {
-    mmap: Mmap,
+    storage: PleStorage,
     num_rows: usize,
     row_bytes: usize,
 }
 
 impl PleMmapTable {
     pub fn open(path: &Path, row_bytes: usize) -> io::Result<Self> {
+        Self::open_with_options(
+            path,
+            row_bytes,
+            DEFAULT_PLE_DIRECT_THRESHOLD_BYTES,
+            DEFAULT_PLE_CLOCK_CACHE_BYTES,
+        )
+    }
+
+    pub fn open_with_options(
+        path: &Path,
+        row_bytes: usize,
+        direct_threshold_bytes: usize,
+        cache_budget_bytes: usize,
+    ) -> io::Result<Self> {
         assert!(row_bytes > 0);
         let file = File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let file_len = file.metadata()?.len() as usize;
         assert_eq!(
-            mmap.len() % row_bytes,
+            file_len % row_bytes,
             0,
             "PLE file length ({}) must be a multiple of row_bytes ({})",
-            mmap.len(),
+            file_len,
             row_bytes
         );
-        let num_rows = mmap.len() / row_bytes;
+        let num_rows = file_len / row_bytes;
 
+        if direct_threshold_bytes > 0 && file_len >= direct_threshold_bytes {
+            drop(file);
+            let direct = PleDirectClockTable::open(path, row_bytes, file_len, cache_budget_bytes)?;
+            return Ok(Self {
+                storage: PleStorage::DirectClock(direct),
+                num_rows,
+                row_bytes,
+            });
+        }
+
+        let mmap = unsafe { Mmap::map(&file)? };
         #[cfg(unix)]
         unsafe {
             let _ = libc::madvise(
@@ -40,7 +259,7 @@ impl PleMmapTable {
         }
 
         Ok(Self {
-            mmap,
+            storage: PleStorage::Mapped(mmap),
             num_rows,
             row_bytes,
         })
@@ -56,6 +275,40 @@ impl PleMmapTable {
         self.row_bytes
     }
 
+    #[inline]
+    pub fn is_direct_cached(&self) -> bool {
+        matches!(self.storage, PleStorage::DirectClock(_))
+    }
+
+    #[inline]
+    pub fn direct_nocache_active(&self) -> bool {
+        match &self.storage {
+            PleStorage::Mapped(_) => false,
+            PleStorage::DirectClock(d) => d.direct_nocache,
+        }
+    }
+
+    #[inline]
+    pub fn cache_capacity_bytes(&self) -> usize {
+        match &self.storage {
+            PleStorage::Mapped(_) => 0,
+            PleStorage::DirectClock(d) => d.cache_capacity_bytes,
+        }
+    }
+
+    #[inline]
+    fn copy_row_into(&self, row_idx: usize, dst: &mut [u8]) {
+        match &self.storage {
+            PleStorage::Mapped(mmap) => {
+                let off = row_idx * self.row_bytes;
+                dst.copy_from_slice(&mmap[off..off + self.row_bytes]);
+            }
+            PleStorage::DirectClock(dc) => {
+                dc.read_row_into(row_idx, dst);
+            }
+        }
+    }
+
     /// Fast splitmix64-based rolling n-gram hash for `(prev2, prev1, cur, head_idx)`.
     #[inline(always)]
     pub fn hash_ngram_row(prev2: u32, prev1: u32, cur: u32, head_idx: u32, num_rows: usize) -> usize {
@@ -69,9 +322,6 @@ impl PleMmapTable {
         (x as usize) % num_rows
     }
 
-    /// Gather `num_heads` rows for each of `M` candidate tokens given `context_plus_candidates`
-    /// (length `>= M`, where the last `M` elements are the tokens being evaluated).
-    /// Returns contiguous `[M * num_heads * row_bytes]` raw bytes outside the Python GIL.
     pub fn gather_batch_ngram_rows(&self, seq_tokens: &[u32], m_count: usize, num_heads: usize) -> Vec<u8> {
         assert!(m_count <= seq_tokens.len());
         let stride_tok = num_heads * self.row_bytes;
@@ -87,33 +337,24 @@ impl PleMmapTable {
                 let prev2 = if pos >= 2 { seq_tokens[pos - 2] } else { 0 };
                 for h in 0..num_heads {
                     let row_idx = Self::hash_ngram_row(prev2, prev1, cur, h as u32, self.num_rows);
-                    let src_off = row_idx * self.row_bytes;
                     let dst_off = h * self.row_bytes;
-                    dst_tok[dst_off..dst_off + self.row_bytes]
-                        .copy_from_slice(&self.mmap[src_off..src_off + self.row_bytes]);
+                    self.copy_row_into(row_idx, &mut dst_tok[dst_off..dst_off + self.row_bytes]);
                 }
             });
         out
     }
 
-    /// Direct gather by explicit precomputed `row_indices` (`[K]`), returning `[K * row_bytes]`.
     pub fn gather_rows_by_index(&self, row_indices: &[u64]) -> Vec<u8> {
         let mut out = vec![0u8; row_indices.len() * self.row_bytes];
         out.par_chunks_mut(self.row_bytes)
             .zip(row_indices.par_iter())
             .for_each(|(dst, &idx)| {
                 let r = (idx as usize) % self.num_rows;
-                let off = r * self.row_bytes;
-                dst.copy_from_slice(&self.mmap[off..off + self.row_bytes]);
+                self.copy_row_into(r, dst);
             });
         out
     }
 
-    /// Exact `qwen4_exp_text` (`Qwen3.8-Flash-Next` 51B PLE) hash + 4-bit Group-32 dequantizer into `float16` bytes.
-    ///
-    /// Each row in `ple_ngram.bin` (`row_bytes = head_dim / 2 + (head_dim / 32) * 4`, e.g. `100` bytes for `head_dim = 160`)
-    /// stores `[q4_u32 (head_dim / 8 u32s) | scales_f16 (head_dim / 32 f16s) | biases_f16 (head_dim / 32 f16s)]`.
-    /// Returns `(out_f16_bytes [S * num_heads * head_dim * 2], new_history [<=2])`.
     #[allow(clippy::too_many_arguments)]
     pub fn gather_qwen38_q4_g32_f16(
         &self,
@@ -169,12 +410,29 @@ impl PleMmapTable {
 
         let mut out_u16 = vec![0u16; s_len * num_heads * head_dim];
         let n_grps = head_dim / 32;
+        let rb = self.row_bytes;
         out_u16
             .par_chunks_mut(head_dim)
             .zip(rows.par_iter())
             .for_each(|(dst_f16, &row_idx)| {
-                let off = row_idx * self.row_bytes;
-                let rec = &self.mmap[off..off + self.row_bytes];
+                let mut stack_buf = [0u8; 512];
+                let mut heap_buf = Vec::new();
+                let rec: &[u8] = match &self.storage {
+                    PleStorage::Mapped(mmap) => {
+                        let off = row_idx * rb;
+                        &mmap[off..off + rb]
+                    }
+                    PleStorage::DirectClock(dc) => {
+                        if rb <= stack_buf.len() {
+                            dc.read_row_into(row_idx, &mut stack_buf[..rb]);
+                            &stack_buf[..rb]
+                        } else {
+                            heap_buf.resize(rb, 0u8);
+                            dc.read_row_into(row_idx, &mut heap_buf);
+                            &heap_buf[..]
+                        }
+                    }
+                };
                 let qb = &rec[0..q_bytes];
                 let sb = &rec[q_bytes..q_bytes + s_bytes];
                 let bb = &rec[q_bytes + s_bytes..q_bytes + 2 * s_bytes];
@@ -226,12 +484,66 @@ mod tests {
 
         let table = PleMmapTable::open(&tmp, row_bytes).unwrap();
         assert_eq!(table.num_rows(), num_rows);
+        assert!(!table.is_direct_cached());
         let out = table.gather_batch_ngram_rows(&[10, 20, 30, 40, 50], 3, 16);
         assert_eq!(out.len(), 3 * 16 * row_bytes);
 
         let expected_r0 = PleMmapTable::hash_ngram_row(10, 20, 30, 0, num_rows) as u8;
         assert_eq!(out[0], expected_r0);
         assert_eq!(out[row_bytes - 1], expected_r0);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_ple_direct_nocache_clock_table_matches_mmap_bit_for_bit() {
+        let tmp = std::env::temp_dir().join("zeromoe_test_ple_direct_clock.bin");
+        let head_dim = 64usize; // q_bytes=32, s_bytes=4 -> row_bytes=40
+        let row_bytes = 40usize;
+        let num_rows = 2048usize; // exceeds tiny test cache so Clock eviction runs heavily!
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            for r in 0..num_rows {
+                let mut row = vec![0u8; row_bytes];
+                for i in 0..32 {
+                    row[i] = ((r * 13 + i * 7) & 0xFF) as u8;
+                }
+                // scale = 0.5 (0x3800), bias = -1.0 (0xBC00) for both 32-elem groups
+                for g in 0..2 {
+                    row[32 + 2 * g] = 0x00;
+                    row[32 + 2 * g + 1] = 0x38;
+                    row[36 + 2 * g] = 0x00;
+                    row[36 + 2 * g + 1] = 0xBC;
+                }
+                f.write_all(&row).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        let t_mmap = PleMmapTable::open_with_options(&tmp, row_bytes, usize::MAX, 0).unwrap();
+        // Force DirectClock with a tiny 16 KB cache (< 81.9 KB file) to exercise hits, misses, & Clock evictions
+        let t_direct = PleMmapTable::open_with_options(&tmp, row_bytes, 1024, 16 * 1024).unwrap();
+        assert!(!t_mmap.is_direct_cached());
+        assert!(t_direct.is_direct_cached());
+        assert!(t_direct.cache_capacity_bytes() <= 32 * 1024);
+
+        let seq: Vec<u32> = (0..96).map(|v| (v * 19 + 3) % 41).collect();
+        assert_eq!(
+            t_mmap.gather_batch_ngram_rows(&seq, 32, 8),
+            t_direct.gather_batch_ngram_rows(&seq, 32, 8)
+        );
+
+        let ids: Vec<i64> = (0..64).map(|v| ((v * 11 + 5) % 29) as i64).collect();
+        let mults = vec![1315423911i64, 2654435761i64, 97531i64];
+        let h_vocab = vec![512i64, 512, 512, 512];
+        let h_off = vec![0i64, 512, 1024, 1536];
+        let (b_m, h_m) = t_mmap.gather_qwen38_q4_g32_f16(&ids, &[1, 2], 0, 2, head_dim, &mults, &h_vocab, &h_off);
+        let (b_d, h_d) = t_direct.gather_qwen38_q4_g32_f16(&ids, &[1, 2], 0, 2, head_dim, &mults, &h_vocab, &h_off);
+        assert_eq!(h_m, h_d);
+        assert_eq!(b_m, b_d);
+        // Repeat query to hit hot Clock entries
+        let (b_d2, _) = t_direct.gather_qwen38_q4_g32_f16(&ids, &[1, 2], 0, 2, head_dim, &mults, &h_vocab, &h_off);
+        assert_eq!(b_m, b_d2);
 
         let _ = std::fs::remove_file(&tmp);
     }

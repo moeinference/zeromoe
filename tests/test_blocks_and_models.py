@@ -655,3 +655,45 @@ def test_rss_engine_lossless_parity_and_lut_extract(tmp_path: Path) -> None:
     eng = ResidentSubnetSpecEngine(model, draft_k=3, draft_mode="drop")
     res = eng.generate(prompt, max_new_tokens=10)
     assert res.output_tokens == ref_out
+
+
+def test_ple_direct_nocache_clock_cache_and_nvme_dma_throttling(tmp_path: Path) -> None:
+    from zeromoe._rs import PyAlignedArena, PyDirectArenaPrefetcher, PyPleMmapTable
+
+    ple_path = tmp_path / "ple_test.bin"
+    row_bytes = 40  # head_dim=64: 32B q4 + 4B scale + 4B bias
+    num_rows = 1024
+    rng = np.random.default_rng(19)
+    raw_rows = bytearray()
+    for _ in range(num_rows):
+        q = rng.integers(0, 256, size=32, dtype=np.uint8).tobytes()
+        sc = np.array([0.25, 0.50], dtype=np.float16).tobytes()
+        zr = np.array([-0.5, 0.125], dtype=np.float16).tobytes()
+        raw_rows.extend(q + sc + zr)
+    ple_path.write_bytes(bytes(raw_rows))
+
+    t_mmap = PyPleMmapTable(str(ple_path), row_bytes, direct_threshold_bytes=1 << 30)
+    t_direct = PyPleMmapTable(str(ple_path), row_bytes, direct_threshold_bytes=1024, cache_budget_bytes=8192)
+    assert t_mmap.is_direct_cached() is False
+    assert t_direct.is_direct_cached() is True
+    assert 0 < t_direct.cache_capacity_bytes() <= 32768
+
+    ids = [1, 7, 13, 29, 7, 13]
+    mults = [1315423911, 2654435761, 97531]
+    h_vocab = [256, 256, 256, 256]
+    h_off = [0, 256, 512, 768]
+    b_m, hist_m = t_mmap.gather_qwen38_q4_g32_f16(ids, [2, 3], 0, 2, 64, mults, h_vocab, h_off)
+    b_d, hist_d = t_direct.gather_qwen38_q4_g32_f16(ids, [2, 3], 0, 2, 64, mults, h_vocab, h_off)
+    assert hist_m == hist_d
+    assert b_m == b_d
+
+    # Verify DMA pacing (`max_inflight_pread_bytes`) chunks multi-expert background pread cleanly
+    slab_bin = tmp_path / "dma_pace.bin"
+    rec_b = 4096
+    slab_bin.write_bytes(b"".join(bytes([i * 17 & 0xFF]) * rec_b for i in range(16)))
+    dpf = PyDirectArenaPrefetcher(str(slab_bin), 2, 8, rec_b, nocache=True)
+    dpf.set_max_inflight_pread_bytes(8192)  # 2 experts per wave
+    assert dpf.max_inflight_pread_bytes() == 8192
+    arena = PyAlignedArena(6, rec_b)
+    dpf.submit(arena, [(0, 1, 0), (0, 3, 1), (1, 2, 2), (1, 5, 3), (1, 7, 4)])
+    assert dpf.wait() == 5 * rec_b
