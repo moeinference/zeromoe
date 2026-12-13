@@ -445,3 +445,79 @@ def test_zmoe_draft_v2_full_vocab_chunked_loss_per_tap_norm_and_jsonl_stream(tmp
     st = MixedCorpusTokenStream(tok, seq_len=16, corpus_jsonl=jpath)
     chunk = st.next_sequence()
     assert len(chunk) == 16
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required for Soft-MTP STE gradient test")
+def test_soft_mtp_ste_propagates_nonzero_grad_across_draft_positions(tmp_path: Path) -> None:
+    import torch
+
+    from zeromoe.speculate.zmoe_draft import ZeroMoEDraftTorchModel
+    from zeromoe.train.train_zeromoe_draft import (
+        build_soft_mtp_ste_embeddings,
+        collect_teacher_batch,
+        compute_zeromoe_draft_v2_step_loss,
+        materialize_full_lm_head,
+    )
+
+    torch.manual_seed(11)
+    slab_dir = tmp_path / "ste_qwen4.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+
+    teacher = HybridMoEModel.from_zmoe(slab_dir, memory_budget_gb=4.0, backend="torch", device="cpu")
+    cfg = ZeroMoEDraftConfig.for_target_model(
+        teacher,
+        block_size=4,
+        n_taps=min(2, len(teacher.blocks)),
+        d_model=32,
+        d_ff=64,
+        n_layers=1,
+        n_q_heads=4,
+        n_kv_heads=2,
+        weaver_dim=32,
+        weaver_ff=64,
+        weaver_layers=1,
+        weaver_heads=4,
+        router_rank=16,
+        top_c=8,
+        max_ctx=32,
+        fr_vocab_size=0,
+        per_tap_norm=True,
+    )
+    draft = ZeroMoEDraftTorchModel(cfg)
+    full_ids = list(range(teacher.vocab_size))
+    draft._train_sub_emb_table = teacher.lookup_token_embeddings(full_ids).detach()
+    lm_wt = materialize_full_lm_head(teacher, dtype=torch.float32, device=torch.device("cpu"))
+
+    # 1. Direct verification: e_ste equals discrete top-1 embedding in forward, but carries non-zero grad to z_k!
+    z_k = torch.randn((2, 3, cfg.target_emb_dim), requires_grad=True)
+    top_ids = torch.randint(0, teacher.vocab_size, (2, 3, 8))
+    e_ste = build_soft_mtp_ste_embeddings(z_k, top_ids, lm_wt, draft._train_sub_emb_table)
+    e_hard = draft._train_sub_emb_table[top_ids[..., 0]]
+    assert torch.allclose(e_ste.detach(), e_hard, atol=1e-6)
+    # Loss ONLY depends on step k=1 receiving step k=0's e_ste embedding:
+    future_loss = (e_ste[:, 0, :] * 1.5).pow(2).sum()
+    future_loss.backward()
+    assert z_k.grad is not None
+    assert float(z_k.grad[:, 0, :].abs().sum().item()) > 1e-6
+    assert float(z_k.grad[:, 1:, :].abs().sum().item()) == 0.0
+
+    # 2. Full v2 joint step loss runs cleanly with `use_soft_mtp_ste=True` and updates Weaver + Trunk
+    seqs = [[int((5 * i + 3) % teacher.vocab_size) for i in range(16)]]
+    tapped, embs, norm_h, r_topk = collect_teacher_batch(teacher, seqs, cfg.target_layer_ids)
+    anc = torch.tensor([[2, 6]], dtype=torch.int64)
+    loss, metrics = compute_zeromoe_draft_v2_step_loss(
+        draft,
+        tapped_ctx=tapped,
+        seq_token_embs=embs,
+        teacher_normed_h=norm_h,
+        router_topk=r_topk,
+        full_lm_head_wt=lm_wt,
+        anchor_Indices=anc,
+        stage="joint",
+        sched_sample_prob=1.0,
+        use_soft_mtp_ste=True,
+    )
+    loss.backward()
+    assert metrics.total_loss > 0.0
+    assert draft.out_proj.weight.grad is not None
+    assert float(draft.out_proj.weight.grad.abs().sum().item()) > 0.0

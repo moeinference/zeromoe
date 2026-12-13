@@ -386,6 +386,31 @@ def compute_zeromoe_draft_step_loss(
     return total_loss, metrics
 
 
+def build_soft_mtp_ste_embeddings(
+    z_vocab: torch.Tensor,
+    top_ids: torch.Tensor,
+    full_lm_head_wt: torch.Tensor,
+    emb_table: torch.Tensor,
+    *,
+    inv_temp: float = 2.0,
+) -> torch.Tensor:
+    """Straight-through `Soft-MTP` top-`M` soft embedding (`arXiv:2610.38331`):
+
+    `e_ste = e_hard + (e_soft_topm - e_soft_topm.detach())`
+    Matches discrete greedy `e_hard` identically in forward while propagating step `k+1` gradients
+    back into step `k` `z_vocab` without materializing `248k`-vocabulary logits.
+    """
+    m_ste = min(64, int(top_ids.shape[-1]))
+    sub_ids = top_ids[..., :m_ste]
+    w_sub = full_lm_head_wt.t()[sub_ids].to(torch.float32)  # [..., M_ste, H_emb]
+    e_sub = emb_table[sub_ids]  # [..., M_ste, H_emb]
+    lg_sub = torch.einsum("...h,...mh->...m", z_vocab.to(torch.float32), w_sub) * float(inv_temp)
+    p_soft = F.softmax(lg_sub, dim=-1).to(e_sub.dtype)
+    e_soft = torch.einsum("...m,...md->...d", p_soft, e_sub)
+    e_hard = e_sub[..., 0, :].detach()
+    return e_hard + (e_soft - e_soft.detach())
+
+
 def compute_zeromoe_draft_v2_step_loss(
     draft_model: ZeroMoEDraftTorchModel,
     *,
@@ -404,6 +429,7 @@ def compute_zeromoe_draft_v2_step_loss(
     weaver_weight: float = 0.70,
     router_weight: float = 0.40,
     sched_sample_prob: float = 0.25,
+    use_soft_mtp_ste: bool = True,
 ) -> tuple[torch.Tensor, DraftLossMetrics]:
     """Full-vocabulary (`248k`) chunked distillation loss (`<1 GiB` peak logits HBM) with 2-stage trunk/joint support.
 
@@ -544,7 +570,17 @@ def compute_zeromoe_draft_v2_step_loss(
     cand_embs = draft_model._train_sub_emb_table.to(param_dtype)[sub_c]
     gt_prev_embs = seq_token_embs[b_3d, logit_pos]
     if sched_sample_prob > 0.0 and k_draft > 1:
-        pred_curr_embs = cand_embs[:, :, :-1, 0, :].detach()
+        if use_soft_mtp_ste:
+            ste_all = build_soft_mtp_ste_embeddings(
+                z_vocab[:, :, :-1, :],
+                sub_c[:, :, :-1, :],
+                full_lm_head_wt,
+                draft_model._train_sub_emb_table.to(param_dtype),
+                inv_temp=inv_t,
+            )
+            pred_curr_embs = ste_all
+        else:
+            pred_curr_embs = cand_embs[:, :, :-1, 0, :].detach()
         ss_mask = torch.rand((bsz, n_anc, k_draft - 1, 1), device=device) < sched_sample_prob
         mixed_tail = torch.where(ss_mask, pred_curr_embs, gt_prev_embs[:, :, 1:, :])
         prev_embs = torch.cat([gt_prev_embs[:, :, :1, :], mixed_tail], dim=2)
