@@ -115,9 +115,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--tree-mode",
-        choices=["expert", "prob", "off"],
+        choices=["expert", "kflash", "prob", "off"],
         default="expert",
-        help="Speculative tree verification mode: expert (tier-aware tree) | prob (prob-only tree) | off (linear)",
+        help=(
+            "Speculative tree verification mode: expert (tier-aware / auto-KFlash for DFlash2) | "
+            "kflash (GPU KFlash x ExpertTree) | prob (prob-only) | off (linear)"
+        ),
     )
     p.add_argument(
         "--rss-skip-ratio",

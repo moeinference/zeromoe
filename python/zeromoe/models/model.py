@@ -680,6 +680,23 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self._dflash_observer.import_state(df_st)
         self._mtp_pending_hidden = (pend if self.backend == "mlx" else pend.clone()) if pend is not None else None
 
+    def lookup_token_embeddings_from_dev(self, ids_dev: Any) -> Any:
+        """Pure GPU/device embedding lookup `[M, H]` from a device int tensor (0 CPU syncs)."""
+        idx = ids_dev.to(dtype=torch.int64)
+        if self._embed_q4 is not None:
+            eq, es, eb = self._embed_q4
+            rq = eq.index_select(0, idx)
+            rs = es.index_select(0, idx).to(torch.float32)
+            rb = eb.index_select(0, idx).to(torch.float32)
+            qu = ((rq.unsqueeze(-1) >> self._embed_shifts_th) & 0xF).reshape(
+                int(idx.shape[0]), self.hidden_dim // 64, 64
+            )
+            w = rb.unsqueeze(-1) + rs.unsqueeze(-1) * qu.to(torch.float32)
+            return w.reshape(int(idx.shape[0]), self.hidden_dim).to(self._torch_dtype)
+        if self._embed_on_cpu:
+            return self.embed_w.index_select(0, idx.to("cpu")).to(self.device)
+        return self.embed_w.index_select(0, idx)
+
     def lookup_token_embeddings(self, ids_list: list[int]) -> Any:
         """Pure embedding lookup `[M, H]` without mutating `_token_history` (used by target trunk & NativeMTP)."""
         if self.backend == "mlx":
@@ -802,6 +819,9 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             return cg_res
         if self._cold_cache_enabled:
             self.poll_ready_cold_promotions()
+        if not ids_list and tree_plan is not None and hasattr(tree_plan, "materialize_from_device"):
+            tree_plan.materialize_from_device()
+            ids_list = [int(t) for t in tree_plan.tokens]
 
         h_emb = self.embed_tokens(ids_list)
         s_len = len(ids_list)

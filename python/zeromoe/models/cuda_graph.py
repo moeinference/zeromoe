@@ -542,7 +542,8 @@ class CUDAGraphDecodeMixin:
         *,
         greedy_only: bool = False,
     ) -> tuple[Any, Any] | None:
-        m_tok = len(ids_list)
+        tokens_dev = getattr(tree_plan, "tokens_dev", None) if tree_plan is not None else None
+        m_tok = int(tokens_dev.shape[0]) if (not ids_list and tokens_dev is not None) else len(ids_list)
         cur_seq = self.seq_len()  # type: ignore[attr-defined]
         qsa_b = int(getattr(self, "_cg_qsa_budget", 0) or 0)
         eff_max_seq = self._cg_max_seq_len
@@ -598,48 +599,84 @@ class CUDAGraphDecodeMixin:
         g, in_h, out_logits, out_hidden = entry
         tree_bufs = getattr(self, "_cg_tree_bufs", {}).get(key)
         if tree_bufs is not None:
-            if tree_plan is not None:
-                p_list = list(tree_plan.parent_idx)
-                d_list = list(tree_plan.depth)
-                a_list = list(tree_plan.anc_mask)
-                c_list = [list(r) for r in tree_plan.conv_src]
-                while len(p_list) < m_bucket:
-                    ni = len(p_list)
-                    p_list.append(0)
-                    d_list.append(1)
-                    a_list.append(1 | (1 << ni))
-                    c_list.append([-2, -1, 0, ni])
+            packed_src = getattr(tree_plan, "packed_tree_dev", None) if tree_plan is not None else None
+            if packed_src is not None and int(packed_src.numel()) == 7 * m_bucket:
+                tree_bufs["packed_dev"].copy_(packed_src)
+                tree_bufs["last_key"] = ("dev", id(tree_plan))
+            elif packed_src is not None and int(packed_src.numel()) == 7 * m_tok and m_tok < m_bucket:
+                dst_p = tree_bufs["packed_dev"]
+                dst_p[0:m_tok].copy_(packed_src[0:m_tok])
+                dst_p[m_bucket : m_bucket + m_tok].copy_(packed_src[m_tok : 2 * m_tok])
+                dst_p[2 * m_bucket : 2 * m_bucket + m_tok].copy_(packed_src[2 * m_tok : 3 * m_tok])
+                dst_conv = dst_p[3 * m_bucket : 7 * m_bucket].view(m_bucket, 4)
+                dst_conv[:m_tok].copy_(packed_src[3 * m_tok : 7 * m_tok].view(m_tok, 4))
+                for ni in range(m_tok, m_bucket):
+                    dst_p[ni] = 0
+                    dst_p[m_bucket + ni] = 1
+                    dst_p[2 * m_bucket + ni] = 1 | (1 << ni)
+                    dst_conv[ni, 0] = -2
+                    dst_conv[ni, 1] = -1
+                    dst_conv[ni, 2] = 0
+                    dst_conv[ni, 3] = ni
+                tree_bufs["last_key"] = ("dev", id(tree_plan))
             else:
-                p_list = [-1] + list(range(m_bucket - 1))
-                d_list = list(range(m_bucket))
-                a_list = [(1 << (i + 1)) - 1 for i in range(m_bucket)]
-                c_list = [[i - 3 + k for k in range(4)] for i in range(m_bucket)]
-            topo_sig = tuple(p_list)
-            if tree_bufs.get("last_key") != topo_sig:
-                cpu_buf = tree_bufs["pinned_cpu"]
-                flat = p_list + d_list + a_list + [v for row in c_list for v in row]
-                cpu_buf.copy_(torch.tensor(flat, dtype=torch.int32))
-                tree_bufs["packed_dev"].copy_(cpu_buf, non_blocking=True)
-                tree_bufs["last_key"] = topo_sig
-        run_ids = ids_list if m_bucket == m_tok else (ids_list + [ids_list[-1]] * (m_bucket - m_tok))
+                if tree_plan is not None:
+                    if hasattr(tree_plan, "materialize_from_device"):
+                        tree_plan.materialize_from_device()
+                    p_list = list(tree_plan.parent_idx)
+                    d_list = list(tree_plan.depth)
+                    a_list = list(tree_plan.anc_mask)
+                    c_list = [list(r) for r in tree_plan.conv_src]
+                    while len(p_list) < m_bucket:
+                        ni = len(p_list)
+                        p_list.append(0)
+                        d_list.append(1)
+                        a_list.append(1 | (1 << ni))
+                        c_list.append([-2, -1, 0, ni])
+                else:
+                    p_list = [-1] + list(range(m_bucket - 1))
+                    d_list = list(range(m_bucket))
+                    a_list = [(1 << (i + 1)) - 1 for i in range(m_bucket)]
+                    c_list = [[i - 3 + k for k in range(4)] for i in range(m_bucket)]
+                topo_sig = tuple(p_list)
+                if tree_bufs.get("last_key") != topo_sig:
+                    cpu_buf = tree_bufs["pinned_cpu"]
+                    flat = p_list + d_list + a_list + [v for row in c_list for v in row]
+                    cpu_buf.copy_(torch.tensor(flat, dtype=torch.int32))
+                    tree_bufs["packed_dev"].copy_(cpu_buf, non_blocking=True)
+                    tree_bufs["last_key"] = topo_sig
+
         ple_pair = getattr(self, "_cg_ple_bufs", {}).get(key)
-        if ple_pair is not None and self.q38_ple_layer is not None:
-            in_ple_emb, pinned_ple_cpu = ple_pair
-            ple_np = self.q38_ple_layer.gather_embeddings_cpu(run_ids, tree_plan=tree_plan)
-            pinned_ple_cpu.copy_(torch.from_numpy(ple_np).to(dtype=pinned_ple_cpu.dtype))
-            in_ple_emb.copy_(pinned_ple_cpu, non_blocking=True)
-        engram_pair = getattr(self, "_cg_engram_bufs", {}).get(key)
-        if engram_pair is not None and self.ple_layer is not None:
-            in_engram_feat, pinned_engram_cpu = engram_pair
-            ctx_before = list(self._token_history[-2:])  # type: ignore[attr-defined]
-            self._token_history.extend(run_ids)  # type: ignore[attr-defined]
-            engram_np = self.ple_layer.gather_features_cpu(ctx_before, run_ids, tree_plan=tree_plan)
-            pinned_engram_cpu.copy_(torch.from_numpy(engram_np).to(dtype=pinned_engram_cpu.dtype))
-            in_engram_feat.copy_(pinned_engram_cpu, non_blocking=True)
-            h_in = self.lookup_token_embeddings(run_ids)  # type: ignore[attr-defined]
+        use_dev_emb = tokens_dev is not None and self.ple_layer is None and self.q38_ple_layer is None
+        if use_dev_emb:
+            if int(tokens_dev.shape[0]) == m_bucket:
+                run_dev = tokens_dev
+            else:
+                run_dev = torch.cat([tokens_dev, tokens_dev[-1:].expand(m_bucket - m_tok)], dim=0)
+            h_in = self.lookup_token_embeddings_from_dev(run_dev)  # type: ignore[attr-defined]
+            in_h.copy_(h_in)
         else:
-            h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
-        in_h.copy_(h_in)
+            if not ids_list and tree_plan is not None and hasattr(tree_plan, "materialize_from_device"):
+                tree_plan.materialize_from_device()
+                ids_list = list(tree_plan.tokens)
+            run_ids = ids_list if m_bucket == m_tok else (ids_list + [ids_list[-1]] * (m_bucket - m_tok))
+            if ple_pair is not None and self.q38_ple_layer is not None:
+                in_ple_emb, pinned_ple_cpu = ple_pair
+                ple_np = self.q38_ple_layer.gather_embeddings_cpu(run_ids, tree_plan=tree_plan)
+                pinned_ple_cpu.copy_(torch.from_numpy(ple_np).to(dtype=pinned_ple_cpu.dtype))
+                in_ple_emb.copy_(pinned_ple_cpu, non_blocking=True)
+            engram_pair = getattr(self, "_cg_engram_bufs", {}).get(key)
+            if engram_pair is not None and self.ple_layer is not None:
+                in_engram_feat, pinned_engram_cpu = engram_pair
+                ctx_before = list(self._token_history[-2:])  # type: ignore[attr-defined]
+                self._token_history.extend(run_ids)  # type: ignore[attr-defined]
+                engram_np = self.ple_layer.gather_features_cpu(ctx_before, run_ids, tree_plan=tree_plan)
+                pinned_engram_cpu.copy_(torch.from_numpy(engram_np).to(dtype=pinned_engram_cpu.dtype))
+                in_engram_feat.copy_(pinned_engram_cpu, non_blocking=True)
+                h_in = self.lookup_token_embeddings(run_ids)  # type: ignore[attr-defined]
+            else:
+                h_in = self.embed_tokens(run_ids)  # type: ignore[attr-defined]
+            in_h.copy_(h_in)
         g.replay()
         if greedy_only and len(key) == 4 and key[3] == "q1" and getattr(self, "q1_shadow_lm_head", None) is not None:
             self.q1_shadow_lm_head.calls += 1  # type: ignore[attr-defined]

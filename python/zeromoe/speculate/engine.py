@@ -28,6 +28,7 @@ from zeromoe.speculate.elb_prefetch import ExpertLookaheadBuffer
 from zeromoe.speculate.expert_tree import (
     AllLayerSketchOracle,
     ExpertTreeBuilder,
+    KFlashExpertTreeBuilder,
     Layer0ExpertOracle,
     SpecTreePlan,
     default_tier_costs,
@@ -244,11 +245,15 @@ class MoESpecEngine:
             self.mtp_runner = NativeMTPRunner(model, gate=eff_gate)
         self.tree_mode: str = str(tree_mode).strip().lower()
         self.sketch_oracle: AllLayerSketchOracle | None = None
-        self.tree_builder: ExpertTreeBuilder | None = None
+        self.tree_builder: ExpertTreeBuilder | KFlashExpertTreeBuilder | None = None
+        self.kflash_builder: KFlashExpertTreeBuilder | None = None
+        self.gpu_kflash_builder: Any = None
         if self.zmoe_draft_runner is not None:
             t_costs = default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm)
             self.sketch_oracle = AllLayerSketchOracle(model, self.zmoe_draft_runner, tier_costs=t_costs)
-        if self.tree_mode in ("expert", "prob") and self.max_draft_tokens > 0:
+        is_dflash2_active = isinstance(self.dflash_runner, DFlashRunner) and self.dflash_runner.cfg.is_dflash2
+        use_kflash = (self.tree_mode == "kflash") or (self.tree_mode == "expert" and is_dflash2_active)
+        if (use_kflash or self.tree_mode in ("expert", "prob")) and self.max_draft_tokens > 0:
             oracle: Any = (
                 self.sketch_oracle
                 if self.sketch_oracle is not None
@@ -257,7 +262,39 @@ class MoESpecEngine:
                     tier_costs=default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm),
                 )
             )
-            self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
+            if use_kflash:
+                kf_pen = (
+                    0.30
+                    if self.survival_policy.regime == "nvme_ssd"
+                    else (0.18 if self.survival_policy.regime == "pcie_uva" else 0.04)
+                )
+                max_m_kf = max(4, self.max_draft_tokens + 1)
+                self.kflash_builder = KFlashExpertTreeBuilder(
+                    oracle=oracle,
+                    max_m=max_m_kf,
+                    cold_miss_penalty=kf_pen,
+                    lockout_cycles=32,
+                    update_interval=16,
+                )
+                if (
+                    HAS_TORCH
+                    and model.backend == "torch"
+                    and str(getattr(model, "device", "")).startswith("cuda")
+                    and torch.cuda.is_available()
+                ):
+                    from zeromoe.kernels.cuda_kflash_tree import GpuKFlashExpertTreeBuilder
+
+                    self.gpu_kflash_builder = GpuKFlashExpertTreeBuilder(
+                        max_m=max_m_kf,
+                        cold_miss_penalty=kf_pen,
+                        lockout_cycles=32,
+                        update_interval=16,
+                        device=model.device,
+                    )
+                    self.kflash_builder.gpu_builder = self.gpu_kflash_builder
+                self.tree_builder = self.kflash_builder
+            else:
+                self.tree_builder = ExpertTreeBuilder(oracle=oracle, expert_aware=(self.tree_mode == "expert"))
         self.rss_draft_mode: str = rss_draft_mode
         self.force_rss_only: bool = bool(force_rss_only)
         self.enable_ssd_prefetch: bool = bool(enable_ssd_prefetch)
@@ -650,27 +687,64 @@ class MoESpecEngine:
                         else None
                     )
                     if self.tree_builder is not None and temperature <= 1e-6:
-                        if pending_df_caps is not None:
-                            p_caps, p_nv, p_path = pending_df_caps
-                            pending_df_caps = None
-                            df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
-                                p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=4, path_indices=p_path
+                        df_top_b = (
+                            max(4, min(16, self.dflash_runner.cfg.selector_top_k or 16))
+                            if (
+                                self.kflash_builder is not None
+                                and isinstance(self.dflash_runner, DFlashRunner)
+                                and self.dflash_runner.cfg.is_dflash2
+                            )
+                            else 4
+                        )
+                        if (
+                            self.gpu_kflash_builder is not None
+                            and self.kflash_builder is not None
+                            and self.tree_builder is self.kflash_builder
+                            and isinstance(self.dflash_runner, DFlashRunner)
+                            and self.model.backend == "torch"
+                            and getattr(self.model, "_cg_enabled", False)
+                        ):
+                            if pending_df_caps is not None:
+                                p_caps, p_nv, p_path = pending_df_caps
+                                pending_df_caps = None
+                                df_ids_dev, df_probs_dev = self.dflash_runner.step_and_draft_topk_gpu(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
+                                )
+                            else:
+                                df_ids_dev, df_probs_dev = self.dflash_runner.draft_block_topk_gpu(
+                                    cur_tok, max_k=df_cap_k, top_b=df_top_b
+                                )
+                            active_tree = self.kflash_builder.build_optimal_for_buckets_gpu(
+                                cur_tok,
+                                df_ids_dev,
+                                df_probs_dev,
+                                eco_gate=self.eco_gate,
+                                max_k=df_cap_k,
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
                             )
                         else:
-                            df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
-                                cur_tok, max_k=df_cap_k, top_b=4
+                            if pending_df_caps is not None:
+                                p_caps, p_nv, p_path = pending_df_caps
+                                pending_df_caps = None
+                                df_toks_2d, df_probs_2d = self.dflash_runner.step_and_draft_topk(
+                                    p_caps, p_nv, cur_tok, max_k=df_cap_k, top_b=df_top_b, path_indices=p_path
+                                )
+                            else:
+                                df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
+                                    cur_tok, max_k=df_cap_k, top_b=df_top_b
+                                )
+                            if df_toks_2d:
+                                self._prefetch_ple_draft_async(df_toks_2d, cur_tok=cur_tok)
+                            active_tree = self.tree_builder.build_optimal_for_buckets(
+                                cur_tok,
+                                df_toks_2d,
+                                df_probs_2d,
+                                eco_gate=self.eco_gate,
+                                max_k=df_cap_k,
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
                             )
-                        if df_toks_2d:
-                            self._prefetch_ple_draft_async(df_toks_2d, cur_tok=cur_tok)
-                        active_tree = self.tree_builder.build_optimal_for_buckets(
-                            cur_tok,
-                            df_toks_2d,
-                            df_probs_2d,
-                            eco_gate=self.eco_gate,
-                            max_k=df_cap_k,
-                            allowed_m_buckets=cg_buckets,
-                            prob_gamma=df_gamma,
-                        )
                         if active_tree is not None:
                             draft_src = "mtp"
                             mtp_drafted += max(0, active_tree.num_nodes - 1)
@@ -821,6 +895,7 @@ class MoESpecEngine:
                     self.model.has_selective_cold_cache
                     or (bool(early_cold) and (not self.model.is_mode_a) and self.enable_ssd_prefetch)
                 ):
+                    active_tree.materialize_from_device()
                     self.elb.arm_belady_pins_and_prefetch(
                         active_tree.tokens[1:],
                         extra_hints=early_cold,
@@ -856,6 +931,8 @@ class MoESpecEngine:
                         self.elb.release_belady_pins()
                 if self.model.has_selective_cold_cache and draft_src != "rss":
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
+                    if self.kflash_builder is not None:
+                        self.kflash_builder.invalidate_resident_cache()
                 if self.margin_gate_tau > 0.0:
                     acc_path, raw_emitted, needs_exact_m1 = verify_tree_greedy_with_margin(
                         active_tree,
@@ -892,6 +969,8 @@ class MoESpecEngine:
                         n_emit = len(emitted_tree)
                         commit_path = acc_path[:n_emit]
                         if commit_path:
+                            if getattr(self.model, "_spec_verify_tokens", None) == [] and active_tree.tokens:
+                                self.model._spec_verify_tokens = list(active_tree.tokens)
                             self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
                             if (
                                 self.rebalance_interval > 0
@@ -901,6 +980,8 @@ class MoESpecEngine:
                                 > 0
                             ):
                                 self._res_masks = None
+                                if self.kflash_builder is not None:
+                                    self.kflash_builder.invalidate_resident_cache()
                             if self.dflash_runner is not None:
                                 caps_now = self.model._dflash_captured_layers
                                 if commit_path != list(range(len(commit_path))):
@@ -950,6 +1031,8 @@ class MoESpecEngine:
                         for nd in commit_path[1:]
                     ):
                         tree_rescues += 1
+                    if getattr(self.model, "_spec_verify_tokens", None) == [] and active_tree.tokens:
+                        self.model._spec_verify_tokens = list(active_tree.tokens)
                     self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
                     if (
                         self.rebalance_interval > 0
@@ -959,6 +1042,42 @@ class MoESpecEngine:
                         > 0
                     ):
                         self._res_masks = None
+                        if self.kflash_builder is not None:
+                            self.kflash_builder.invalidate_resident_cache()
+                    if (
+                        self.kflash_builder is not None
+                        and draft_src == "mtp"
+                        and active_tree is self.kflash_builder._last_built_plan
+                        and active_tree.num_nodes >= 2
+                    ):
+                        acc_set = set(commit_path)
+                        d_logits = self.kflash_builder._last_node_depth_logits
+                        obs_kf: list[tuple[int, float, int]] = []
+                        if d_logits:
+                            for nd_i in range(1, min(active_tree.num_nodes, len(d_logits))):
+                                if active_tree.parent_idx[nd_i] in acc_set:
+                                    d_obs, l_obs = d_logits[nd_i]
+                                    obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
+                        elif (
+                            self.kflash_builder._last_gpu_ids_dev is not None
+                            and self.kflash_builder._last_gpu_logits_dev is not None
+                        ):
+                            g_ids = self.kflash_builder._last_gpu_ids_dev.detach().cpu().tolist()
+                            g_lgs = self.kflash_builder._last_gpu_logits_dev.detach().cpu().tolist()
+                            tok_lut = [
+                                {int(tid): float(lg) for tid, lg in zip(r_id, r_lg, strict=True)}
+                                for r_id, r_lg in zip(g_ids, g_lgs, strict=True)
+                            ]
+                            for nd_i in range(1, active_tree.num_nodes):
+                                if active_tree.parent_idx[nd_i] in acc_set:
+                                    d_obs = max(0, active_tree.depth[nd_i] - 1)
+                                    l_obs = (
+                                        tok_lut[d_obs].get(active_tree.tokens[nd_i], 0.0)
+                                        if d_obs < len(tok_lut)
+                                        else 0.0
+                                    )
+                                    obs_kf.append((d_obs, l_obs, 1 if nd_i in acc_set else 0))
+                        self.kflash_builder.record_cycle(obs_kf, selected_m=active_tree.num_nodes)
                     if self.dflash_runner is not None:
                         pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
                     if draft_src == "sa":
@@ -988,11 +1107,15 @@ class MoESpecEngine:
                 pending_df_caps = (self.model._dflash_captured_layers, 1, None)
             if self.model.has_selective_cold_cache:
                 self.model.maybe_warm_selective_cold_cache(verify_steps)
+                if self.kflash_builder is not None:
+                    self.kflash_builder.invalidate_resident_cache()
             if (
                 self.rebalance_interval > 0
                 and self.model.maybe_rebalance_hot_experts_inplace(verify_steps, interval=self.rebalance_interval) > 0
             ):
                 self._res_masks = None
+                if self.kflash_builder is not None:
+                    self.kflash_builder.invalidate_resident_cache()
             next_tok = self._select_token(
                 logits_1[0],
                 temperature=temperature,
