@@ -88,6 +88,7 @@ class TieredExpertPool:
         self.nucleus_p = float(nucleus_p)
         self.min_ssd_weight = float(min_ssd_weight)
         self.nocache_ssd = bool(nocache_ssd)
+        self.use_entropy_budgets = bool(use_entropy_budgets)
         self.max_ssd_per_step_1tok = 1
         self.max_ssd_per_step_spec = 2
         self.top_lo_k: int | None = None

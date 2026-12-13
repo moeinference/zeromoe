@@ -44,6 +44,75 @@ if HAS_MLX:
 if HAS_TORCH:
     import torch
 
+MIN_AUTO_MIXMOE_EXPERTS = 128
+MIN_AUTO_MIXMOE_4B_BYTES = 2 * (1024**3)
+MIN_ENTROPY_CALIBRATION_TOKENS = 32768
+
+
+def _estimate_free_expert_hbm_bytes(
+    hw: Any,
+    *,
+    dense_trunk_bytes: int,
+    kv_reserve_gb: float,
+    memory_budget_gb: float | None = None,
+    vram_budget_gb: float | None = None,
+    reclaimable_bytes: int | None = None,
+    min_warm_expert_bytes: int = 0,
+) -> int:
+    """Estimate device HBM / unified RAM bytes available for MoE expert slabs after dense trunk and KV reserve."""
+    kv_bytes = int(kv_reserve_gb * (1024**3))
+    if vram_budget_gb is not None and not hw.is_unified_memory:
+        vram_cap = min(int(hw.vram_bytes * 0.90), int(vram_budget_gb * (1024**3)))
+    elif memory_budget_gb is not None:
+        tot_b = int(memory_budget_gb * (1024**3))
+        vram_cap = tot_b if hw.is_unified_memory else min(int(hw.vram_bytes * 0.90), tot_b)
+    elif hw.is_unified_memory:
+        vram_cap = min(int(hw.vram_bytes), int(hw.host_ram_bytes * 0.82))
+        if min_warm_expert_bytes > 0 and (dense_trunk_bytes + kv_bytes + min_warm_expert_bytes) > vram_cap:
+            reclaim = reclaimable_bytes if reclaimable_bytes is not None else _detect_darwin_reclaimable_bytes()
+            if reclaim is not None:
+                safe_cap = max(dense_trunk_bytes + kv_bytes + int(1.0 * 1024**3), reclaim - int(1.0 * 1024**3))
+                vram_cap = min(vram_cap, safe_cap)
+    else:
+        vram_cap = int(hw.vram_bytes * 0.90)
+    return max(0, int(vram_cap) - int(dense_trunk_bytes) - kv_bytes)
+
+
+def resolve_effective_mix_hbm_ratio(
+    manifest: ZMoeManifest,
+    profile: str | None,
+    requested_ratio: float | None,
+    free_hbm_bytes: int,
+) -> float | None:
+    """Resolve effective HBM Hot-4bit ratio (`MixMoE 25/75` vs `<128E` full-4bit quality guard)."""
+    if requested_ratio is not None:
+        return float(requested_ratio)
+    eff_prof = normalize_checkpoint_profile(profile or "M", hi_only=manifest.hi_only)
+    if manifest.hi_only or eff_prof in ("N", "S"):
+        return None
+    if eff_prof == "L":
+        return 1.0
+    full_4b_bytes = int(manifest.num_layers) * int(manifest.num_experts) * int(manifest.layout["hot_4bit_expert_bytes"])
+    safe_hbm_bytes = int(max(0, int(free_hbm_bytes)) * 0.85)
+    if int(manifest.num_experts) < MIN_AUTO_MIXMOE_EXPERTS:
+        return 1.0 if full_4b_bytes <= safe_hbm_bytes else 0.25
+    if full_4b_bytes >= MIN_AUTO_MIXMOE_4B_BYTES or full_4b_bytes > safe_hbm_bytes:
+        return 0.25
+    return 1.0
+
+
+def resolve_use_entropy_budgets(
+    manifest: ZMoeManifest,
+    explicit_flag: bool | None,
+    cold_ssd: bool = False,
+) -> bool:
+    """Enable `MoE-CORE` non-uniform entropy budgets only when explicitly requested or calibrated (`>=32K` tok)."""
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    if cold_ssd:
+        return False
+    return int(getattr(manifest, "entropy_calibration_tokens", 0) or 0) >= MIN_ENTROPY_CALIBRATION_TOKENS
+
 
 def load_hybrid_moe_from_zmoe(
     cls: type[HybridMoEModel],
@@ -59,12 +128,13 @@ def load_hybrid_moe_from_zmoe(
     device: Any = None,
     use_cuda_uva_for_warm: bool = False,
     mix_hbm_hot_ratio: float | None = None,
+    use_entropy_budgets: bool | None = None,
 ) -> HybridMoEModel:
     """Load dense trunk, plan 3-tier allocation (`L`/`M`/`S` profile), and construct `HybridMoEModel`."""
     sdir = Path(slab_dir)
     manifest = ZMoeManifest.load(sdir)
-    # Default runtime profile is `M` (`MixMoE 25/75`) even when the on-disk `.zmoe` manifest stores full `2+2` planes
-    # (`manifest.profile == "L"`), unless the caller explicitly requested `profile="L"` or `policy="strict-int4"`.
+    # Default runtime profile is `M` (`MixMoE 25/75` on >=128E fine-grained MoEs; full 4-bit on <128E MoEs that fit),
+    # unless the caller explicitly requested `profile="L" | "N" | "S"` or an explicit `policy`.
     eff_prof = normalize_checkpoint_profile(profile or "M", hi_only=manifest.hi_only)
     eff_policy = (
         profile_to_runtime_policy(profile, fallback_manifest_profile=manifest.profile)
@@ -105,22 +175,21 @@ def load_hybrid_moe_from_zmoe(
     )
     default_kv_gb = 0.35 if is_hybrid_recurrent else 1.25
     kv_res = default_kv_gb if memory_budget_gb is None else min(default_kv_gb, max(0.0, memory_budget_gb * 0.08))
-    # Profile M (`Mixed 4/2-bit Zipf`, default `zmoe run`): activate MixMoE 25/75 (`25% Hot-4b + 75% Cold-2b`, 2.50 b/w)
-    # automatically whenever full 4-bit weights exceed 2 GiB and no explicit budget/ratio override was supplied, so
-    # `Profile M` never silently degrades into full 4-bit `Profile L` on 24 GB GPUs or Unified Memory Macs.
-    full_4b_bytes = manifest.num_layers * manifest.num_experts * manifest.layout["hot_4bit_expert_bytes"]
-    eff_mix_ratio = mix_hbm_hot_ratio
-    if (
-        eff_mix_ratio is None
-        and eff_prof == "M"
-        and eff_policy == "auto"
-        and not manifest.hi_only
-        and memory_budget_gb is None
-        and vram_budget_gb is None
-        and not cold_ssd
-        and full_4b_bytes >= 2 * (1024**3)
-    ):
-        eff_mix_ratio = 0.25
+    full_warm_bytes = manifest.num_layers * manifest.num_experts * manifest.layout["hi_record_bytes"]
+    free_hbm_bytes = _estimate_free_expert_hbm_bytes(
+        hw,
+        dense_trunk_bytes=dense_bytes,
+        kv_reserve_gb=kv_res,
+        memory_budget_gb=memory_budget_gb,
+        vram_budget_gb=vram_budget_gb,
+        reclaimable_bytes=pre_load_reclaim,
+        min_warm_expert_bytes=full_warm_bytes,
+    )
+    if cold_ssd or (vram_budget_gb is not None and not hw.is_unified_memory) or eff_policy in ("nucleus", "turbo"):
+        eff_mix_ratio = mix_hbm_hot_ratio
+    else:
+        ratio_prof = "N" if eff_policy == "nested-4bit" else ("L" if eff_policy == "strict-int4" else eff_prof)
+        eff_mix_ratio = resolve_effective_mix_hbm_ratio(manifest, ratio_prof, mix_hbm_hot_ratio, free_hbm_bytes)
 
     budget_plan = plan_tier_allocation(
         hw,
@@ -147,8 +216,9 @@ def load_hybrid_moe_from_zmoe(
         and str(device).startswith("cuda")
         and budget_plan.warm_2bit_slots_per_layer > 0
     )
+    hbm_fits_all_warm = budget_plan.execution_mode == "mode_a_whole_graph" and free_hbm_bytes >= full_warm_bytes
     eff_uva = is_nested_cuda or (
-        (eff_mix_ratio is None)
+        (eff_mix_ratio is None or not hbm_fits_all_warm)
         and (
             use_cuda_uva_for_warm
             or (
@@ -209,6 +279,7 @@ def load_hybrid_moe_from_zmoe(
         if 0 < gemq_tot <= budget_plan.hot_4bit_slots_per_layer * manifest.num_layers:
             eff_gemq_masks = manifest.gemq_hot_mask
 
+    eff_entropy_budgets = resolve_use_entropy_budgets(manifest, use_entropy_budgets, cold_ssd=cold_ssd)
     pool = TieredExpertPool(
         sdir,
         hot_slots_per_layer=0 if cold_ssd else budget_plan.hot_4bit_slots_per_layer,
@@ -219,7 +290,7 @@ def load_hybrid_moe_from_zmoe(
         use_direct_arena=use_direct_arena,
         direct_arena_slots=direct_arena_slots,
         layer_hot_masks=eff_gemq_masks,
-        use_entropy_budgets=not cold_ssd,
+        use_entropy_budgets=eff_entropy_budgets,
     )
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None
     if direct_arena_mx is not None:

@@ -547,3 +547,325 @@ def test_live_decode_traffic_drives_inplace_rebalance_without_manual_record(tmp_
         assert len(res_mx.output_tokens) == 34
         assert mlx_model.pool.tier_map[0, target_cold_mx] >= 0, "Sampled MLX decode traffic must promote target_cold_mx"
         assert id(mlx_model.blocks[0].moe.metal_bank) == mbank0_id
+
+
+def _make_dummy_manifest(*, num_layers: int = 16, num_experts: int = 64, full_4b_bytes: int = 3_400_000_000) -> Any:
+    from zeromoe.checkpoints.manifest import ZMoeManifest
+
+    hot_b = max(4096, full_4b_bytes // max(1, num_layers * num_experts))
+    hi_b = max(2048, int(round(hot_b * (2.5 / 4.5))))
+    return ZMoeManifest(
+        format_version="1.0",
+        model_id=f"dummy-{num_experts}e",
+        model_type="olmoe" if num_experts < 128 else "qwen4_moe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=8,
+        hidden_dim=2048,
+        moe_inter_dim=1024 if num_experts < 128 else 768,
+        group_size=64,
+        layout={
+            "hot_4bit_expert_bytes": hot_b,
+            "hi_record_bytes": hi_b,
+            "hi_stride_bytes": hi_b,
+            "lo_record_bytes": max(1024, hot_b - hi_b),
+            "lo_stride_bytes": max(1024, hot_b - hi_b),
+        },
+        skipped_multimodal_tensors=0,
+        classified_tensor_count=128,
+    )
+
+
+def _build_synthetic_olmoe_64e_slab(slab_dir: Path, *, num_layers: int = 2, num_experts: int = 64) -> Any:
+    from zeromoe.slab_format import build_zmoe_slab_from_experts
+
+    rng = np.random.default_rng(2026)
+    top_k = 8
+    h_dim, n_dim, vocab = 64, 64, 96
+    dense: dict[str, np.ndarray] = {
+        "embed_tokens.weight": (rng.standard_normal((vocab, h_dim)) * 0.05).astype(np.float16),
+        "norm.weight": np.ones((h_dim,), dtype=np.float16),
+        "lm_head.weight": (rng.standard_normal((vocab, h_dim)) * 0.05).astype(np.float16),
+    }
+    for l_idx in range(num_layers):
+        pfx = f"layers.{l_idx}."
+        dense[f"{pfx}input_layernorm.weight"] = np.ones((h_dim,), dtype=np.float16)
+        dense[f"{pfx}post_attention_layernorm.weight"] = np.ones((h_dim,), dtype=np.float16)
+        dense[f"{pfx}attn.q_proj.weight"] = (rng.standard_normal((h_dim, h_dim)) * 0.04).astype(np.float16)
+        dense[f"{pfx}attn.k_proj.weight"] = (rng.standard_normal((32, h_dim)) * 0.04).astype(np.float16)
+        dense[f"{pfx}attn.v_proj.weight"] = (rng.standard_normal((32, h_dim)) * 0.04).astype(np.float16)
+        dense[f"{pfx}attn.o_proj.weight"] = (rng.standard_normal((h_dim, h_dim)) * 0.04).astype(np.float16)
+        dense[f"{pfx}attn.q_norm.weight"] = np.ones((16,), dtype=np.float16)
+        dense[f"{pfx}attn.k_norm.weight"] = np.ones((16,), dtype=np.float16)
+        dense[f"{pfx}moe.router.weight"] = (rng.standard_normal((num_experts, h_dim)) * 0.1).astype(np.float16)
+
+    def _exp_gen() -> Any:
+        for l_idx in range(num_layers):
+            for e_idx in range(num_experts):
+                w13 = (rng.standard_normal((2 * n_dim, h_dim)) * 0.04).astype(np.float32)
+                w2 = (rng.standard_normal((h_dim, n_dim)) * 0.04).astype(np.float32)
+                yield l_idx, e_idx, w13, w2
+
+    return build_zmoe_slab_from_experts(
+        slab_dir,
+        model_id="test/OLMoE-64E-Mini",
+        model_type="olmoe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_dim=h_dim,
+        moe_inter_dim=n_dim,
+        expert_weights_iter=_exp_gen(),
+        dense_tensors=dense,
+    )
+
+
+def test_auto_profile_preserves_full_4bit_for_sub_128_expert_models() -> None:
+    from zeromoe.hw_profile import HardwareProfile, plan_tier_allocation
+    from zeromoe.models.loader import resolve_effective_mix_hbm_ratio, resolve_use_entropy_budgets
+
+    olmoe_m = _make_dummy_manifest(num_layers=16, num_experts=64, full_4b_bytes=3_400_000_000)
+    qwen4_m = _make_dummy_manifest(num_layers=40, num_experts=256, full_4b_bytes=18_500_000_000)
+    qwen38_m = _make_dummy_manifest(num_layers=48, num_experts=512, full_4b_bytes=105_000_000_000)
+
+    # Core <128E full-4bit guard vs >=128E MixMoE 25/75 default
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "M", None, 22_000_000_000) == pytest.approx(1.0)
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, None, None, 22_000_000_000) == pytest.approx(1.0)
+    assert resolve_effective_mix_hbm_ratio(qwen4_m, "M", None, 22_000_000_000) == pytest.approx(0.25)
+    assert resolve_effective_mix_hbm_ratio(qwen38_m, "M", None, 22_000_000_000) == pytest.approx(0.25)
+    assert resolve_use_entropy_budgets(qwen4_m, None, cold_ssd=False) is False
+
+    # Explicit user requested_ratio always wins
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "M", 0.25, 22_000_000_000) == pytest.approx(0.25)
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "M", 0.50, 22_000_000_000) == pytest.approx(0.50)
+    assert resolve_effective_mix_hbm_ratio(qwen4_m, "M", 0.50, 22_000_000_000) == pytest.approx(0.50)
+
+    # Profile L and Profile N preserve full 4-bit contracts without forcing 2-bit cold loss
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "L", None, 22_000_000_000) == pytest.approx(1.0)
+    assert resolve_effective_mix_hbm_ratio(qwen4_m, "L", None, 22_000_000_000) == pytest.approx(1.0)
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "N", None, 22_000_000_000) is None
+    assert resolve_effective_mix_hbm_ratio(qwen4_m, "N", None, 22_000_000_000) is None
+
+    # Exact 85% headroom boundary & tight-memory fallback for <128E models
+    olmoe_full_4b = olmoe_m.num_layers * olmoe_m.num_experts * olmoe_m.layout["hot_4bit_expert_bytes"]
+    ample_free = int(olmoe_full_4b / 0.85) + 4096
+    tight_free = int(olmoe_full_4b / 0.85) - 100_000_000  # full_4b > int(tight_free * 0.85)
+    assert olmoe_full_4b <= int(ample_free * 0.85)
+    assert olmoe_full_4b > int(tight_free * 0.85)
+    assert resolve_effective_mix_hbm_ratio(olmoe_m, "M", None, ample_free) == pytest.approx(1.0)
+    tight_ratio = resolve_effective_mix_hbm_ratio(olmoe_m, "M", None, tight_free)
+    assert tight_ratio == pytest.approx(0.25)
+
+    # Verify BOTH CUDA L4 (24 GB discrete) and Apple Silicon M5 (24 GB unified) plan 100% 4-bit (64 Hot + 0 Warm)
+    # for OLMoE by default, and gracefully tier without OOM when memory is tight!
+    hw_l4 = HardwareProfile(
+        backend="cuda",
+        device_name="NVIDIA L4",
+        vram_bytes=24 * (1024**3),
+        host_ram_bytes=64 * (1024**3),
+        nvme_read_gb_s=4.5,
+        is_unified_memory=False,
+    )
+    hw_m5 = HardwareProfile(
+        backend="mlx",
+        device_name="Apple M5",
+        vram_bytes=19 * (1024**3),
+        host_ram_bytes=24 * (1024**3),
+        nvme_read_gb_s=6.5,
+        is_unified_memory=True,
+    )
+    for hw in (hw_l4, hw_m5):
+        eff_r = resolve_effective_mix_hbm_ratio(olmoe_m, "M", None, 17 * (1024**3))
+        plan_default = plan_tier_allocation(
+            hw,
+            num_layers=olmoe_m.num_layers,
+            num_experts=olmoe_m.num_experts,
+            top_k=olmoe_m.top_k,
+            dense_trunk_bytes=450_000_000,
+            hot_4bit_expert_bytes=olmoe_m.layout["hot_4bit_expert_bytes"],
+            warm_2bit_expert_bytes=olmoe_m.layout["hi_record_bytes"],
+            kv_reserve_gb=1.25,
+            mix_hbm_hot_ratio=eff_r,
+        )
+        assert plan_default.execution_mode == "mode_a_whole_graph"
+        assert plan_default.hot_4bit_slots_per_layer == 64
+        assert plan_default.warm_2bit_slots_per_layer == 0
+        assert plan_default.tier2_ssd_experts_per_layer == 0
+
+        # Tight 4.6 GiB total budget -> free expert HBM ~3.6 GiB (full_4b 3.4 GB > 85% of 3.6 GiB) -> tiered fit!
+        tight_plan = plan_tier_allocation(
+            hw,
+            num_layers=olmoe_m.num_layers,
+            num_experts=olmoe_m.num_experts,
+            top_k=olmoe_m.top_k,
+            dense_trunk_bytes=450_000_000,
+            hot_4bit_expert_bytes=olmoe_m.layout["hot_4bit_expert_bytes"],
+            warm_2bit_expert_bytes=olmoe_m.layout["hi_record_bytes"],
+            memory_budget_gb=4.6,
+            kv_reserve_gb=0.35,
+            mix_hbm_hot_ratio=tight_ratio,
+        )
+        assert tight_plan.hot_4bit_slots_per_layer < 64
+        assert tight_plan.warm_2bit_slots_per_layer > 0
+        expert_bytes_used = olmoe_m.num_layers * (
+            tight_plan.hot_4bit_slots_per_layer * olmoe_m.layout["hot_4bit_expert_bytes"]
+            + tight_plan.warm_2bit_slots_per_layer * olmoe_m.layout["hi_record_bytes"]
+        )
+        assert expert_bytes_used <= int(4.6 * (1024**3)) - 450_000_000 - int(0.35 * (1024**3))
+
+    # Verify `zmoe plan` on a >2 GiB 64-expert OLMoE manifest also preserves full 4-bit (1.0) rather than 0.25
+    import argparse
+    import io
+    import json
+    import tempfile
+    from contextlib import redirect_stdout
+
+    from zeromoe.cli import cmd_plan
+
+    with tempfile.TemporaryDirectory() as td:
+        olmoe_dir = Path(td) / "olmoe_plan.zmoe"
+        olmoe_dir.mkdir(parents=True)
+        olmoe_m.save(olmoe_dir)
+        (olmoe_dir / "dense.safetensors").write_bytes(b"\x00" * 4096)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cmd_plan(
+                argparse.Namespace(
+                    slab=str(olmoe_dir),
+                    profile=None,
+                    strict_int4=False,
+                    memory_budget_gb=22.0,
+                    vram_budget_gb=None,
+                    mix_hbm_ratio=None,
+                )
+            )
+        assert rc == 0
+        plan_payload = json.loads(buf.getvalue())
+        assert plan_payload["mix_hbm_hot_ratio"] == pytest.approx(1.0)
+        assert plan_payload["tier_plan"]["hot_4bit_slots_per_layer"] == 64
+        assert plan_payload["tier_plan"]["warm_2bit_slots_per_layer"] == 0
+
+
+def test_entropy_budgets_gated_by_calibration_or_explicit_flag(tmp_path: Path) -> None:
+    import json
+
+    from zeromoe.checkpoints.calibrate import calibrate_slab_zipf
+    from zeromoe.checkpoints.manifest import ZMoeManifest
+    from zeromoe.cli import build_arg_parser
+    from zeromoe.models.loader import resolve_use_entropy_budgets
+
+    # 1. Manifest default & legacy manifest.json backwards compatibility (missing field -> 0)
+    m_def = _make_dummy_manifest(num_experts=256, full_4b_bytes=18_500_000_000)
+    assert m_def.entropy_calibration_tokens == 0
+
+    legacy_dir = tmp_path / "legacy_manifest.zmoe"
+    legacy_dir.mkdir(parents=True)
+    m_def.save(legacy_dir)
+    raw_json = json.loads((legacy_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert "entropy_calibration_tokens" in raw_json
+    del raw_json["entropy_calibration_tokens"]
+    (legacy_dir / "manifest.json").write_text(json.dumps(raw_json, indent=2) + "\n", encoding="utf-8")
+
+    m_legacy = ZMoeManifest.load(legacy_dir)
+    assert m_legacy.entropy_calibration_tokens == 0
+
+    # 2. Truth table for resolve_use_entropy_budgets(manifest, explicit_flag, cold_ssd)
+    for uncal_toks in (0, 512, 32767):
+        m_def.entropy_calibration_tokens = uncal_toks
+        assert resolve_use_entropy_budgets(m_def, None, cold_ssd=False) is False
+        assert resolve_use_entropy_budgets(m_def, None, cold_ssd=True) is False
+        assert resolve_use_entropy_budgets(m_def, True, cold_ssd=False) is True
+        assert resolve_use_entropy_budgets(m_def, False, cold_ssd=False) is False
+
+    for cal_toks in (32768, 100_000):
+        m_def.entropy_calibration_tokens = cal_toks
+        assert resolve_use_entropy_budgets(m_def, None, cold_ssd=False) is True
+        assert resolve_use_entropy_budgets(m_def, None, cold_ssd=True) is False
+        assert resolve_use_entropy_budgets(m_def, False, cold_ssd=False) is False
+        assert resolve_use_entropy_budgets(m_def, True, cold_ssd=False) is True
+
+    # 3. CLI tri-state --entropy-budgets / --no-entropy-budgets
+    parser = build_arg_parser()
+    assert parser.parse_args(["run", "qwen4-35b"]).entropy_budgets is None
+    assert parser.parse_args(["run", "qwen4-35b", "--entropy-budgets"]).entropy_budgets is True
+    assert parser.parse_args(["run", "qwen4-35b", "--no-entropy-budgets"]).entropy_budgets is False
+
+    # 4. End-to-end synthetic 64-expert OLMoE smoke test via HybridMoEModel.from_zmoe across available backends
+    slab64 = tmp_path / "olmoe_64e.zmoe"
+    _build_synthetic_olmoe_64e_slab(slab64, num_layers=2, num_experts=64)
+
+    # Run quick 16-token calibration: writes layer_entropies + entropy_calibration_tokens=16 (< 32768)
+    calibrate_slab_zipf(slab64, calibration_tokens=list(range(1, 17)), backend="torch")
+    m64 = ZMoeManifest.load(slab64)
+    assert m64.entropy_calibration_tokens == 16
+    # Inject strongly skewed entropies to verify uncalibrated entropy budgets stay OFF unless explicitly enabled
+    m64.layer_entropies = [0.25, 3.85]
+    m64.save(slab64)
+
+    backends = (["torch"] if HAS_TORCH else []) + (["mlx"] if HAS_MLX else [])
+    assert backends
+    for b_name in backends:
+        dev = "cpu" if b_name == "torch" else None
+        mod_default = HybridMoEModel.from_zmoe(slab64, backend=b_name, device=dev)
+        assert mod_default.is_mode_a is True
+        assert mod_default.pool.hot_cap == 64
+        assert mod_default.pool.warm_cap == 0
+        assert mod_default.pool.layer_hot_caps == [64, 64]
+        assert mod_default.pool.layer_warm_caps == [0, 0]
+        assert mod_default.pool.use_4bit_everywhere is True
+        assert mod_default.pool.use_entropy_budgets is False
+        assert bool(np.all(mod_default.pool.tier_map >= 0))
+
+        # Even when tiered (explicit mix_hbm_hot_ratio=0.25 -> 16 hot/layer), uncalibrated entropy budgets stay OFF
+        mod_mix_uncal = HybridMoEModel.from_zmoe(slab64, backend=b_name, device=dev, mix_hbm_hot_ratio=0.25)
+        assert mod_mix_uncal.pool.use_entropy_budgets is False
+        assert mod_mix_uncal.pool.layer_hot_caps == [16, 16]
+
+        # Explicit use_entropy_budgets=True enables non-uniform entropy allocation summing to 32
+        mod_mix_optin = HybridMoEModel.from_zmoe(
+            slab64,
+            backend=b_name,
+            device=dev,
+            mix_hbm_hot_ratio=0.25,
+            use_entropy_budgets=True,
+        )
+        assert mod_mix_optin.pool.use_entropy_budgets is True
+        assert sum(mod_mix_optin.pool.layer_hot_caps) == 32
+        assert mod_mix_optin.pool.layer_hot_caps[1] > mod_mix_optin.pool.layer_hot_caps[0]
+
+    # Once calibrated on >= 32768 tokens, auto (None) turns ON while explicit False turns OFF
+    m64.entropy_calibration_tokens = 32768
+    m64.save(slab64)
+    mod_cal_auto = HybridMoEModel.from_zmoe(slab64, backend="torch", device="cpu", mix_hbm_hot_ratio=0.25)
+    assert mod_cal_auto.pool.use_entropy_budgets is True
+    assert mod_cal_auto.pool.layer_hot_caps[1] > mod_cal_auto.pool.layer_hot_caps[0]
+
+    mod_cal_off = HybridMoEModel.from_zmoe(
+        slab64,
+        backend="torch",
+        device="cpu",
+        mix_hbm_hot_ratio=0.25,
+        use_entropy_budgets=False,
+    )
+    assert mod_cal_off.pool.use_entropy_budgets is False
+    assert mod_cal_off.pool.layer_hot_caps == [16, 16]
+
+    # Verify CLI `_load_engine_and_tok` forwards `--no-entropy-budgets` and `--entropy-budgets` end-to-end
+    from zeromoe.cli import _load_engine_and_tok
+
+    cli_off_args = parser.parse_args(
+        ["serve", str(slab64), "--backend", "torch", "--mix-hbm-ratio", "0.25", "--no-entropy-budgets"]
+    )
+    eng_cli_off, _ = _load_engine_and_tok(cli_off_args)
+    assert eng_cli_off.model.pool.use_entropy_budgets is False
+    assert eng_cli_off.model.pool.layer_hot_caps == [16, 16]
+
+    m64.entropy_calibration_tokens = 16
+    m64.save(slab64)
+    cli_on_args = parser.parse_args(
+        ["serve", str(slab64), "--backend", "torch", "--mix-hbm-ratio", "0.25", "--entropy-budgets"]
+    )
+    eng_cli_on, _ = _load_engine_and_tok(cli_on_args)
+    assert eng_cli_on.model.pool.use_entropy_budgets is True
+    assert eng_cli_on.model.pool.layer_hot_caps[1] > eng_cli_on.model.pool.layer_hot_caps[0]
+

@@ -250,6 +250,7 @@ class ZMoeManifest:
     layer_entropies: list[float] | None = None  # [L] empirical Shannon entropies H_l (nats, MoE-CORE)
     layer_hot_budgets: list[int] | None = None  # [L] entropy-allocated hot slots summing to default 25% budget
     gemq_hot_mask: list[list[bool]] | None = None  # [L][E] optional GEMQ LP 4-bit assignment mask
+    entropy_calibration_tokens: int = 0  # calibration token count backing layer_entropies (>=32768 auto-enables)
 
     def layer_expert_order(self, layer_idx: int) -> list[int]:
         """Return expert IDs for `layer_idx` ordered from highest to lowest expected activation frequency."""
@@ -271,6 +272,10 @@ class ZMoeManifest:
         filtered = {k: v for k, v in data.items() if k in valid_fields}
         if "profile" not in filtered:
             filtered["profile"] = "S" if filtered.get("hi_only") else "M"
+        if filtered.get("entropy_calibration_tokens") is None:
+            filtered["entropy_calibration_tokens"] = 0
+        else:
+            filtered["entropy_calibration_tokens"] = max(0, int(filtered["entropy_calibration_tokens"]))
         return cls(**filtered)
 
 

@@ -1058,6 +1058,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         device: Any = None,
         use_cuda_uva_for_warm: bool = False,
         mix_hbm_hot_ratio: float | None = None,
+        use_entropy_budgets: bool | None = None,
     ) -> HybridMoEModel:
         """Instantiate a complete `HybridMoEModel` directly from a `<model>.zmoe/` slab directory."""
         from zeromoe.models.loader import load_hybrid_moe_from_zmoe
@@ -1075,4 +1076,5 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             device=device,
             use_cuda_uva_for_warm=use_cuda_uva_for_warm,
             mix_hbm_hot_ratio=mix_hbm_hot_ratio,
+            use_entropy_budgets=use_entropy_budgets,
         )

@@ -302,6 +302,7 @@ def calibrate_slab_zipf(
         manifest.physically_zipf_sorted = True
         manifest.layer_entropies = entropies
         manifest.layer_hot_budgets = hot_budgets
+        manifest.entropy_calibration_tokens = len(calibration_tokens)
         if gemq_mask is not None:
             manifest.gemq_hot_mask = [
                 [bool(gemq_mask[l_i][old_e]) for old_e in zipf_order[l_i]] for l_i in range(manifest.num_layers)
@@ -314,6 +315,7 @@ def calibrate_slab_zipf(
     manifest.zipf_order = zipf_order
     manifest.layer_entropies = entropies
     manifest.layer_hot_budgets = hot_budgets
+    manifest.entropy_calibration_tokens = len(calibration_tokens)
     manifest.gemq_hot_mask = gemq_mask
     manifest.save(sdir)
     return zipf_order

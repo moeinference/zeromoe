@@ -126,6 +126,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         help="Fraction of lowest-importance interior MoE layers to skip during RSS self-drafting (0.0..0.5)",
     )
     p.add_argument(
+        "--entropy-budgets",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable non-uniform MoE-CORE per-layer entropy hot budgets (auto: on if calibrated >=32K tok)",
+    )
+    p.add_argument(
         "--deterministic",
         action="store_true",
         help="Use deterministic MoE slot-summation instead of atomic_add for strict batch-invariance",
@@ -141,24 +147,35 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
 def cmd_plan(args: argparse.Namespace) -> int:
     from dataclasses import replace
 
+    from zeromoe.models.loader import _estimate_free_expert_hbm_bytes, resolve_effective_mix_hbm_ratio
+
     hw = probe_hardware()
     strict = bool(args.strict_int4 or (args.profile and normalize_checkpoint_profile(args.profile) == "L"))
     eff_mix_ratio = getattr(args, "mix_hbm_ratio", None)
     if args.slab and Path(args.slab).exists() and (Path(args.slab) / "manifest.json").exists():
         m = ZMoeManifest.load(Path(args.slab))
-        eff_prof = normalize_checkpoint_profile(args.profile or "M", hi_only=m.hi_only)
-        full_4b_bytes = m.num_layers * m.num_experts * m.layout["hot_4bit_expert_bytes"]
-        if (
-            eff_mix_ratio is None
-            and eff_prof == "M"
-            and (not strict)
-            and (not m.hi_only)
-            and args.memory_budget_gb is None
-            and args.vram_budget_gb is None
-            and full_4b_bytes >= (2 << 30)
-        ):
-            eff_mix_ratio = 0.25
+        eff_prof = "L" if strict else normalize_checkpoint_profile(args.profile or "M", hi_only=m.hi_only)
         dense_b = (Path(args.slab) / "dense.safetensors").stat().st_size
+        ltypes = m.layer_types or []
+        is_hybrid_recurrent = sum(1 for lt in ltypes if "linear" in str(lt) or "gdn" in str(lt)) >= (
+            m.num_layers // 2
+        )
+        default_kv_gb = 0.35 if is_hybrid_recurrent else 1.25
+        kv_res = (
+            default_kv_gb
+            if args.memory_budget_gb is None
+            else min(default_kv_gb, max(0.0, float(args.memory_budget_gb) * 0.08))
+        )
+        free_hbm = _estimate_free_expert_hbm_bytes(
+            hw,
+            dense_trunk_bytes=dense_b,
+            kv_reserve_gb=kv_res,
+            memory_budget_gb=args.memory_budget_gb,
+            vram_budget_gb=args.vram_budget_gb,
+            min_warm_expert_bytes=m.num_layers * m.num_experts * m.layout["hi_record_bytes"],
+        )
+        if not (args.vram_budget_gb is not None and not hw.is_unified_memory):
+            eff_mix_ratio = resolve_effective_mix_hbm_ratio(m, eff_prof, eff_mix_ratio, free_hbm)
         plan = plan_tier_allocation(
             hw,
             num_layers=m.num_layers,
@@ -169,14 +186,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
             warm_2bit_expert_bytes=m.layout["hi_record_bytes"],
             memory_budget_gb=args.memory_budget_gb,
             vram_budget_gb=args.vram_budget_gb,
+            kv_reserve_gb=kv_res,
             strict_int4=strict,
+            nested_4bit=(eff_prof == "N") and not m.hi_only,
             hi_only=m.hi_only,
+            mix_hbm_hot_ratio=eff_mix_ratio,
         )
         n_exp = m.num_experts
         title = m.model_id
     else:
         lay = ExpertRecordLayout.from_dims(2048, 768)
-        eff_prof = normalize_checkpoint_profile(args.profile or "M")
+        eff_prof = "L" if strict else normalize_checkpoint_profile(args.profile or "M")
         if (
             eff_mix_ratio is None
             and eff_prof == "M"
@@ -196,6 +216,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             memory_budget_gb=args.memory_budget_gb,
             vram_budget_gb=args.vram_budget_gb,
             strict_int4=strict,
+            nested_4bit=(eff_prof == "N"),
+            mix_hbm_hot_ratio=eff_mix_ratio,
         )
         n_exp = 512
         title = args.slab or "Qwen/Qwen3.8-Flash-Next-FP8 (48L x 512E)"
@@ -317,6 +339,7 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
         backend=args.backend,
         use_cuda_uva_for_warm=use_uva,
         mix_hbm_hot_ratio=mix_ratio,
+        use_entropy_budgets=getattr(args, "entropy_budgets", None),
     )
     no_spec = bool(getattr(args, "no_spec", False))
     top_lo_k = getattr(args, "top_lo_k", None)
@@ -696,6 +719,7 @@ def cmd_bench_agentic(args: argparse.Namespace) -> int:
 
     manifest = ZMoeManifest.load(Path(args.slab))
     vram = getattr(args, "vram_budget_gb", None)
+    mix_ratio = getattr(args, "mix_hbm_ratio", None)
     model = HybridMoEModel.from_zmoe(
         args.slab,
         profile=getattr(args, "profile", None),
@@ -704,7 +728,9 @@ def cmd_bench_agentic(args: argparse.Namespace) -> int:
         policy=_resolve_policy(args, manifest_profile=manifest.profile),
         cold_ssd=args.cold_ssd,
         backend=args.backend,
-        use_cuda_uva_for_warm=vram is not None,
+        use_cuda_uva_for_warm=(vram is not None) and (mix_ratio is None),
+        mix_hbm_hot_ratio=mix_ratio,
+        use_entropy_budgets=getattr(args, "entropy_budgets", None),
     )
     tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
     repo = args.repo or str(Path(__file__).resolve().parents[2])
