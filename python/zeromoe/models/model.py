@@ -79,6 +79,7 @@ class HybridMoEBlock:
         self.moe_res = moe_res or HyperConnectionResidual()
         self.attn_gr = attn_gr
         self.mlp_gr = mlp_gr
+        self.skip_moe_in_draft: bool = False
 
     def forward_mixer_stage(self, h: Any) -> Any:
         if self.attn_gr is not None:
@@ -105,6 +106,17 @@ class HybridMoEBlock:
         precomputed_shared_out: Any | None = None,
         precomputed_read: tuple[Any, Any] | None = None,
     ) -> Any:
+        if self.skip_moe_in_draft:
+            if self.moe.shared_expert is None:
+                return h_mid
+            if self.mlp_gr is not None:
+                mixed, inj = precomputed_read if precomputed_read is not None else self.mlp_gr.read(h_mid)
+                sh_out = precomputed_shared_out if precomputed_shared_out is not None else self.moe.shared_expert(mixed)
+                return self.mlp_gr.apply(h_mid, sh_out, inj)
+            assert self.post_attn_norm is not None
+            moe_in = precomputed_read[0] if precomputed_read is not None else self.post_attn_norm(h_mid)
+            sh_out = precomputed_shared_out if precomputed_shared_out is not None else self.moe.shared_expert(moe_in)
+            return self.moe_res.apply(h_mid, sh_out)
         if self.mlp_gr is not None:
             mixed, inj = precomputed_read if precomputed_read is not None else self.mlp_gr.read(h_mid)
             moe_out = self.moe.forward(
@@ -290,11 +302,18 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 masks.append(torch.as_tensor(res, device=self.device, dtype=torch.bool))
         return masks
 
-    def set_draft_resident(self, masks: list[Any] | None, mode: str = "drop") -> None:
-        """Enable/disable Resident-Subnet Self-Speculation routing on every MoE layer."""
+    def set_draft_resident(
+        self,
+        masks: list[Any] | None,
+        mode: str = "drop",
+        *,
+        skip_moe_layers: set[int] | None = None,
+    ) -> None:
+        """Enable/disable Resident-Subnet Self-Speculation routing (and optional RIVET layer skipping)."""
         for i, blk in enumerate(self.blocks):
             blk.moe.router.draft_mask = None if masks is None else masks[i]
             blk.moe.router.draft_mode = mode
+            blk.skip_moe_in_draft = bool(masks is not None and skip_moe_layers is not None and i in skip_moe_layers)
 
     @property
     def is_nested_4bit(self) -> bool:

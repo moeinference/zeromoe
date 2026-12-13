@@ -24,6 +24,7 @@ from zeromoe.kernels import HAS_MLX, HAS_TORCH
 from zeromoe.models.registry import HybridMoEModel
 from zeromoe.speculate.dflash_runner import DFlashRunner
 from zeromoe.speculate.eco_gate import EcoTruncationGate, calibrate_bucket_kernels_and_cost_curve
+from zeromoe.speculate.elb_prefetch import ExpertLookaheadBuffer
 from zeromoe.speculate.expert_tree import (
     AllLayerSketchOracle,
     ExpertTreeBuilder,
@@ -164,6 +165,8 @@ class MoESpecEngine:
         enable_routing_memo: bool | None = None,
         expert_budget: int | None = None,
         margin_gate_tau: float = 0.0,
+        enable_elb_prefetch: bool | None = None,
+        rss_skip_layer_ratio: float = 0.0,
     ) -> None:
         self.model = model
         if expert_budget is not None and int(expert_budget) > 0 and hasattr(model, "set_expert_budget"):
@@ -262,6 +265,20 @@ class MoESpecEngine:
         self.routing_memo: RoutingMemoTable | None = (
             RoutingMemoTable(len(model.blocks)) if use_memo and model.blocks else None
         )
+        self.rss_skip_layer_ratio: float = max(0.0, min(0.5, float(rss_skip_layer_ratio)))
+        use_elb = (
+            (self.survival_policy.regime in ("pcie_uva", "nvme_ssd") or self.rss_skip_layer_ratio > 0.0)
+            if enable_elb_prefetch is None
+            else bool(enable_elb_prefetch)
+        )
+        self.elb: ExpertLookaheadBuffer | None = (
+            ExpertLookaheadBuffer(
+                model,
+                lookahead_layers=2 if self.survival_policy.regime == "nvme_ssd" else 3,
+            )
+            if (use_elb and model.blocks)
+            else None
+        )
         self._res_masks: list[Any] | None = None
 
     def _select_token(
@@ -315,7 +332,12 @@ class MoESpecEngine:
             self.model.begin_cold_prefetch_window()
 
         self.model.begin_speculative(save_base_state=True)
-        self.model.set_draft_resident(self._res_masks, self.rss_draft_mode)
+        skip_layers = (
+            self.elb.select_rss_skip_layers(self.rss_skip_layer_ratio)
+            if (self.elb is not None and self.rss_skip_layer_ratio > 0.0)
+            else None
+        )
+        self.model.set_draft_resident(self._res_masks, self.rss_draft_mode, skip_moe_layers=skip_layers)
         traces = self.model.set_router_record(use_oracle_ssd)
         draft_tokens: list[int] = []
         d_tok = cur_tok
@@ -661,19 +683,37 @@ class MoESpecEngine:
                     memo_hits += mh
                 elif self.sketch_oracle is not None and draft_src == "mtp":
                     early_cold = self.sketch_oracle.predicted_cold_by_layer(active_tree.tokens[1:])
-                if early_cold:
+                if self.elb is not None and (
+                    self.model.has_selective_cold_cache or ((not self.model.is_mode_a) and self.enable_ssd_prefetch)
+                ):
+                    self.elb.arm_belady_pins_and_prefetch(
+                        active_tree.tokens[1:],
+                        extra_hints=early_cold,
+                        enable_ssd_prefetch=self.enable_ssd_prefetch,
+                    )
+                elif early_cold:
                     if self.model.has_selective_cold_cache:
                         self.model.prefetch_cold_experts_by_layer(early_cold)
                     elif not self.model.is_mode_a and self.enable_ssd_prefetch:
-                        if 0 in early_cold and self.model.pool.direct_prefetcher is not None:
-                            self.model.pool.submit_direct_prefetch(0, early_cold[0])
-                        for l_m in range(min(8, len(self.model.blocks))):
-                            if l_m in early_cold:
-                                self.model.pool.prefetch_layer_hints(l_m, early_cold[l_m])
+                        pool = self.model.pool
+                        if pool.direct_prefetcher is not None:
+                            if 0 in early_cold:
+                                pool.submit_direct_prefetch(0, early_cold[0])
+                        elif pool.async_prefetcher is not None:
+                            if 0 in early_cold:
+                                pool.submit_async_prefetch(0, early_cold[0])
+                        else:
+                            for l_m in range(min(8, len(self.model.blocks))):
+                                if l_m in early_cold:
+                                    pool.prefetch_layer_hints(l_m, early_cold[l_m])
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
                 self.model.begin_speculative(save_base_state=(self.margin_gate_tau > 0.0))
-                v_logits, v_hidden = self.model.forward_with_hidden(active_tree.tokens, tree_plan=active_tree)
+                try:
+                    v_logits, v_hidden = self.model.forward_with_hidden(active_tree.tokens, tree_plan=active_tree)
+                finally:
+                    if self.elb is not None:
+                        self.elb.release_belady_pins()
                 if self.model.has_selective_cold_cache and draft_src != "rss":
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
                 if self.margin_gate_tau > 0.0:

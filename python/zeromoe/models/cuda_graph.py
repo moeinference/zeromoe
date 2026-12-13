@@ -421,6 +421,8 @@ class CUDAGraphDecodeMixin:
         eff_max_seq = min(self._cg_max_seq_len, qsa_b) if qsa_b > 0 else self._cg_max_seq_len
         if not (self._cg_enabled and 1 <= m_tok <= self._cg_max_spec_m and (cur_seq + m_tok) <= eff_max_seq):
             return None
+        if any(bool(getattr(b, "skip_moe_in_draft", False)) for b in self.blocks):
+            return None
         is_spec = self._spec_hist_len is not None
         if (not is_spec) and m_tok > 1:
             return None

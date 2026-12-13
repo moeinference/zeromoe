@@ -130,10 +130,16 @@ class ColdPrefetchMixin:
                     best_s = -1
                     best_t = 1 << 60
                     evict_guard = win_start if win_start > 0 else cur_step
+                    warm_owners = self.pool.warm_slot_owner[l_idx]
+                    lfu = self.pool.lfu
                     for s in range(c_cap):
-                        if owners[s] < 0:
+                        ow = owners[s]
+                        if ow < 0:
                             best_s = s
                             break
+                        ow_eid = warm_owners[ow] if ow < len(warm_owners) else -1
+                        if ow_eid >= 0 and lfu.is_belady_pinned(l_idx, ow_eid):
+                            continue
                         if ticks[s] < evict_guard and ticks[s] < best_t:
                             best_t = ticks[s]
                             best_s = s

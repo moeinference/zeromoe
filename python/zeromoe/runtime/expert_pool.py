@@ -402,11 +402,25 @@ class TieredExpertPool:
             ar_slot = self._direct_free_slots.pop()
         else:
             for ev_k, cand_s in self._direct_probation.items():
-                if cand_s not in forbidden:
+                if cand_s not in forbidden and not self.lfu.is_belady_pinned(ev_k[0], ev_k[1]):
                     ar_slot = cand_s
                     del self._direct_probation[ev_k]
                     self._direct_prefetched_keys.discard(ev_k)
                     break
+            if ar_slot is None:
+                for ev_k, cand_s in self._direct_protected.items():
+                    if cand_s not in forbidden and not self.lfu.is_belady_pinned(ev_k[0], ev_k[1]):
+                        ar_slot = cand_s
+                        del self._direct_protected[ev_k]
+                        self._direct_prefetched_keys.discard(ev_k)
+                        break
+            if ar_slot is None:
+                for ev_k, cand_s in self._direct_probation.items():
+                    if cand_s not in forbidden:
+                        ar_slot = cand_s
+                        del self._direct_probation[ev_k]
+                        self._direct_prefetched_keys.discard(ev_k)
+                        break
             if ar_slot is None:
                 for ev_k, cand_s in self._direct_protected.items():
                     if cand_s not in forbidden:
