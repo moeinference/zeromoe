@@ -81,14 +81,25 @@ class HybridMoEBlock:
         self.mlp_gr = mlp_gr
         self.skip_moe_in_draft: bool = False
 
-    def forward_mixer_stage(self, h: Any) -> Any:
+    def forward_mixer_stage(self, h: Any, *, precomputed_read: tuple[Any, Any] | None = None) -> Any:
         if self.attn_gr is not None:
-            mixed, inj = self.attn_gr.read(h)
+            mixed, inj = precomputed_read if precomputed_read is not None else self.attn_gr.read(h)
             m_out = self.mixer.forward(mixed)
             return self.attn_gr.apply(h, m_out, inj)
         assert self.input_norm is not None
         m_out = self.mixer.forward(self.input_norm(h))
         return self.attn_res.apply(h, m_out)
+
+    def forward_mixer_and_read_mlp(
+        self, h: Any, *, precomputed_attn_read: tuple[Any, Any] | None = None
+    ) -> tuple[Any, tuple[Any, Any] | None]:
+        """Run mixer stage and fuse `attn_gr.apply + mlp_gr.read` in 1 `mHC` pass when 4-stream HC is active."""
+        if self.attn_gr is not None and self.mlp_gr is not None:
+            mixed, inj = precomputed_attn_read if precomputed_attn_read is not None else self.attn_gr.read(h)
+            m_out = self.mixer.forward(mixed)
+            h_mid, mlp_mixed, mlp_inj = self.attn_gr.apply_and_read_next(h, m_out, inj, self.mlp_gr)
+            return h_mid, (mlp_mixed, mlp_inj)
+        return self.forward_mixer_stage(h, precomputed_read=precomputed_attn_read), None
 
     def prepare_moe_router_input(self, h_mid: Any) -> Any:
         if self.mlp_gr is not None:
@@ -691,22 +702,24 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         cap_set = set(cap_ids) if cap_ids else None
         cap_map: dict[int, Any] = {}
         try:
+            next_attn_read: tuple[Any, Any] | None = None
             for idx, blk in enumerate(self.blocks):
                 if stager is not None and (idx + 1) < n_layers:
                     stager.prefetch(self.blocks[idx + 1].moe.cuda_bank)
                 if self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:
                     h = h + self.q38_ple_layer.forward(ids_list, h, tree_plan=tree_plan)
-                h_mid = blk.forward_mixer_stage(h)
+                    next_attn_read = None
+                h_mid, pre_read = blk.forward_mixer_and_read_mlp(h, precomputed_attn_read=next_attn_read)
+                next_attn_read = None
                 next_pred_dev = None
                 next_l = None
                 pre_shared = None
-                pre_read = None
                 if use_lookahead and (idx + 1) < n_layers:
                     nxt = self.blocks[idx + 1]
                     # ExpertFlow `+ y_shared` lookahead boost (zero duplicate SharedExpert compute!)
                     if blk.moe.shared_expert is not None:
                         if blk.mlp_gr is not None:
-                            m_in, m_inj = blk.mlp_gr.read(h_mid)
+                            m_in, m_inj = pre_read if pre_read is not None else blk.mlp_gr.read(h_mid)
                             pre_read = (m_in, m_inj)
                             pre_shared = blk.moe.shared_expert(m_in)
                             h_pred = blk.mlp_gr.apply(h_mid, pre_shared, m_inj)
@@ -725,13 +738,34 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     else:
                         next_pred_dev, _ = nxt.moe.router(rin_nxt)
                     next_l = idx + 1
-                h = blk.forward_moe_stage(
-                    h_mid,
-                    next_pred_ids_dev=next_pred_dev,
-                    next_layer_idx=next_l,
-                    precomputed_shared_out=pre_shared,
-                    precomputed_read=pre_read,
+                can_fuse_nxt_hc = (
+                    blk.mlp_gr is not None
+                    and (not blk.skip_moe_in_draft)
+                    and not (self.q38_ple_layer is not None and (idx + 1) == self.q38_ple_layer_idx)
                 )
+                nxt_gr = (
+                    (self.blocks[idx + 1].attn_gr if (idx + 1) < n_layers else self.final_gr)
+                    if can_fuse_nxt_hc
+                    else None
+                )
+                if nxt_gr is not None and blk.mlp_gr is not None:
+                    m_in, m_inj = pre_read if pre_read is not None else blk.mlp_gr.read(h_mid)
+                    moe_out = blk.moe.forward(
+                        m_in,
+                        next_pred_ids_dev=next_pred_dev,
+                        next_layer_idx=next_l,
+                        precomputed_shared_out=pre_shared,
+                    )
+                    h, nxt_mix, nxt_inj = blk.mlp_gr.apply_and_read_next(h_mid, moe_out, m_inj, nxt_gr)
+                    next_attn_read = (nxt_mix, nxt_inj)
+                else:
+                    h = blk.forward_moe_stage(
+                        h_mid,
+                        next_pred_ids_dev=next_pred_dev,
+                        next_layer_idx=next_l,
+                        precomputed_shared_out=pre_shared,
+                        precomputed_read=pre_read,
+                    )
                 if cap_set is not None and idx in cap_set:
                     if self.final_gr is not None:
                         cap_map[idx] = mx.mean(h, axis=1) if self.backend == "mlx" else h.mean(dim=1)
@@ -745,7 +779,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._dflash_captured_layers = [cap_map[i] for i in cap_ids if i in cap_map] if cap_ids else []
 
         if self.final_gr is not None:
-            mixed_final, _ = self.final_gr.read(h)
+            mixed_final, _ = next_attn_read if next_attn_read is not None else self.final_gr.read(h)
             logits = self.project_logits(mixed_final[-1:] if last_logits_only else mixed_final, already_normed=True)
             out_hidden = h.reshape(s_len, self.num_streams * self.hidden_dim)
         else:

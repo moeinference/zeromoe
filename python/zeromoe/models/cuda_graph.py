@@ -14,6 +14,7 @@ try:
         HAS_FUSED_TRITON,
         triton_residual_add_rmsnorm,
         triton_slot_sum_hc_apply,
+        triton_slot_sum_hc_apply_and_rmsnorm,
         triton_slot_sum_residual_add_rmsnorm,
     )
 except ImportError:  # pragma: no cover
@@ -201,14 +202,17 @@ class CUDAGraphDecodeMixin:
                 n_blk = len(self.blocks)
                 pf_armed = [False, False]
                 p_dev = tree_bufs["parent_dev"] if tree_bufs is not None else None
+                next_attn_read: tuple[Any, Any] | None = None
                 for idx, blk in enumerate(self.blocks):
                     if in_ple_emb is not None and self.q38_ple_layer is not None and idx == self.q38_ple_layer_idx:  # type: ignore[attr-defined]
                         h4 = h4 + self.q38_ple_layer.forward_from_emb_gpu(
                             in_ple_emb, h4, is_spec=is_spec, parent_dev=p_dev
                         )
-                    h_mid = blk.forward_mixer_stage(h4)
+                        next_attn_read = None
+                    h_mid, mlp_read = blk.forward_mixer_and_read_mlp(h4, precomputed_attn_read=next_attn_read)
+                    next_attn_read = None
                     assert blk.mlp_gr is not None
-                    moe_in, mlp_inj = blk.mlp_gr.read(h_mid)
+                    moe_in, mlp_inj = mlp_read if mlp_read is not None else blk.mlp_gr.read(h_mid)
                     y_shared = None
                     if pingpong_pf is not None and (idx + 1) < n_blk:
                         nxt_blk = self.blocks[idx + 1]
@@ -232,6 +236,16 @@ class CUDAGraphDecodeMixin:
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
+                    can_fuse_nxt = not (
+                        in_ple_emb is not None
+                        and self.q38_ple_layer is not None
+                        and (idx + 1) == self.q38_ple_layer_idx  # type: ignore[attr-defined]
+                    )
+                    nxt_gr = (
+                        (self.blocks[idx + 1].attn_gr if (idx + 1) < n_blk else self.final_gr)
+                        if can_fuse_nxt
+                        else None
+                    )
                     if HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16 and mlp_inj is not None:
                         slot_out, sh_out, sh_gate = blk.moe.forward_slots(
                             moe_in,
@@ -239,20 +253,37 @@ class CUDAGraphDecodeMixin:
                             precomputed_shared_out=y_shared,
                             return_gate_logit=True,
                         )
-                        h4 = triton_slot_sum_hc_apply(
-                            h_mid,
-                            slot_out,
-                            sh_out,
-                            mlp_inj,
-                            top_k=blk.moe.router.top_k,
-                            shared_gate_logit=sh_gate,
-                        )
+                        if nxt_gr is not None and self.hidden_dim <= 4096:
+                            h4, nxt_norm = triton_slot_sum_hc_apply_and_rmsnorm(
+                                h_mid,
+                                slot_out,
+                                sh_out,
+                                mlp_inj,
+                                nxt_gr.hc_norm_w,
+                                nxt_gr.eps,
+                                top_k=blk.moe.router.top_k,
+                                shared_gate_logit=sh_gate,
+                            )
+                            next_attn_read = nxt_gr.read_from_normed(nxt_norm)
+                        else:
+                            h4 = triton_slot_sum_hc_apply(
+                                h_mid,
+                                slot_out,
+                                sh_out,
+                                mlp_inj,
+                                top_k=blk.moe.router.top_k,
+                                shared_gate_logit=sh_gate,
+                            )
                     else:
                         moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
-                        h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
+                        if nxt_gr is not None:
+                            h4, nxt_mix, nxt_inj = blk.mlp_gr.apply_and_read_next(h_mid, moe_out, mlp_inj, nxt_gr)
+                            next_attn_read = (nxt_mix, nxt_inj)
+                        else:
+                            h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
                     if idx in cap_idx_pos:
                         cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
-                mixed_final, _ = self.final_gr.read(h4)
+                mixed_final, _ = next_attn_read if next_attn_read is not None else self.final_gr.read(h4)
                 logits = self.project_logits(mixed_final, already_normed=True)  # type: ignore[attr-defined]
                 out_h = h4.reshape(m_tok, self.num_streams * self.hidden_dim)  # type: ignore[attr-defined]
                 return logits, out_h

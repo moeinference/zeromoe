@@ -697,3 +697,112 @@ def test_ple_direct_nocache_clock_cache_and_nvme_dma_throttling(tmp_path: Path) 
     arena = PyAlignedArena(6, rec_b)
     dpf.submit(arena, [(0, 1, 0), (0, 3, 1), (1, 2, 2), (1, 5, 3), (1, 7, 4)])
     assert dpf.wait() == 5 * rec_b
+
+
+def test_fused_4stream_mhc_apply_and_read_next_matches_split_across_backends() -> None:
+    from zeromoe.blocks.router_residual import FourStreamGatedResidual
+
+    rng = np.random.default_rng(2026)
+    c, h, low = 4, 64, 16
+    w_a = (rng.standard_normal((c * h,)) * 0.05).astype(np.float32)
+    d_a = (rng.standard_normal((low, c * h)) * 0.05).astype(np.float32)
+    u_a = (rng.standard_normal((c * h, low)) * 0.05).astype(np.float32)
+    i_a = (rng.standard_normal((c, c * h)) * 0.05).astype(np.float32)
+
+    w_b = (rng.standard_normal((c * h,)) * 0.05).astype(np.float32)
+    d_b = (rng.standard_normal((low, c * h)) * 0.05).astype(np.float32)
+    u_b = (rng.standard_normal((c * h, low)) * 0.05).astype(np.float32)
+    i_b = (rng.standard_normal((c, c * h)) * 0.05).astype(np.float32)
+
+    hyp_np = rng.standard_normal((5, c, h)).astype(np.float32) * 0.4
+    blk_np = rng.standard_normal((5, h)).astype(np.float32) * 0.4
+    inj_np = rng.uniform(0.2, 1.5, size=(5, c)).astype(np.float32)
+
+    if HAS_TORCH:
+        import torch
+
+        devs = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devs:
+            gr_a = FourStreamGatedResidual(
+                hc_norm_w=w_a, input_mix_down_w=d_a, input_mix_up_w=u_a, block_inject_w=i_a, backend="torch", device=dev
+            )
+            gr_b = FourStreamGatedResidual(
+                hc_norm_w=w_b, input_mix_down_w=d_b, input_mix_up_w=u_b, block_inject_w=i_b, backend="torch", device=dev
+            )
+            gr_final = FourStreamGatedResidual(
+                hc_norm_w=w_b,
+                input_mix_down_w=d_b,
+                input_mix_up_w=u_b,
+                block_inject_w=None,
+                backend="torch",
+                device=dev,
+            )
+            dt = gr_a.hc_norm_w.dtype
+            hyp_t = torch.tensor(hyp_np, device=dev, dtype=dt)
+            blk_t = torch.tensor(blk_np, device=dev, dtype=dt)
+            inj_t = torch.tensor(inj_np, device=dev, dtype=dt)
+
+            h_ref = gr_a.apply(hyp_t, blk_t, inj_t)
+            mix_ref, inj_b_ref = gr_b.read(h_ref)
+            h_fus, mix_fus, inj_b_fus = gr_a.apply_and_read_next(hyp_t, blk_t, inj_t, gr_b)
+            assert float((h_ref.float() - h_fus.float()).abs().max().item()) < 1e-3
+            assert float((mix_ref.float() - mix_fus.float()).abs().max().item()) < 1e-3
+            assert inj_b_ref is not None and inj_b_fus is not None
+            assert float((inj_b_ref.float() - inj_b_fus.float()).abs().max().item()) < 1e-3
+
+            mix_f_ref, inj_f_ref = gr_final.read(h_ref)
+            h_ff, mix_ff, inj_ff = gr_a.apply_and_read_next(hyp_t, blk_t, inj_t, gr_final)
+            assert inj_f_ref is None and inj_ff is None
+            assert float((h_ref.float() - h_ff.float()).abs().max().item()) < 1e-3
+            assert float((mix_f_ref.float() - mix_ff.float()).abs().max().item()) < 1e-3
+
+    if HAS_MLX:
+        import mlx.core as mx
+
+        gr_a_m = FourStreamGatedResidual(
+            hc_norm_w=w_a, input_mix_down_w=d_a, input_mix_up_w=u_a, block_inject_w=i_a, backend="mlx"
+        )
+        gr_b_m = FourStreamGatedResidual(
+            hc_norm_w=w_b, input_mix_down_w=d_b, input_mix_up_w=u_b, block_inject_w=i_b, backend="mlx"
+        )
+        hyp_m = mx.array(hyp_np.astype(np.float16))
+        blk_m = mx.array(blk_np.astype(np.float16))
+        inj_m = mx.array(inj_np.astype(np.float16))
+
+        h_rm = gr_a_m.apply(hyp_m, blk_m, inj_m)
+        mix_rm, inj_b_rm = gr_b_m.read(h_rm)
+        h_fm, mix_fm, inj_b_fm = gr_a_m.apply_and_read_next(hyp_m, blk_m, inj_m, gr_b_m)
+        mx.eval(h_rm, mix_rm, inj_b_rm, h_fm, mix_fm, inj_b_fm)
+        assert float(np.max(np.abs(np.asarray(h_rm, dtype=np.float32) - np.asarray(h_fm, dtype=np.float32)))) < 1e-3
+        assert float(np.max(np.abs(np.asarray(mix_rm, dtype=np.float32) - np.asarray(mix_fm, dtype=np.float32)))) < 1e-3
+        assert (
+            float(np.max(np.abs(np.asarray(inj_b_rm, dtype=np.float32) - np.asarray(inj_b_fm, dtype=np.float32))))
+            < 1e-3
+        )
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX / Metal required")
+def test_metal_simdgroup_matrix_2plus2_moe_matches_octa_and_per_slot(tmp_path: Path) -> None:
+    import mlx.core as mx
+
+    from zeromoe.kernels.apple_metal_moe import metal_moe_2plus2_forward
+
+    slab = tmp_path / "simdmat_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="mlx", mix_hbm_hot_ratio=0.5)
+    bank = model.blocks[0].moe.metal_bank
+    assert bank is not None
+    rng = np.random.default_rng(77)
+
+    for m_tok in (4, 8, 40):
+        x = mx.array(rng.standard_normal((m_tok, bank.hidden_dim)).astype(np.float16) * 0.3)
+        eids = mx.array(rng.integers(0, 8, size=(m_tok, 4), dtype=np.int32))
+        raw_w = rng.uniform(0.05, 0.5, size=(m_tok, 4)).astype(np.float32)
+        raw_w /= raw_w.sum(axis=-1, keepdims=True)
+        scores = mx.array(raw_w.astype(np.float16))
+
+        out_ref = metal_moe_2plus2_forward(x, eids, scores, bank, force_per_slot=True)
+        out_simd = metal_moe_2plus2_forward(x, eids, scores, bank, use_simdgroup_matrix=True)
+        mx.eval(out_ref, out_simd)
+        diff = float(np.max(np.abs(np.asarray(out_ref, dtype=np.float32) - np.asarray(out_simd, dtype=np.float32))))
+        assert diff < 3e-3, f"m_tok={m_tok} max_diff={diff}"

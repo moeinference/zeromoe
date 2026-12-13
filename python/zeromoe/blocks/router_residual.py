@@ -44,6 +44,52 @@ if HAS_MLX:
         return hyper + inject[:, :, None] * block_out[:, None, :]
 
     @mx.compile
+    def _mlx_hc_apply_and_read_inj(
+        hyper: Any,
+        block_out: Any,
+        inject: Any,
+        next_hc_norm_w: Any,
+        next_down_inj_wt: Any,
+        next_up_wt: Any,
+        next_eps_arr: Any,
+    ) -> tuple[Any, Any, Any]:
+        h_next = hyper + inject[:, :, None] * block_out[:, None, :]
+        c = next_hc_norm_w.shape[0]
+        hf = h_next.astype(mx.float32)
+        r = mx.rsqrt(mx.mean(hf * hf, axis=-1, keepdims=True) + next_eps_arr)
+        norm = (hf * r).astype(h_next.dtype) * next_hc_norm_w[None, :, :]
+        norm_flat = norm.reshape(h_next.shape[0], -1)
+        di = mx.matmul(norm_flat, next_down_inj_wt)
+        low_pre = di[:, :-c]
+        inj_pre = di[:, -c:]
+        low = low_pre * mx.sigmoid(low_pre)
+        mix = mx.matmul(low, next_up_wt).reshape(h_next.shape)
+        mixed = mx.mean(mx.sigmoid(mix.astype(mx.float32)) * norm.astype(mx.float32), axis=1).astype(h_next.dtype)
+        nxt_inj = (2.0 * mx.sigmoid(inj_pre.astype(mx.float32))).astype(h_next.dtype)
+        return h_next, mixed, nxt_inj
+
+    @mx.compile
+    def _mlx_hc_apply_and_read_no_inj(
+        hyper: Any,
+        block_out: Any,
+        inject: Any,
+        next_hc_norm_w: Any,
+        next_down_wt: Any,
+        next_up_wt: Any,
+        next_eps_arr: Any,
+    ) -> tuple[Any, Any]:
+        h_next = hyper + inject[:, :, None] * block_out[:, None, :]
+        hf = h_next.astype(mx.float32)
+        r = mx.rsqrt(mx.mean(hf * hf, axis=-1, keepdims=True) + next_eps_arr)
+        norm = (hf * r).astype(h_next.dtype) * next_hc_norm_w[None, :, :]
+        norm_flat = norm.reshape(h_next.shape[0], -1)
+        low_pre = mx.matmul(norm_flat, next_down_wt)
+        low = low_pre * mx.sigmoid(low_pre)
+        mix = mx.matmul(low, next_up_wt).reshape(h_next.shape)
+        mixed = mx.mean(mx.sigmoid(mix.astype(mx.float32)) * norm.astype(mx.float32), axis=1).astype(h_next.dtype)
+        return h_next, mixed
+
+    @mx.compile
     def _mlx_gated_scale(out: Any, gate_logits: Any) -> Any:
         return out * mx.sigmoid(gate_logits)
 
@@ -56,6 +102,7 @@ try:
         HAS_FUSED_TRITON,
         triton_batch_invariant_linear,
         triton_hc_apply,
+        triton_hc_apply_and_rmsnorm,
         triton_hc_mix_mean,
         triton_hc_rmsnorm,
         triton_hc_silu_inj,
@@ -511,6 +558,64 @@ class FourStreamGatedResidual:
         inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
         return mixed, inj
 
+    def read_from_normed(self, norm: Any) -> tuple[Any, Any | None]:
+        """Finish `FourStreamGatedResidual.read` from pre-normalized `norm [S, C, H]` (`mHC` fusion target)."""
+        s_len = int(norm.shape[0])
+        c, h = self.num_streams, self.hidden_dim
+        norm_flat = norm.reshape(s_len, c * h)
+        if HAS_FUSED_TRITON and norm.is_cuda and c <= 8 and h <= 4096:
+            use_bi = 1 <= s_len <= 16
+            if self._down_inj_wt is not None:
+                di = (
+                    triton_batch_invariant_linear(norm_flat, self._down_inj_nk)
+                    if (use_bi and self._down_inj_nk is not None)
+                    else (norm_flat @ self._down_inj_wt)
+                )
+                low, inj = triton_hc_silu_inj(di, c)
+                mix_flat = (
+                    triton_batch_invariant_linear(low, self.up_nk)
+                    if (use_bi and self.up_nk is not None)
+                    else (low @ self.up_wt)
+                )
+                mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
+                return mixed, inj
+            d_out = (
+                triton_batch_invariant_linear(norm_flat, self.down_nk)
+                if (use_bi and self.down_nk is not None)
+                else (norm_flat @ self.down_wt)
+            )
+            low = F.silu(d_out.to(torch.float32)).to(norm.dtype)
+            mix_flat = (
+                triton_batch_invariant_linear(low, self.up_nk)
+                if (use_bi and self.up_nk is not None)
+                else (low @ self.up_wt)
+            )
+            mixed = triton_hc_mix_mean(mix_flat.reshape(s_len, c, h), norm)
+            if self.inj_wt is None:
+                return mixed, None
+            i_out = (
+                triton_batch_invariant_linear(norm_flat, self.inj_nk)
+                if (use_bi and self.inj_nk is not None)
+                else (norm_flat @ self.inj_wt)
+            )
+            inj = (2.0 * torch.sigmoid(i_out.to(torch.float32))).to(norm.dtype)
+            return mixed, inj
+
+        if self._down_inj_wt is not None:
+            di = norm_flat @ self._down_inj_wt
+            low = F.silu(di[:, :-c].to(torch.float32)).to(norm.dtype)
+            inj = (2.0 * torch.sigmoid(di[:, -c:].to(torch.float32))).to(norm.dtype)
+            mix = (low @ self.up_wt).reshape(s_len, c, h)
+            mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(norm.dtype)
+            return mixed, inj
+        low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(norm.dtype)
+        mix = (low @ self.up_wt).reshape(s_len, c, h)
+        mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(norm.dtype)
+        if self.inj_wt is None:
+            return mixed, None
+        inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(norm.dtype)
+        return mixed, inj
+
     def apply(self, hyper: Any, block_out: Any, inject: Any) -> Any:
         """Update `hyper [S, 4, H] += inject[:, :, None] * block_out[:, None, :]`."""
         if self.backend == "mlx":
@@ -518,6 +623,42 @@ class FourStreamGatedResidual:
         if HAS_FUSED_TRITON and hyper.is_cuda and self.num_streams <= 8:
             return triton_hc_apply(hyper, block_out, inject)
         return hyper + inject[:, :, None] * block_out[:, None, :]
+
+    def apply_and_read_next(
+        self,
+        hyper: Any,
+        block_out: Any,
+        inject: Any,
+        next_gr: FourStreamGatedResidual,
+    ) -> tuple[Any, Any, Any | None]:
+        """Single-pass `mHC` (`arXiv:2512.24880`): fuse `self.apply` + `next_gr.read` without re-reading `[S, 4, H]`."""
+        if self.backend == "mlx":
+            if next_gr._down_inj_wt is not None:
+                return _mlx_hc_apply_and_read_inj(
+                    hyper,
+                    block_out,
+                    inject,
+                    next_gr.hc_norm_w,
+                    next_gr._down_inj_wt,
+                    next_gr.up_wt,
+                    next_gr._eps_mlx,
+                )
+            h_next, mixed = _mlx_hc_apply_and_read_no_inj(
+                hyper, block_out, inject, next_gr.hc_norm_w, next_gr.down_wt, next_gr.up_wt, next_gr._eps_mlx
+            )
+            return h_next, mixed, None
+
+        if HAS_FUSED_TRITON and hyper.is_cuda and self.num_streams <= 8 and self.hidden_dim <= 4096:
+            h_next, norm_next = triton_hc_apply_and_rmsnorm(hyper, block_out, inject, next_gr.hc_norm_w, next_gr.eps)
+            mixed, nxt_inj = next_gr.read_from_normed(norm_next)
+            return h_next, mixed, nxt_inj
+
+        h_next = hyper + inject[:, :, None] * block_out[:, None, :]
+        hf = h_next.to(torch.float32)
+        r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + next_gr.eps)
+        norm_next = (hf * r).to(hyper.dtype) * next_gr.hc_norm_w.unsqueeze(0)
+        mixed, nxt_inj = next_gr.read_from_normed(norm_next)
+        return h_next, mixed, nxt_inj
 
 
 class HyperConnectionResidual:

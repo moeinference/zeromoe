@@ -280,34 +280,62 @@ def calibrate_bucket_kernels_and_cost_curve(
     elif getattr(model, "backend", "mlx") == "mlx" and getattr(moe0, "metal_bank", None) is not None:
         import mlx.core as mx
 
-        from zeromoe.kernels.apple_metal_moe import metal_moe_2plus2_forward, set_metal_bucket_per_slot
+        from zeromoe.kernels.apple_metal_moe import (
+            metal_moe_2plus2_forward,
+            set_metal_bucket_per_slot,
+            set_metal_bucket_simdmat,
+        )
 
         mbank = moe0.metal_bank
         for m_val in clean_b:
             x_m = mx.array(rng.standard_normal((m_val, h_dim)).astype(np.float16))
             e_m = mx.array(_sample_ids(m_val))
             w_m = mx.full((m_val, top_k), 1.0 / max(1, top_k), dtype=mx.float16)
-            if m_val == 1 or m_val > 4:
-                mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=(m_val == 1)))
-                t0 = time.perf_counter()
-                for _ in range(iters):
-                    mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=(m_val == 1)))
-                moe_ms[m_val] = ((time.perf_counter() - t0) * 1000.0) / iters
-            else:
+            if m_val == 1:
                 mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=True))
-                mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=False))
                 t0 = time.perf_counter()
                 for _ in range(iters):
                     mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=True))
-                ms_ps = ((time.perf_counter() - t0) * 1000.0) / iters
-
+                moe_ms[m_val] = ((time.perf_counter() - t0) * 1000.0) / iters
+            elif m_val < 4:
+                set_metal_bucket_per_slot(m_val, False)
+                mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=False))
                 t1 = time.perf_counter()
                 for _ in range(iters):
                     mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=False))
-                ms_dd = ((time.perf_counter() - t1) * 1000.0) / iters
-
+                moe_ms[m_val] = ((time.perf_counter() - t1) * 1000.0) / iters
+            else:
                 set_metal_bucket_per_slot(m_val, False)
-                moe_ms[m_val] = ms_dd
+                mx.eval(
+                    metal_moe_2plus2_forward(
+                        x_m, e_m, w_m, mbank, force_per_slot=False, use_simdgroup_matrix=False
+                    )
+                )
+                mx.eval(
+                    metal_moe_2plus2_forward(
+                        x_m, e_m, w_m, mbank, force_per_slot=False, use_simdgroup_matrix=True
+                    )
+                )
+                t1 = time.perf_counter()
+                for _ in range(iters):
+                    mx.eval(
+                        metal_moe_2plus2_forward(
+                            x_m, e_m, w_m, mbank, force_per_slot=False, use_simdgroup_matrix=False
+                        )
+                    )
+                ms_octa = ((time.perf_counter() - t1) * 1000.0) / iters
+
+                t2 = time.perf_counter()
+                for _ in range(iters):
+                    mx.eval(
+                        metal_moe_2plus2_forward(
+                            x_m, e_m, w_m, mbank, force_per_slot=False, use_simdgroup_matrix=True
+                        )
+                    )
+                ms_sm = ((time.perf_counter() - t2) * 1000.0) / iters
+                win_sm = ms_sm < ms_octa
+                set_metal_bucket_simdmat(m_val, win_sm)
+                moe_ms[m_val] = min(ms_octa, ms_sm)
 
     if 1 in moe_ms and moe_ms[1] > 1e-6:
         # Whole-step time blends ~55% MoE expert memory time + ~45% batch-flat dense/mixer time for M <= 12
