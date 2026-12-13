@@ -86,6 +86,7 @@ class TieredExpertPool:
         self.nocache_ssd = bool(nocache_ssd)
         self.max_ssd_per_step_1tok = 1
         self.max_ssd_per_step_spec = 2
+        self.top_lo_k: int | None = None
 
         # Auto-guarded precision rule: <128-expert dense-ish MoEs default to 4-bit cold unless turbo requested
         self.use_4bit_everywhere = (policy == "strict-int4") or (
@@ -663,13 +664,33 @@ class TieredExpertPool:
         if ssd_needed:
             if self.policy == "strict-int4":
                 tasks_hi = [(layer_idx, eid, idx) for idx, eid in enumerate(ssd_needed)]
-                tasks_lo = [(layer_idx, eid, idx) for idx, eid in enumerate(ssd_needed)]
                 self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, tasks_hi)
-                self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, tasks_lo)
+                if self.top_lo_k is None or int(self.top_lo_k) >= ids.shape[1]:
+                    lo_allowed: set[int] | None = None
+                elif int(self.top_lo_k) <= 0:
+                    lo_allowed = set()
+                else:
+                    lo_allowed = set()
+                    j_cap = int(self.top_lo_k)
+                    for row_i in range(ids.shape[0]):
+                        top_cols = np.argsort(-weights[row_i], kind="stable")[:j_cap]
+                        for col_i in top_cols:
+                            if ssd_mask_2d[row_i, col_i]:
+                                lo_allowed.add(int(ids[row_i, col_i]))
+                tasks_lo = [
+                    (layer_idx, eid, idx)
+                    for idx, eid in enumerate(ssd_needed)
+                    if lo_allowed is None or eid in lo_allowed
+                ]
+                if tasks_lo:
+                    self.telemetry.nvme_bytes_read += self.lo_reader.pread_batch(self.lo_arena, tasks_lo)
                 for idx, eid in enumerate(ssd_needed):
                     hi_e = parse_hi_record(self.hi_arena.read_slot_bytes(idx, self.layout.hi_record_bytes), self.layout)
-                    lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
-                    staged[eid] = promote_hi_and_lo_to_hot4(hi_e, lo_raw, self.layout)
+                    if lo_allowed is None or eid in lo_allowed:
+                        lo_raw = self.lo_arena.read_slot_bytes(idx, self.layout.lo_record_bytes)
+                        staged[eid] = promote_hi_and_lo_to_hot4(hi_e, lo_raw, self.layout)
+                    else:
+                        staged[eid] = hi_e
             else:
                 lru = self._ssd_lru[layer_idx]
                 disk_misses: list[int] = []

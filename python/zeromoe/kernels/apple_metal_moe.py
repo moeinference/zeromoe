@@ -932,6 +932,7 @@ class Metal2Plus2LayerBank:
     inter_dim: int
     has_nested_lo: bool = False
     skip_lo_plane: bool = False
+    top_lo_k: int | None = None
     cold_lo_w13: Any = None  # uint32 [N_cold, 2*N, K // 16]
     cold_lo_w2: Any = None  # uint32 [N_cold, K, N // 16]
 
@@ -953,17 +954,40 @@ def _merge_hi_lo_mlx(hi_w: Any, lo_w: Any) -> Any:
 def _materialize_nested_active_metal_bank(
     bank: Metal2Plus2LayerBank,
     expert_ids: Any,
+    scores: Any | None = None,
 ) -> tuple[Metal2Plus2LayerBank, Any]:
-    """On-the-fly fuse ONLY the deduplicated active cold experts' `Hi + Lo` planes into exact 4-bit for verify."""
-    mx.eval(expert_ids)
+    """On-the-fly fuse deduplicated active (or PagedMoE top-`J`) cold experts' `Hi + Lo` planes into exact 4-bit."""
+    top_k = int(expert_ids.shape[-1])
+    raw_top_lo = getattr(bank, "top_lo_k", None)
+    eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
+    if eff_top_lo <= 0:
+        return bank, expert_ids
+
+    if scores is not None and eff_top_lo < top_k:
+        mx.eval(expert_ids, scores)
+        sc_2d = np.asarray(scores, dtype=np.float32).reshape(-1, top_k)
+    else:
+        mx.eval(expert_ids)
+        sc_2d = None
+
     e_np = np.asarray(expert_ids, dtype=np.int32)
     orig_shape = e_np.shape
-    flat = e_np.reshape(-1)
+    e_2d = e_np.reshape(-1, top_k).copy()
     is_hot_np = np.asarray(bank.is_hot_lut, dtype=np.uint32)
     slot_np = np.asarray(bank.slot_lut, dtype=np.uint32)
     num_e = len(is_hot_np)
 
-    uniq = np.unique(flat)
+    if sc_2d is not None and eff_top_lo < top_k:
+        promote_mask = np.zeros_like(e_2d, dtype=bool)
+        for row_i in range(e_2d.shape[0]):
+            top_cols = np.argsort(-sc_2d[row_i], kind="stable")[:eff_top_lo]
+            promote_mask[row_i, top_cols] = True
+        cand = e_2d[promote_mask]
+    else:
+        promote_mask = None
+        cand = e_2d.reshape(-1)
+
+    uniq = np.unique(cand)
     uniq = uniq[(uniq >= 0) & (uniq < num_e)]
     cold_e = uniq[is_hot_np[uniq] == 0]
     if cold_e.size == 0:
@@ -982,11 +1006,24 @@ def _materialize_nested_active_metal_bank(
     hot_s2 = mx.concatenate([bank.hot_s2, bank.cold_s2[c_idx]], axis=0)
     hot_z2 = mx.concatenate([bank.hot_z2, bank.cold_z2[c_idx]], axis=0)
 
-    new_is_hot = is_hot_np.copy()
-    new_slot = slot_np.copy()
-    for e, rel_idx in cold_seen.items():
-        new_is_hot[e] = 1
-        new_slot[e] = n_hot + rel_idx
+    if promote_mask is not None:
+        # Append virtual hot IDs `num_e + rel_idx` so top-J slots get exact 4-bit while tail slots keep Hi-2.5b!
+        n_prom = len(cold_e)
+        new_is_hot = np.concatenate([is_hot_np, np.ones((n_prom,), dtype=np.uint32)], axis=0)
+        new_slot = np.concatenate([slot_np, np.arange(n_hot, n_hot + n_prom, dtype=np.uint32)], axis=0)
+        for row_i in range(e_2d.shape[0]):
+            for col_i in range(top_k):
+                if promote_mask[row_i, col_i]:
+                    ev = int(e_2d[row_i, col_i])
+                    rel = cold_seen.get(ev)
+                    if rel is not None:
+                        e_2d[row_i, col_i] = num_e + rel
+    else:
+        new_is_hot = is_hot_np.copy()
+        new_slot = slot_np.copy()
+        for e, rel_idx in cold_seen.items():
+            new_is_hot[e] = 1
+            new_slot[e] = n_hot + rel_idx
 
     tmp_bank = Metal2Plus2LayerBank(
         is_hot_lut=mx.array(new_is_hot),
@@ -1006,7 +1043,7 @@ def _materialize_nested_active_metal_bank(
         hidden_dim=bank.hidden_dim,
         inter_dim=bank.inter_dim,
     )
-    return tmp_bank, mx.array(e_np.reshape(orig_shape))
+    return tmp_bank, mx.array(e_2d.reshape(orig_shape))
 
 
 _METAL_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
@@ -1034,7 +1071,7 @@ def metal_moe_2plus2_forward(
         raise RuntimeError("MLX is required for metal_moe_2plus2_forward")
 
     if bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None:
-        bank, expert_ids = _materialize_nested_active_metal_bank(bank, expert_ids)
+        bank, expert_ids = _materialize_nested_active_metal_bank(bank, expert_ids, scores=scores)
 
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim

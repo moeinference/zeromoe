@@ -172,3 +172,61 @@ def test_routing_memo_table_tree_lookup_and_prefill_recording(tmp_path: Path) ->
     lin = make_linear_tree_plan([22, 33, 44])
     _, _, hits = eng.routing_memo.lookup_tree_cold_experts(11, lin, model.pool.tier_map)
     assert hits == 3
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("mlx", marks=pytest.mark.skipif(not HAS_MLX, reason="No MLX")),
+        pytest.param("torch", marks=pytest.mark.skipif(not HAS_TORCH, reason="No PyTorch")),
+    ],
+)
+def test_dynamic_top_lo_k_reconstructs_exact_4bit_for_top_j_and_unbiased_hi_for_tail(
+    tmp_path: Path, backend: str
+) -> None:
+    """Verify PagedMoE dynamic `top_lo_k` (`J=0, 1, top_k`) blends exact 4-bit top-J with unbiased `+1.5` Hi tail."""
+    slab_dir = tmp_path / "qwen4_paged_lo.zmoe"
+    _build_synthetic_qwen4_slab(slab_dir)
+
+    model_l = HybridMoEModel.from_zmoe(slab_dir, profile="L", memory_budget_gb=4.0, backend=backend)
+    model_m = HybridMoEModel.from_zmoe(
+        slab_dir, profile="M", memory_budget_gb=4.0, mix_hbm_hot_ratio=0.25, backend=backend
+    )
+    model_n = HybridMoEModel.from_zmoe(slab_dir, profile="N", memory_budget_gb=4.0, backend=backend)
+    top_k = int(model_n.manifest.top_k)
+    assert top_k >= 2
+
+    eval_seq = [5, 12, 27, 41, 63, 18]
+    lg_l = model_l.forward(eval_seq)
+    lg_m = model_m.forward(eval_seq)
+
+    def _to_np(t) -> np.ndarray:
+        if backend == "mlx":
+            import mlx.core as mx
+
+            mx.eval(t)
+            return np.asarray(t, dtype=np.float32)
+        return t.detach().cpu().float().numpy()
+
+    arr_l = _to_np(lg_l)
+    arr_m = _to_np(lg_m)
+
+    # J = 0 -> 0 lo-plane loads -> bit-identical to unbiased Hi-2.5b Profile M
+    model_n.reset_cache()
+    model_n.set_dynamic_top_lo_k(0)
+    arr_j0 = _to_np(model_n.forward(eval_seq))
+    assert float(np.max(np.abs(arr_j0 - arr_m))) < 1e-4
+
+    # J = top_k -> full 4-bit -> bit-identical to Profile L
+    model_n.reset_cache()
+    model_n.set_dynamic_top_lo_k(top_k)
+    arr_jk = _to_np(model_n.forward(eval_seq))
+    assert float(np.max(np.abs(arr_jk - arr_l))) < 1e-4
+
+    # J = 1 -> top-1 highest-weight expert per token gets exact 4-bit, tail gets unbiased Hi-2.5b
+    model_n.reset_cache()
+    model_n.set_dynamic_top_lo_k(1)
+    arr_j1 = _to_np(model_n.forward(eval_seq))
+    err_j0 = float(np.mean(np.abs(arr_j0 - arr_l)))
+    err_j1 = float(np.mean(np.abs(arr_j1 - arr_l)))
+    assert err_j1 < err_j0

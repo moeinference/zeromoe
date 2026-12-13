@@ -310,6 +310,23 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             if blk.moe.metal_bank is not None and blk.moe.metal_bank.has_nested_lo:
                 blk.moe.metal_bank.skip_lo_plane = skip
 
+    def set_dynamic_top_lo_k(self, top_lo_k: int | None) -> None:
+        """Configure PagedMoE (`arXiv:2611.03173`) dynamic `lo`-plane loading for top-`J` router-weighted experts."""
+        val = None if top_lo_k is None else max(0, int(top_lo_k))
+        changed = getattr(self.pool, "top_lo_k", None) != val
+        self.pool.top_lo_k = val
+        for blk in self.blocks:
+            if blk.moe.cuda_bank is not None:
+                if blk.moe.cuda_bank.top_lo_k != val:
+                    changed = True
+                blk.moe.cuda_bank.top_lo_k = val
+            if blk.moe.metal_bank is not None:
+                if blk.moe.metal_bank.top_lo_k != val:
+                    changed = True
+                blk.moe.metal_bank.top_lo_k = val
+        if changed and self._cg_enabled and self._cg_graphs:
+            self._reset_cuda_graphs()
+
     def set_router_record(self, enabled: bool) -> list[list[Any]]:
         """Start/stop tracing exact top-k ids per layer; returns the per-layer trace lists."""
         traces: list[list[Any]] = []

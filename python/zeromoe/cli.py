@@ -102,6 +102,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         help="Min top1-top2 logit margin during budgeted M>=2 verify; low-margin tokens fallback to exact M=1",
     )
     p.add_argument(
+        "--top-lo-k",
+        type=int,
+        default=None,
+        help="PagedMoE dynamic 2+2 precision: load lo-plane only for top-J router-weighted experts per token",
+    )
+    p.add_argument(
         "--mix-hbm-ratio",
         type=float,
         default=None,
@@ -302,6 +308,9 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
         mix_hbm_hot_ratio=mix_ratio,
     )
     no_spec = bool(getattr(args, "no_spec", False))
+    top_lo_k = getattr(args, "top_lo_k", None)
+    if top_lo_k is not None:
+        model.set_dynamic_top_lo_k(int(top_lo_k))
     max_seq = int(getattr(args, "max_seq_len", 8192))
     if model.backend == "torch":
         if bool(getattr(args, "deterministic", False)):

@@ -1924,6 +1924,7 @@ if HAS_TRITON:
         stage_lo_ptr,
         inter_out_ptr,
         num_e,
+        top_lo_k,
         INTER: tl.constexpr,
         K: tl.constexpr,
         TOP_K: tl.constexpr,
@@ -1934,10 +1935,11 @@ if HAS_TRITON:
         HAS_STAGE: tl.constexpr,
         HAS_LO: tl.constexpr,
     ) -> None:
-        """128B PCIe-TLP-coalesced per-slot Cold Hi-2bit / Nested `2+2` Exact-4bit W13+SwiGLU GEMV."""
+        """128B PCIe-TLP-coalesced per-slot Cold Hi-2bit / PagedMoE `top_lo_k` Nested `2+2` W13+SwiGLU GEMV."""
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
         x_base = (slot_i // TOP_K) * K
+        slot_uses_lo = HAS_LO and ((slot_i % TOP_K) < top_lo_k)
 
         eid = tl.load(expert_ids_ptr + slot_i).to(tl.int32)
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
@@ -1981,7 +1983,7 @@ if HAS_TRITON:
 
             col_w = (g0 * 4 + offs_w)[None, :]
             col_g = (g0 + offs_gs)[None, :]
-            if HAS_LO:
+            if slot_uses_lo:
                 pg = tl.load(
                     cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                 )
@@ -2088,7 +2090,7 @@ if HAS_TRITON:
             dot_uw = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
             for j in tl.static_range(16):
                 x_j = tl.sum(x_w * (tl.arange(0, 16)[None, :] == j).to(tl.float32), axis=1)
-                if HAS_LO:
+                if slot_uses_lo:
                     qg = ((((pg >> (j * 2)) & 0x3) << 2) | ((lg >> (j * 2)) & 0x3)).to(tl.float32)
                     qu = ((((pu >> (j * 2)) & 0x3) << 2) | ((lu >> (j * 2)) & 0x3)).to(tl.float32)
                 else:
@@ -2131,8 +2133,10 @@ if HAS_TRITON:
         stage_lo_ptr,
         slot_out_ptr,
         num_e,
+        top_lo_k,
         N: tl.constexpr,
         K: tl.constexpr,
+        TOP_K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         ZERO_UNMAPPED: tl.constexpr,
@@ -2142,6 +2146,7 @@ if HAS_TRITON:
     ) -> None:
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
+        slot_uses_lo = HAS_LO and ((slot_i % TOP_K) < top_lo_k)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_n = offs_n < N
 
@@ -2187,7 +2192,7 @@ if HAS_TRITON:
 
             col_w = (g0 * 4 + offs_w)[None, :]
             col_g = (g0 + offs_gs)[None, :]
-            if HAS_LO:
+            if slot_uses_lo:
                 packed = tl.load(
                     cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                 )
@@ -2246,7 +2251,7 @@ if HAS_TRITON:
             dot_w = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
             for j in tl.static_range(16):
                 a_j = tl.sum(a_w * (tl.arange(0, 16)[None, :] == j).to(tl.float32), axis=1)
-                if HAS_LO:
+                if slot_uses_lo:
                     qw = ((((packed >> (j * 2)) & 0x3) << 2) | ((lo_p >> (j * 2)) & 0x3)).to(tl.float32)
                 else:
                     qw = ((packed >> (j * 2)) & 0x3).to(tl.float32)
@@ -2409,6 +2414,16 @@ class CudaPingPongColdPrefetcher:
         """Multi-token `ExpertFlow` `l -> l+1` deduplicated cold-miss prefetch (`M=1..12`, `0` CPU sync)."""
         if not (HAS_TRITON and bank.has_cold and bank.cold_w13 is not None):
             return
+        raw_top_lo_pf = getattr(bank, "top_lo_k", None)
+        if bank.has_nested_lo and raw_top_lo_pf is not None and int(raw_top_lo_pf) <= 0:
+            return
+        if (
+            bank.has_nested_lo
+            and raw_top_lo_pf is not None
+            and pred_ids_2d.ndim == 2
+            and int(raw_top_lo_pf) < int(pred_ids_2d.shape[1])
+        ):
+            pred_ids_2d = pred_ids_2d[:, : int(raw_top_lo_pf)].contiguous()
         eff_cap = self.top_m if max_copy is None else max(1, min(self.top_m, int(max_copy)))
         flat = pred_ids_2d.reshape(-1)
         n_slots = int(flat.shape[0])
@@ -2475,6 +2490,12 @@ class CudaPingPongColdPrefetcher:
         """Enqueue GPU-driven PCIe UVA -> HBM copy of predicted cold experts for layer `l+1` on `self.stream`."""
         if not (HAS_TRITON and bank.has_cold and bank.cold_w13 is not None):
             return
+        raw_top_lo_pf1 = getattr(bank, "top_lo_k", None)
+        if bank.has_nested_lo and raw_top_lo_pf1 is not None:
+            if int(raw_top_lo_pf1) <= 0:
+                return
+            if int(raw_top_lo_pf1) < int(pred_ids_1d.shape[0]):
+                pred_ids_1d = pred_ids_1d[: int(raw_top_lo_pf1)]
         p = parity & 1
         num_e = int(bank.tier_map.shape[0])
         m = min(self.top_m, int(pred_ids_1d.shape[0]))
@@ -2632,6 +2653,15 @@ class CudaTwoStreamMoERunner:
             return torch.zeros((m_tok, k_dim), device=x.device, dtype=x.dtype)
 
         use_bf16 = x.dtype == torch.bfloat16
+        raw_top_lo = getattr(bank, "top_lo_k", None)
+        eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
+        use_nested = bool(
+            bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
+        )
+        if use_nested and eff_top_lo < top_k:
+            sc_sorted, ord_idx = torch.sort(scores, dim=-1, descending=True)
+            expert_ids = torch.gather(expert_ids, -1, ord_idx)
+            scores = sc_sorted
         e_flat = expert_ids.to(torch.int32).contiguous().view(-1)
         sc_flat = scores.contiguous().view(-1)
 
@@ -2644,12 +2674,10 @@ class CudaTwoStreamMoERunner:
             self._scratch_inter = torch.empty((max(num_slots, self.max_slots), inter), device=x.device, dtype=x.dtype)
         inter_buf = self._scratch_inter[:num_slots]
 
-        use_nested = bool(bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None)
-
-        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` + calibrated small-`M` buckets): 0 bitmask CTA, 0 atomics!
+        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
         use_per_slot = (
-            (m_tok == 1)
-            if force_per_slot is None and m_tok == 1
+            True
+            if (m_tok == 1 or (use_nested and eff_top_lo < top_k))
             else (
                 bool(force_per_slot)
                 if force_per_slot is not None
@@ -2731,6 +2759,7 @@ class CudaTwoStreamMoERunner:
                     s_lo13_m1,
                     inter_buf,
                     num_e,
+                    eff_top_lo,
                     INTER=inter,
                     K=k_dim,
                     TOP_K=top_k,
@@ -2762,8 +2791,10 @@ class CudaTwoStreamMoERunner:
                     s_lo2_m1,
                     m1_slot_out,
                     num_e,
+                    eff_top_lo,
                     N=k_dim,
                     K=inter,
+                    TOP_K=top_k,
                     BLOCK_N=m1_bn_w2,
                     GSTEP=gstep_2_m1,
                     ZERO_UNMAPPED=zero_unmapped,

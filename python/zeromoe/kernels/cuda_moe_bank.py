@@ -163,6 +163,7 @@ class Cuda2Plus2LayerBank:
     has_cold: bool = True
     has_nested_lo: bool = False
     skip_lo_plane: bool = False
+    top_lo_k: int | None = None
     cold_lo_w13: Any = None
     cold_lo_w2: Any = None
     _pinned_refs: tuple[Any, ...] = field(default=(), repr=False)
@@ -240,9 +241,18 @@ def reference_2plus2_moe_pytorch(
         w = zr.to(dev, torch.float32).unsqueeze(-1) + sc.to(dev, torch.float32).unsqueeze(-1) * q4
         return w.reshape(out_r, in_c)
 
-    use_nested = bool(bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None)
+    raw_top_lo = getattr(bank, "top_lo_k", None)
+    eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
+    use_nested = bool(
+        bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and eff_top_lo > 0
+    )
     for m in range(m_tok):
         xm = x[m].to(torch.float32)
+        if use_nested and eff_top_lo < top_k:
+            ord_m = torch.argsort(scores[m].to(torch.float32), descending=True, stable=True)
+            top_j_slots: set[int] | None = {int(v) for v in ord_m[:eff_top_lo].tolist()}
+        else:
+            top_j_slots = None
         for s in range(top_k):
             eid = int(expert_ids[m, s].item())
             sc_v = float(scores[m, s].item())
@@ -254,7 +264,7 @@ def reference_2plus2_moe_pytorch(
                 w2 = _deq_hot(bank.hot_w2[code], bank.hot_s2[code], bank.hot_z2[code], k_dim, inter)
             elif code <= -2:
                 c_slot = -(code + 2)
-                if use_nested:
+                if use_nested and (top_j_slots is None or s in top_j_slots):
                     w13 = _deq_nested(
                         bank.cold_w13[c_slot],
                         bank.cold_lo_w13[c_slot],
