@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from zeromoe.agent_launchers import SUPPORTED_AGENTS, cmd_agent_launcher
 from zeromoe.checkpoints import (
     ExpertRecordLayout,
     ZMoeManifest,
@@ -664,6 +665,10 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
+    if getattr(args, "slab", None) == "run":
+        from zeromoe.bench_suite import run_bench_cli
+
+        return run_bench_cli(args)
     suite = getattr(args, "suite", None)
     endpoint = getattr(args, "endpoint", None)
     if suite or endpoint:
@@ -878,7 +883,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.set_defaults(func=cmd_mcp)
 
     p_bench = sub.add_parser("bench", help="Run standard verifiable benchmarks (HumanEval, MT-Bench, SPEED, Zeta, SWE)")
-    p_bench.add_argument("slab", nargs="?", default=None, help="Path to <model>.zmoe directory (omit with --endpoint)")
+    p_bench.add_argument(
+        "slab",
+        nargs="?",
+        default=None,
+        help="Path to <model>.zmoe directory, or `run` for standardized `zmoe bench run <model>`",
+    )
+    p_bench.add_argument(
+        "target_model",
+        nargs="?",
+        default=None,
+        help="Model alias, HF repo, or .zmoe path when using `zmoe bench run <model>`",
+    )
+    p_bench.add_argument(
+        "--profiles",
+        default=None,
+        help="Comma-separated profiles for `bench run` (e.g. L,N-FAST,M3,S)",
+    )
+    p_bench.add_argument("--runs", type=int, default=3, help="Repetitions per context length for `bench run`")
+    p_bench.add_argument(
+        "--ctx-lengths",
+        default="512,4096",
+        help="Comma-separated context lengths for `bench run`",
+    )
+    p_bench.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help="Verify deterministic greedy exact-match parity against 1-tok",
+    )
+    p_bench.add_argument("--ppl-eval-text", default=None, help="Custom evaluation text or file path for PPL/KLD")
+    p_bench.add_argument(
+        "--ppl-wikitext2",
+        action="store_true",
+        help="Evaluate WikiText-2 perplexity and forward KLD vs Profile L",
+    )
     p_bench.add_argument(
         "--suite",
         choices=["humaneval", "mt-bench", "speed-bench", "zeta-edit", "swe-multiturn", "roofline-ctx", "all"],
@@ -898,6 +936,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--md-out", default=None, help="Save Markdown benchmark report to path")
     _add_runtime_flags(p_bench)
     p_bench.set_defaults(func=cmd_bench)
+
+    for ag_name in SUPPORTED_AGENTS:
+        p_agent = sub.add_parser(
+            ag_name,
+            help=f"Launch `{ag_name}` against a local ZeroMoE /v1 + /v1/messages server",
+        )
+        p_agent.add_argument("model", help="Model alias, HF repo, or local .zmoe path")
+        p_agent.add_argument("--host", default="127.0.0.1")
+        p_agent.add_argument("--port", type=int, default=8000)
+        p_agent.add_argument(
+            "--dry-run-env",
+            action="store_true",
+            help="Print injected agent environment variables as JSON without launching",
+        )
+        p_agent.add_argument("--no-calibrate", action="store_true", help="Skip one-time offline Zipf calibration")
+        p_agent.add_argument("agent_args", nargs="*", help="Extra arguments forwarded to the agent binary after `--`")
+        _add_runtime_flags(p_agent)
+        p_agent.set_defaults(func=cmd_agent_launcher, agent_name=ag_name)
 
     p_ag = sub.add_parser(
         "bench-agentic",
