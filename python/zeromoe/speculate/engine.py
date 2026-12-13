@@ -599,6 +599,9 @@ class MoESpecEngine:
         finally:
             if rec_memo:
                 self.model.set_router_record(False)
+        first_tok = self._select_token(last_logits[0], temperature=temperature, allowed_token_ids=allowed_token_ids)
+        if self.model.backend == "mlx" and HAS_MLX:
+            mx.eval(last_hidden)
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         # On MLX Mode B unified memory, slice-updating 48 warm banks per prompt triggers Copy-on-Write buffer growth;
         # rely on offline Zipf calibration / explicit warm_session_experts() calls instead of per-prompt churn.
@@ -611,14 +614,14 @@ class MoESpecEngine:
             self.model.warm_session_experts(min_hits=2, keep_cpu_copy=False)
             self._res_masks = None
 
-        t_dec0 = time.perf_counter()
-        first_tok = self._select_token(last_logits[0], temperature=temperature, allowed_token_ids=allowed_token_ids)
         generated: list[int] = [first_tok]
         full_seq: list[int] = [*prompt_tokens, first_tok]
         sa.extend_tokens([first_tok])
         pda_state = json_pda_masker.advance_token_id(first_tok) if json_pda_masker is not None else None
         if on_tokens is not None:
             on_tokens([first_tok])
+
+        t_dec0 = time.perf_counter()
 
         if (eos_token_ids and first_tok in eos_token_ids) or (stop_check is not None and stop_check(generated)):
             decode_ms = (time.perf_counter() - t_dec0) * 1000.0
