@@ -579,7 +579,7 @@ class StandardGQAMixer(SequenceMixer):
                     self._v_cache,
                     valid,
                     self.scale,
-                    per_token=self.force_single_split,
+                    per_token=self.force_single_split and (not x.is_cuda),
                 )
             if gate is not None:
                 out = triton_gqa_sigmoid_gate(out, gate)
@@ -675,7 +675,7 @@ class StandardGQAMixer(SequenceMixer):
                 self._v_cache,
                 valid,
                 self.scale,
-                per_token=self.force_single_split,
+                per_token=self.force_single_split and (not x.is_cuda),
             )
             if gate is not None:
                 out = out * torch.sigmoid(gate)
@@ -716,7 +716,7 @@ class StandardGQAMixer(SequenceMixer):
             v_all,
             valid,
             self.scale,
-            per_token=self.force_single_split,
+            per_token=self.force_single_split and (not x.is_cuda),
         )
         if gate is not None:
             out = out * torch.sigmoid(gate)

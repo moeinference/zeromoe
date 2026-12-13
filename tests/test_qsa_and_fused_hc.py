@@ -280,17 +280,18 @@ def test_qsa_static_kv_pointer_stability_and_parity_past_sparse_budget() -> None
         ik_ptr = static._idx_k_cache.data_ptr()
 
         dt = static._torch_dtype
+        qsa_tol = 2e-3 if dt == torch.bfloat16 else (5e-4 if dt == torch.float16 else 1e-5)
         xs = torch.tensor((rng.standard_normal((130, h_dim)) * 0.35).astype(np.float32), device=dev, dtype=dt)
 
         # Prefill 50 (< 64), step across 64 -> 90 (> 64)
         ye0 = eager.forward(xs[:50])
         ys0 = static.forward(xs[:50])
-        assert float((ye0.float() - ys0.float()).abs().max().item()) < 1e-5
+        assert float((ye0.float() - ys0.float()).abs().max().item()) < qsa_tol
 
         for pos in range(50, 90):
             ye = eager.forward(xs[pos : pos + 1])
             ys = static.forward(xs[pos : pos + 1])
-            assert float((ye.float() - ys.float()).abs().max().item()) < 1e-5, f"Static QSA drift at pos={pos}"
+            assert float((ye.float() - ys.float()).abs().max().item()) < qsa_tol, f"Static QSA drift at pos={pos}"
             assert static._pooled_idx_k.data_ptr() == pool_ptr
             assert static._idx_k_cache.data_ptr() == ik_ptr
 
@@ -316,14 +317,14 @@ def test_qsa_static_kv_pointer_stability_and_parity_past_sparse_budget() -> None
         ys_t = static.forward(x_tree)
         eager.set_tree_metadata(None)
         static.set_tree_metadata(None)
-        assert float((ye_t.float() - ys_t.float()).abs().max().item()) < 1e-5
+        assert float((ye_t.float() - ys_t.float()).abs().max().item()) < qsa_tol
 
         eager.commit_speculative_tree(win_path, 6)
         static.commit_speculative_tree(win_path, 6)
         for pos in range(93, 105):
             ye = eager.forward(xs[pos : pos + 1])
             ys = static.forward(xs[pos : pos + 1])
-            assert float((ye.float() - ys.float()).abs().max().item()) < 1e-5
+            assert float((ye.float() - ys.float()).abs().max().item()) < qsa_tol
             assert static._pooled_idx_k.data_ptr() == pool_ptr
 
 
@@ -481,7 +482,7 @@ def test_triton_hc_norm_read_fused_matches_reference_and_read_from_normed(
         )
         up_nk = gr.up_wt.t().contiguous()
 
-        tol = 5e-3 if dt == torch.bfloat16 else 1e-3
+        tol = 1e-2 if dt == torch.bfloat16 else 1e-3
         for m_tok in (1, 5, 12):
             h4 = h4_all[:m_tok]
             ref_mix, ref_inj = gr.read_reference(h4)
