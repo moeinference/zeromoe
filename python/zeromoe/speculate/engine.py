@@ -684,7 +684,8 @@ class MoESpecEngine:
                 elif self.sketch_oracle is not None and draft_src == "mtp":
                     early_cold = self.sketch_oracle.predicted_cold_by_layer(active_tree.tokens[1:])
                 if self.elb is not None and (
-                    self.model.has_selective_cold_cache or ((not self.model.is_mode_a) and self.enable_ssd_prefetch)
+                    self.model.has_selective_cold_cache
+                    or (bool(early_cold) and (not self.model.is_mode_a) and self.enable_ssd_prefetch)
                 ):
                     self.elb.arm_belady_pins_and_prefetch(
                         active_tree.tokens[1:],

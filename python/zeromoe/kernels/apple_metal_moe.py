@@ -1850,7 +1850,7 @@ def metal_moe_2plus2_forward(
             _METAL_ALLOW_SIMDMAT
             and (not eff_per_slot)
             and (num_tok >= 4)
-            and (_METAL_BUCKET_SIMDMAT.get(num_tok, False) or num_slots > 256)
+            and _METAL_BUCKET_SIMDMAT.get(num_tok, False)
         )
 
     if eff_simdmat:
