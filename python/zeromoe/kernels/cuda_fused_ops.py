@@ -238,6 +238,7 @@ if HAS_FUSED_TRITON:
         H: tl.constexpr,
         DV: tl.constexpr,
         USE_BF16: tl.constexpr,
+        USE_SIGMOID: tl.constexpr = False,
     ) -> None:
         t = tl.program_id(0)
         h = tl.program_id(1)
@@ -247,8 +248,8 @@ if HAS_FUSED_TRITON:
         w = tl.load(w_ptr + offs).to(tl.float32)
         inv = tl.rsqrt(tl.sum(y * y, axis=0) / DV + eps)
         y_norm = y * inv * w
-        z_silu = z * tl.sigmoid(z)
-        res = y_norm * z_silu
+        z_act = tl.sigmoid(z) if USE_SIGMOID else (z * tl.sigmoid(z))
+        res = y_norm * z_act
         res_out = res.to(tl.bfloat16) if USE_BF16 else res.to(tl.float16)
         tl.store(out_ptr + t * (H * DV) + h * DV + offs, res_out)
 
@@ -905,7 +906,15 @@ def triton_gdn_pre_scan(
 
 
 def triton_gdn_out_norm_silu(
-    y_f32: Any, proj: Any, out_norm_w: Any, eps: float, qkv_dim: int, num_heads: int, dv: int
+    y_f32: Any,
+    proj: Any,
+    out_norm_w: Any,
+    eps: float,
+    qkv_dim: int,
+    num_heads: int,
+    dv: int,
+    *,
+    output_gate_type: str = "silu",
 ) -> Any:
     t_len = int(y_f32.shape[0])
     out = torch.empty((t_len, num_heads * dv), device=y_f32.device, dtype=proj.dtype)
@@ -920,6 +929,7 @@ def triton_gdn_out_norm_silu(
         H=num_heads,
         DV=dv,
         USE_BF16=proj.dtype == torch.bfloat16,
+        USE_SIGMOID=(output_gate_type == "sigmoid"),
         num_warps=4,
     )
     return out

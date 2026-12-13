@@ -93,6 +93,8 @@ class CUDAGraphDecodeMixin:
             self._cg_gdn_commit_graphs.clear()
         if hasattr(self, "_cg_gdn_wy_commit_meta"):
             self._cg_gdn_wy_commit_meta["graphs"].clear()
+            if HAS_TORCH and torch.cuda.is_available():
+                self._cg_gdn_wy_commit_meta["pool"] = torch.cuda.graph_pool_handle()
         if hasattr(self, "_dflash_captured_layers"):
             self._dflash_captured_layers = []
         self._spec_verify_hidden = None

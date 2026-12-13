@@ -471,9 +471,12 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                         "win_dev": torch.zeros((1,), device=self.device, dtype=torch.int64),
                         "path_cpu": torch.zeros((max_c,), dtype=torch.int32).pin_memory(),
                         "win_cpu": torch.zeros((1,), dtype=torch.int64).pin_memory(),
+                        "pool": torch.cuda.graph_pool_handle(),
                         "graphs": {},
                     }
                 c_meta = self._cg_gdn_wy_commit_meta
+                if "pool" not in c_meta:
+                    c_meta["pool"] = torch.cuda.graph_pool_handle()
                 c_meta["path_cpu"][:n_accepted].copy_(torch.tensor(accepted_path, dtype=torch.int32))
                 c_meta["win_cpu"][0] = win_slot
                 c_meta["path_dev"][:n_accepted].copy_(c_meta["path_cpu"][:n_accepted], non_blocking=True)
@@ -504,7 +507,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                         gm._conv_buf.copy_(cb_b)
                     torch.cuda.synchronize()
                     cg_com = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(cg_com, pool=self._cg_pool):
+                    with torch.cuda.graph(cg_com, pool=c_meta["pool"]):
                         _wy_commit_body()
                     for gm, st_b, cb_b in zip(gdn_mixers, saved_st, saved_cb, strict=True):
                         gm._state.copy_(st_b)

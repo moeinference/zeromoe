@@ -610,8 +610,10 @@ class GatedDeltaNetMixer(SequenceMixer):
             and x.is_cuda
             and self.conv_kernel == 4
             and self.dk <= 256
+            and self.dv > 0
+            and (self.dv & (self.dv - 1)) == 0
             and self.per_head_out_norm
-            and self.output_gate_type == "silu"
+            and self.output_gate_type in ("silu", "sigmoid")
             and ((not self._spec_active) or (t_len >= 2 and self._cg_ring_cap > 0 and t_len <= self._cg_ring_cap))
         )
         if use_fused_gdn:
@@ -673,11 +675,32 @@ class GatedDeltaNetMixer(SequenceMixer):
                 )
             self._pos += t_len
             y_gated = triton_gdn_out_norm_silu(
-                y_f32, proj, self.out_norm.weight, self.out_norm.eps, self.qkv_dim, self.num_heads, self.dv
+                y_f32,
+                proj,
+                self.out_norm.weight,
+                self.out_norm.eps,
+                self.qkv_dim,
+                self.num_heads,
+                self.dv,
+                output_gate_type=self.output_gate_type,
             )
             return self.out_proj_lin(y_gated)
 
-        if self._spec_active and not self._ring_states:
+        use_static_wy = (
+            self._spec_active
+            and t_len >= 2
+            and self._cg_ring_cap > 0
+            and t_len <= self._cg_ring_cap
+            and self._cg_wy_u is not None
+        )
+        use_static_ring = (
+            self._spec_active
+            and t_len >= 2
+            and self._cg_ring_cap > 0
+            and t_len <= self._cg_ring_cap
+            and self._cg_ring_state is not None
+        )
+        if self._spec_active and (not use_static_wy) and (not use_static_ring) and not self._ring_states:
             # Ensure base snapshot `(S_0, conv_0, pos_0)` is at slot 0 whenever falling back from `_cg_ring_cap`
             # (e.g. sequential `t_len == 1` RSS/BitPlane-Hi self-drafting or `t_len > _cg_ring_cap`).
             self._ring_states.append(self._clone_pair())
@@ -719,31 +742,54 @@ class GatedDeltaNetMixer(SequenceMixer):
                 q_norm = q_norm.repeat_interleave(self.kv_rep, dim=1)
                 k_norm = k_norm.repeat_interleave(self.kv_rep, dim=1)
             sp = F.softplus(a_raw + self.dt_bias[None, :])
-            alphas = torch.exp(self.neg_exp_a[None, :] * sp)[:, :, None, None]
-            betas = torch.sigmoid(b_raw)[:, :, None, None]
-
-            node_states: list[Any] = []
-            outs = []
-            base_pos = self._pos
-            for t in range(t_len):
-                p = parent_list[t]
-                st_prev = self._state if p < 0 else node_states[p]
-                decayed = alphas[t] * st_prev
-                kt = k_norm[t]
-                qt = q_norm[t]
-                vt = v_all[t]
-                pred_v = torch.bmm(decayed, kt.unsqueeze(-1)).squeeze(-1)
-                delta_v = vt - pred_v
-                st_cur = decayed + betas[t] * delta_v.unsqueeze(-1) * kt.unsqueeze(1)
-                ot = torch.bmm(st_cur, qt.unsqueeze(-1)).squeeze(-1)
-                node_states.append(st_cur)
-                outs.append(ot)
-                if self._cg_ring_cap > 0 and self._cg_ring_state is not None and t_len <= self._cg_ring_cap:
-                    self._cg_ring_state[t + 1].copy_(st_cur)
+            alphas_2d_t = torch.exp(self.neg_exp_a[None, :] * sp)
+            betas_2d_t = torch.sigmoid(b_raw)
+            if use_static_wy:
+                t_par_dev = t_meta.get("parent_dev")
+                if t_par_dev is None:
+                    t_par_dev = torch.tensor(parent_list, device=x.device, dtype=torch.int32)
+                self._cg_wy_k[:t_len].copy_(k_norm)
+                self._cg_wy_alpha[:t_len].copy_(alphas_2d_t)
+                y_f32, _ = triton_gdn_wy_tree_scan(
+                    q_norm,
+                    k_norm,
+                    v_all,
+                    alphas_2d_t,
+                    betas_2d_t,
+                    self._state,
+                    tree_parent_idx=t_par_dev,
+                    u_dst=self._cg_wy_u[:t_len],
+                )
+                for t in range(t_len):
                     self._cg_ring_conv[t + 1].copy_(post_cbs[t])
-                else:
-                    self._ring_states.append((st_cur.clone(), post_cbs[t].clone(), base_pos + t + 1))
-            y = torch.stack(outs, dim=0).to(x.dtype)
+                self._pos += t_len
+                y = y_f32.to(x.dtype)
+            else:
+                alphas = alphas_2d_t[:, :, None, None]
+                betas = betas_2d_t[:, :, None, None]
+                node_states: list[Any] = []
+                outs = []
+                base_pos = self._pos
+                for t in range(t_len):
+                    p = parent_list[t]
+                    st_prev = self._state if p < 0 else node_states[p]
+                    decayed = alphas[t] * st_prev
+                    kt = k_norm[t]
+                    qt = q_norm[t]
+                    vt = v_all[t]
+                    pred_v = torch.bmm(decayed, kt.unsqueeze(-1)).squeeze(-1)
+                    delta_v = vt - pred_v
+                    st_cur = decayed + betas[t] * delta_v.unsqueeze(-1) * kt.unsqueeze(1)
+                    ot = torch.bmm(st_cur, qt.unsqueeze(-1)).squeeze(-1)
+                    node_states.append(st_cur)
+                    outs.append(ot)
+                    if use_static_ring:
+                        self._cg_ring_state[t + 1].copy_(st_cur)
+                        self._cg_ring_conv[t + 1].copy_(post_cbs[t])
+                    else:
+                        self._ring_states.append((st_cur.clone(), post_cbs[t].clone(), base_pos + t + 1))
+                self._pos += t_len
+                y = torch.stack(outs, dim=0).to(x.dtype)
             z_act = torch.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else F.silu(z_gate)
             if self.per_head_out_norm:
                 y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
@@ -773,7 +819,23 @@ class GatedDeltaNetMixer(SequenceMixer):
         alphas_2d = torch.exp(self.neg_exp_a[None, :] * sp)
         betas_2d = torch.sigmoid(b_raw)
 
-        if HAS_TRITON and x.is_cuda and self.dk <= 256:
+        if use_static_wy:
+            self._cg_wy_k[:t_len].copy_(k_norm)
+            self._cg_wy_alpha[:t_len].copy_(alphas_2d)
+            y_f32, _ = triton_gdn_wy_tree_scan(
+                q_norm,
+                k_norm,
+                v_all,
+                alphas_2d,
+                betas_2d,
+                self._state,
+                u_dst=self._cg_wy_u[:t_len],
+            )
+            for t in range(t_len):
+                self._cg_ring_conv[t + 1].copy_(padded[t + 1 : t + self.conv_kernel])
+            self._pos += t_len
+            y = y_f32.to(x.dtype)
+        elif HAS_TRITON and x.is_cuda and self.dk <= 256:
             y_f32, st_out, ring_out = triton_gdn_recurrent_scan(
                 q_norm,
                 k_norm,
@@ -784,7 +846,7 @@ class GatedDeltaNetMixer(SequenceMixer):
                 save_ring=self._spec_active,
             )
             if self._spec_active and ring_out is not None:
-                if self._cg_ring_cap > 0 and self._cg_ring_state is not None and t_len <= self._cg_ring_cap:
+                if use_static_ring:
                     self._cg_ring_state[1 : t_len + 1].copy_(ring_out)
                     for t in range(t_len):
                         self._cg_ring_conv[t + 1].copy_(padded[t + 1 : t + self.conv_kernel])

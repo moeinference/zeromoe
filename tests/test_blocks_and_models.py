@@ -806,3 +806,78 @@ def test_metal_simdgroup_matrix_2plus2_moe_matches_octa_and_per_slot(tmp_path: P
         mx.eval(out_ref, out_simd)
         diff = float(np.max(np.abs(np.asarray(out_ref, dtype=np.float32) - np.asarray(out_simd, dtype=np.float32))))
         assert diff < 3e-3, f"m_tok={m_tok} max_diff={diff}"
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required")
+def test_gdn_static_spec_ring_tree_wy_with_sigmoid_output_gate() -> None:
+    import torch
+
+    from zeromoe.blocks.gdn import GatedDeltaNetMixer, set_gdn_tree_wy_enabled
+
+    rng = np.random.default_rng(1337)
+    h_dim, num_h, num_kh, dk, dv = 64, 4, 2, 16, 16
+    qkv_d = 2 * num_kh * dk + num_h * dv
+    z_d = num_h * dv
+    in_w = (rng.standard_normal((qkv_d + z_d + 2 * num_h, h_dim)) * 0.05).astype(np.float32)
+    conv_w = (rng.standard_normal((qkv_d, 4)) * 0.08).astype(np.float32)
+    on_w = np.ones((dv,), dtype=np.float32)
+    op_w = (rng.standard_normal((h_dim, z_d)) * 0.05).astype(np.float32)
+    dt_b = rng.uniform(-0.2, 0.2, size=(num_h,)).astype(np.float32)
+    a_lg = rng.uniform(0.1, 1.0, size=(num_h,)).astype(np.float32)
+
+    set_gdn_tree_wy_enabled(True)
+    devs = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devs:
+        g_ref = GatedDeltaNetMixer(
+            hidden_dim=h_dim,
+            num_heads=num_h,
+            num_k_heads=num_kh,
+            head_k_dim=dk,
+            head_v_dim=dv,
+            in_proj_w=in_w,
+            conv_w=conv_w,
+            out_norm_w=on_w,
+            out_proj_w=op_w,
+            dt_bias=dt_b,
+            a_log=a_lg,
+            conv_kernel=4,
+            output_gate_type="sigmoid",
+            backend="torch",
+            device=dev,
+        )
+        g_spec = GatedDeltaNetMixer(
+            hidden_dim=h_dim,
+            num_heads=num_h,
+            num_k_heads=num_kh,
+            head_k_dim=dk,
+            head_v_dim=dv,
+            in_proj_w=in_w,
+            conv_w=conv_w,
+            out_norm_w=on_w,
+            out_proj_w=op_w,
+            dt_bias=dt_b,
+            a_log=a_lg,
+            conv_kernel=4,
+            output_gate_type="sigmoid",
+            backend="torch",
+            device=dev,
+        )
+        g_spec.enable_static_spec_ring(8)
+        dt = g_ref._torch_dtype
+        pref = torch.tensor(rng.standard_normal((6, h_dim)) * 0.4, device=dev, dtype=dt)
+        draft = torch.tensor(rng.standard_normal((5, h_dim)) * 0.4, device=dev, dtype=dt)
+
+        _ = g_ref.forward(pref)
+        _ = g_spec.forward(pref)
+
+        y_r0 = g_ref.forward(draft[0:1])
+        y_r1 = g_ref.forward(draft[1:2])
+
+        g_spec.begin_speculative(save_base_state=False)
+        y_s = g_spec.forward(draft)
+        g_spec.commit_speculative(2, 5)
+
+        assert float((y_s[0:1].float() - y_r0.float()).abs().max().item()) < 2e-3
+        assert float((y_s[1:2].float() - y_r1.float()).abs().max().item()) < 2e-3
+        assert float((g_spec._state - g_ref._state).abs().max().item()) < 1e-4
+        assert float((g_spec._conv_buf.float() - g_ref._conv_buf.float()).abs().max().item()) < 1e-4
