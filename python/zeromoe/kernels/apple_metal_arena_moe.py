@@ -14,8 +14,12 @@ import numpy as np
 from zeromoe._rs import py_pack_moe_octa_units
 from zeromoe.kernels.apple_metal_moe import (
     HAS_MLX,
+    Metal2p1p1LayerBank,
     Metal2Plus2LayerBank,
     _get_params,
+    detect_apple_metal_nax_support,
+    get_apple_metal_backend_label,
+    metal_moe_2p1p1_forward,
     metal_w2_slot_sum_epilogue,
 )
 
@@ -910,3 +914,44 @@ def metal_moe_2plus2_arena_forward(
         residual=residual,
     )
     return out_2d.reshape(*orig_prefix, k_dim)
+
+
+def metal_moe_2p1p1_arena_forward(
+    x: Any,
+    encoded_ids: Any,
+    scores: Any,
+    bank: Metal2p1p1LayerBank,
+    arena_u32: Any | None = None,
+    arena_stride_u32: int = 0,
+    *,
+    plane_mode: int = 2,
+    backend: str | None = None,
+    shared_out: Any | None = None,
+    shared_gate_logit: Any | None = None,
+    residual: Any | None = None,
+) -> Any:
+    """Unified `.zmoe v2` `2+1+1` + `FP16` outlier Arena forward (`Metal 4 NAX` or `simdgroup_matrix`)."""
+    if not HAS_MLX:
+        raise RuntimeError("MLX is required for metal_moe_2p1p1_arena_forward")
+    _ = (arena_u32, arena_stride_u32)
+    eids_mx = encoded_ids if not isinstance(encoded_ids, np.ndarray) else mx.array(encoded_ids, dtype=mx.int32)
+    sc_mx = scores if not isinstance(scores, np.ndarray) else mx.array(scores, dtype=x.dtype)
+    return metal_moe_2p1p1_forward(
+        x,
+        eids_mx,
+        sc_mx,
+        bank,
+        plane_mode=plane_mode,
+        backend=backend,
+        shared_out=shared_out,
+        shared_gate_logit=shared_gate_logit,
+        residual=residual,
+    )
+
+
+__all__ = [
+    "detect_apple_metal_nax_support",
+    "get_apple_metal_backend_label",
+    "metal_moe_2p1p1_arena_forward",
+    "metal_moe_2plus2_arena_forward",
+]

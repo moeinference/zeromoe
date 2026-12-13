@@ -76,6 +76,7 @@ class TieredExpertPool:
         layer_warm_budgets: list[int] | None = None,
         layer_hot_masks: list[list[bool]] | None = None,
         use_entropy_budgets: bool = False,
+        ssd_stripe_dirs: list[str | Path] | None = None,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
@@ -199,12 +200,21 @@ class TieredExpertPool:
         if self.manifest.hi_only and policy in ("strict-int4", "nested-4bit"):
             raise ValueError(f"Cannot use {policy} policy on a hi_only (2-bit) .zmoe slab")
 
+        self.ssd_stripe_dirs: list[Path] = [Path(d) for d in ssd_stripe_dirs] if ssd_stripe_dirs else []
+        hi_stripe_paths: list[str] | None = None
+        if self.ssd_stripe_dirs:
+            hi_stripe_paths = [
+                str(d if d.is_file() else (d / "experts_hi.bin"))
+                for d in self.ssd_stripe_dirs
+            ]
+        self._hi_stripe_paths = hi_stripe_paths
         self.hi_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_hi.bin"),
             self.num_layers,
             self.num_experts,
             self.layout.hi_record_bytes,
             nocache=nocache_ssd,
+            stripe_paths=hi_stripe_paths,
         )
         self.lo_reader = PyNvmeSlabReader(
             str(self.slab_dir / "experts_lo.bin"),
@@ -257,9 +267,13 @@ class TieredExpertPool:
                 self.num_experts,
                 self.layout.hi_record_bytes,
                 nocache=nocache_ssd,
+                stripe_paths=self._hi_stripe_paths,
             )
             if self.use_direct_arena
             else None
+        )
+        self._w13_hi_bytes = (
+            self.layout.w13_hi_bytes + self.layout.w13_scale_bytes + self.layout.w13_zero_bytes
         )
         ring_max_units = max(4096, 512 * max(8, getattr(self.manifest, "top_k", 8)))
         self.arena_meta_ring: PyArenaMetadataRing | None = (
@@ -376,6 +390,18 @@ class TieredExpertPool:
         """Synchronize any in-flight zero-copy background `PyDirectArenaPrefetcher` job."""
         if self.direct_prefetcher is not None:
             self.telemetry.nvme_bytes_read += self.direct_prefetcher.wait()
+
+    def wait_direct_prefetch_phase_a(self) -> int:
+        """Wait until Phase A (`w13`) of the active 2-phase SSD wave finishes so `W13 + SwiGLU` can launch."""
+        if self.direct_prefetcher is None:
+            return 0
+        return int(self.direct_prefetcher.wait_phase_a())
+
+    def cancel_stale_prefetch(self, epoch: int | None = None) -> None:
+        """Abort remaining `512 KiB` chunks of a stale speculative lookahead wave via atomic epoch."""
+        if self.direct_prefetcher is not None:
+            target = int(self.direct_prefetcher.submitted_epoch() if epoch is None else epoch)
+            self.direct_prefetcher.cancel_stale_prefetch(target)
 
     def invalidate_direct_arena_cache(self) -> None:
         """Reset direct-arena SLRU slot mappings after `hi_arena` is used as scratch during tier population/swaps."""
@@ -558,7 +584,7 @@ class TieredExpertPool:
                 tasks.append((next_layer_idx, eid, ar_slot))
         if not tasks:
             return 0
-        self.direct_prefetcher.submit(self.hi_arena, tasks)
+        self.direct_prefetcher.submit_two_phase(self.hi_arena, tasks, self._w13_hi_bytes)
         return len(tasks)
 
     def populate_layer_warm(self, l_idx: int) -> None:

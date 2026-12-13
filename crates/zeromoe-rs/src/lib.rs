@@ -17,7 +17,8 @@ use bitplane_simd::{
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
 use nvme_pool::{
-    AlignedArena, ArenaMetadataRing, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker,
+    stripe_slot_for_expert, AlignedArena, ArenaMetadataRing, AsyncSlabPrefetcher, DirectArenaPrefetcher,
+    NvmeSlabFile, StageBankPacker,
 };
 use ple_mmap::PleMmapTable;
 use suffix_automaton::TokenSuffixAutomaton;
@@ -376,17 +377,26 @@ pub struct PyNvmeSlabReader {
 #[pymethods]
 impl PyNvmeSlabReader {
     #[new]
-    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, nocache=true))]
+    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, nocache=true, stripe_paths=None))]
     fn new(
         path: String,
         num_layers: usize,
         num_experts: usize,
         record_bytes: usize,
         nocache: bool,
+        stripe_paths: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        let inner = NvmeSlabFile::open(&PathBuf::from(path), num_layers, num_experts, record_bytes, nocache)
+        let paths: Vec<PathBuf> = match stripe_paths {
+            Some(sp) if !sp.is_empty() => sp.into_iter().map(PathBuf::from).collect(),
+            _ => vec![PathBuf::from(path)],
+        };
+        let inner = NvmeSlabFile::open_striped(&paths, num_layers, num_experts, record_bytes, nocache)
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(Self { inner })
+    }
+
+    fn num_stripes(&self) -> usize {
+        self.inner.num_stripes()
     }
 
     fn direct_active(&self) -> bool {
@@ -494,21 +504,61 @@ pub struct PyDirectArenaPrefetcher {
 #[pymethods]
 impl PyDirectArenaPrefetcher {
     #[new]
-    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, nocache=true))]
+    #[pyo3(signature = (path, num_layers, num_experts, record_bytes, nocache=true, stripe_paths=None))]
     fn new(
         path: String,
         num_layers: usize,
         num_experts: usize,
         record_bytes: usize,
         nocache: bool,
+        stripe_paths: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        let inner = DirectArenaPrefetcher::open(&PathBuf::from(path), num_layers, num_experts, record_bytes, nocache)
+        let paths: Vec<PathBuf> = match stripe_paths {
+            Some(sp) if !sp.is_empty() => sp.into_iter().map(PathBuf::from).collect(),
+            _ => vec![PathBuf::from(path)],
+        };
+        let inner = DirectArenaPrefetcher::open_striped(&paths, num_layers, num_experts, record_bytes, nocache)
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
 
     fn submit(&self, py: Python<'_>, arena: &PyAlignedArena, tasks: Vec<(usize, usize, usize)>) {
         py.allow_threads(|| self.inner.submit(&arena.inner, tasks));
+    }
+
+    fn submit_two_phase(
+        &self,
+        py: Python<'_>,
+        arena: &PyAlignedArena,
+        tasks: Vec<(usize, usize, usize)>,
+        w13_bytes: usize,
+    ) -> u64 {
+        py.allow_threads(|| self.inner.submit_two_phase(&arena.inner, tasks, w13_bytes))
+    }
+
+    fn wait_phase_a(&self, py: Python<'_>) -> PyResult<usize> {
+        py.allow_threads(|| self.inner.wait_phase_a())
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    fn cancel_stale_prefetch(&self, epoch: u64) {
+        self.inner.cancel_stale_prefetch(epoch);
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.inner.was_cancelled()
+    }
+
+    fn cancelled_waves(&self) -> u64 {
+        self.inner.cancelled_waves()
+    }
+
+    fn phase_a_completed_epoch(&self) -> u64 {
+        self.inner.phase_a_completed_epoch()
+    }
+
+    fn cancel_epoch(&self) -> u64 {
+        self.inner.cancel_epoch()
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<usize> {
@@ -908,6 +958,17 @@ fn py_pack_moe_octa_units<'py>(
     ))
 }
 
+#[pyfunction]
+fn py_stripe_slot(
+    layer_idx: usize,
+    expert_id: usize,
+    num_layers: usize,
+    num_experts: usize,
+    num_stripes: usize,
+) -> (usize, usize) {
+    stripe_slot_for_expert(layer_idx, expert_id, num_layers, num_experts, num_stripes)
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = (bytes_as_u32, bytes_as_u16);
@@ -918,6 +979,7 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_merge_hi_lo_to_int4, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_int4_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_stripe_slot, m)?)?;
     m.add_class::<PyAlignedArena>()?;
     m.add_class::<PyStageBankPacker>()?;
     m.add_class::<PyNvmeSlabReader>()?;

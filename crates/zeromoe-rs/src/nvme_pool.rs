@@ -8,13 +8,14 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub const PAGE_ALIGN: usize = 4096;
 pub const METAL_PAGE_ALIGN: usize = 16384;
+pub const SSD_CHUNK_BYTES: usize = 512 * 1024;
 #[cfg(target_os = "macos")]
 pub const DEFAULT_MAX_INFLIGHT_PREAD_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_os = "macos"))]
@@ -88,13 +89,89 @@ impl Drop for AlignedArena {
     }
 }
 
+#[inline]
+pub fn stripe_for_expert(layer_idx: usize, expert_id: usize, num_stripes: usize) -> usize {
+    if num_stripes <= 1 {
+        return 0;
+    }
+    let h = (layer_idx as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (expert_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) % num_stripes
+}
+
+/// Return `(stripe_idx, local_slot)` within that stripe for compact RAID-0 striped storage.
+pub fn stripe_slot_for_expert(
+    layer_idx: usize,
+    expert_id: usize,
+    num_layers: usize,
+    num_experts: usize,
+    num_stripes: usize,
+) -> (usize, usize) {
+    let n_s = num_stripes.max(1);
+    let target_s = stripe_for_expert(layer_idx, expert_id, n_s);
+    let _ = num_layers;
+    let linear = layer_idx * num_experts + expert_id;
+    let mut local_slot = 0usize;
+    for idx in 0..linear {
+        let l = idx / num_experts;
+        let e = idx % num_experts;
+        if stripe_for_expert(l, e, n_s) == target_s {
+            local_slot += 1;
+        }
+    }
+    (target_s, local_slot)
+}
+
 pub struct NvmeSlabFile {
-    fd: libc::c_int,
+    fds: Vec<libc::c_int>,
+    num_layers: usize,
     num_experts: usize,
     record_bytes: usize,
     stride_bytes: usize,
     direct_active: bool,
     max_inflight_pread_bytes: AtomicUsize,
+    stripe_compact: Vec<bool>,
+    compact_map: Vec<(usize, usize)>,
+}
+
+fn open_single_fd(path: &Path, nocache: bool) -> io::Result<(libc::c_int, bool)> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    let mut direct_active = false;
+    #[cfg(target_os = "linux")]
+    let fd = unsafe {
+        if nocache {
+            let d_fd = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT);
+            if d_fd >= 0 {
+                direct_active = true;
+                d_fd
+            } else {
+                libc::open(c_path.as_ptr(), libc::O_RDONLY)
+            }
+        } else {
+            libc::open(c_path.as_ptr(), libc::O_RDONLY)
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    if nocache {
+        unsafe {
+            if libc::fcntl(fd, libc::F_NOCACHE, 1) == 0 {
+                direct_active = true;
+            }
+        }
+    }
+
+    Ok((fd, direct_active))
 }
 
 impl NvmeSlabFile {
@@ -105,50 +182,78 @@ impl NvmeSlabFile {
         record_bytes: usize,
         nocache: bool,
     ) -> io::Result<Self> {
-        let _ = num_layers;
-        let stride_bytes = ((record_bytes + PAGE_ALIGN - 1) / PAGE_ALIGN) * PAGE_ALIGN;
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Self::open_striped(&[path.to_path_buf()], num_layers, num_experts, record_bytes, nocache)
+    }
 
-        let mut direct_active = false;
-        #[cfg(target_os = "linux")]
-        let fd = unsafe {
-            if nocache {
-                let d_fd = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECT);
-                if d_fd >= 0 {
-                    direct_active = true;
-                    d_fd
-                } else {
-                    libc::open(c_path.as_ptr(), libc::O_RDONLY)
+    /// Open a single slab or a multi-directory RAID-0 striped slab (`(layer, expert_id) -> stripe`).
+    pub fn open_striped(
+        paths: &[PathBuf],
+        num_layers: usize,
+        num_experts: usize,
+        record_bytes: usize,
+        nocache: bool,
+    ) -> io::Result<Self> {
+        if paths.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "stripe paths must not be empty"));
+        }
+        let stride_bytes = ((record_bytes + PAGE_ALIGN - 1) / PAGE_ALIGN) * PAGE_ALIGN;
+        let mut fds = Vec::with_capacity(paths.len());
+        let mut all_direct = true;
+        let mut stripe_compact = Vec::with_capacity(paths.len());
+        let full_bytes = (num_layers.saturating_mul(num_experts).saturating_mul(stride_bytes)) as u64;
+
+        for p in paths {
+            match open_single_fd(p, nocache) {
+                Ok((fd, dir_ok)) => {
+                    all_direct &= dir_ok;
+                    let file_len = unsafe {
+                        let mut st: libc::stat = std::mem::zeroed();
+                        if libc::fstat(fd, &mut st) == 0 {
+                            st.st_size.max(0) as u64
+                        } else {
+                            full_bytes
+                        }
+                    };
+                    stripe_compact.push(paths.len() > 1 && file_len < full_bytes);
+                    fds.push(fd);
                 }
-            } else {
-                libc::open(c_path.as_ptr(), libc::O_RDONLY)
+                Err(e) => {
+                    for fd in fds {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                    return Err(e);
+                }
             }
+        }
+
+        let compact_map = if paths.len() > 1 {
+            let mut counts = vec![0usize; paths.len()];
+            let mut map = Vec::with_capacity(num_layers * num_experts);
+            for l in 0..num_layers {
+                for e in 0..num_experts {
+                    let s = stripe_for_expert(l, e, paths.len());
+                    let slot = counts[s];
+                    counts[s] += 1;
+                    map.push((s, slot));
+                }
+            }
+            map
+        } else {
+            Vec::new()
         };
 
-        #[cfg(not(target_os = "linux"))]
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
-
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        #[cfg(target_os = "macos")]
-        if nocache {
-            unsafe {
-                if libc::fcntl(fd, libc::F_NOCACHE, 1) == 0 {
-                    direct_active = true;
-                }
-            }
-        }
-
         Ok(Self {
-            fd,
+            fds,
+            num_layers,
             num_experts,
             record_bytes,
             stride_bytes,
-            direct_active,
+            direct_active: all_direct,
             max_inflight_pread_bytes: AtomicUsize::new(0),
+            stripe_compact,
+            compact_map,
         })
     }
 
@@ -178,30 +283,57 @@ impl NvmeSlabFile {
     }
 
     #[inline]
+    pub fn num_stripes(&self) -> usize {
+        self.fds.len()
+    }
+
+    #[inline]
     pub fn offset(&self, layer_idx: usize, expert_id: usize) -> libc::off_t {
-        ((layer_idx * self.num_experts + expert_id) * self.stride_bytes) as libc::off_t
+        self.fd_and_offset(layer_idx, expert_id).1
+    }
+
+    #[inline]
+    pub fn fd_and_offset(&self, layer_idx: usize, expert_id: usize) -> (libc::c_int, libc::off_t) {
+        if self.fds.len() == 1 {
+            let off = ((layer_idx * self.num_experts + expert_id) * self.stride_bytes) as libc::off_t;
+            return (self.fds[0], off);
+        }
+        let idx = layer_idx * self.num_experts + expert_id;
+        let (stripe_idx, local_slot) = if idx < self.compact_map.len() {
+            self.compact_map[idx]
+        } else {
+            stripe_slot_for_expert(layer_idx, expert_id, self.num_layers, self.num_experts, self.fds.len())
+        };
+        let off = if self.stripe_compact[stripe_idx] {
+            (local_slot * self.stride_bytes) as libc::off_t
+        } else {
+            ((layer_idx * self.num_experts + expert_id) * self.stride_bytes) as libc::off_t
+        };
+        (self.fds[stripe_idx], off)
     }
 
     /// Issue OS kernel async read-ahead hint (`F_RDADVISE` on macOS, `posix_fadvise` on Linux).
     pub fn advise_prefetch(&self, requests: &[(usize, usize)]) {
         #[cfg(target_os = "macos")]
         for &(l, e) in requests {
+            let (fd, off) = self.fd_and_offset(l, e);
             let adv = libc::radvisory {
-                ra_offset: self.offset(l, e),
+                ra_offset: off,
                 ra_count: self.stride_bytes as libc::c_int,
             };
             unsafe {
-                let _ = libc::fcntl(self.fd, libc::F_RDADVISE, &adv);
+                let _ = libc::fcntl(fd, libc::F_RDADVISE, &adv);
             }
         }
 
         #[cfg(target_os = "linux")]
         if !self.direct_active {
             for &(l, e) in requests {
+                let (fd, off) = self.fd_and_offset(l, e);
                 unsafe {
                     let _ = libc::posix_fadvise(
-                        self.fd,
-                        self.offset(l, e),
+                        fd,
+                        off,
                         self.stride_bytes as libc::off_t,
                         libc::POSIX_FADV_WILLNEED,
                     );
@@ -228,36 +360,92 @@ impl NvmeSlabFile {
         num_slots: usize,
         tasks: &[(usize, usize, usize)],
     ) -> io::Result<usize> {
-        assert!(base_ptr != 0 && slot_stride >= self.stride_bytes);
         let read_len = if self.direct_active {
             self.stride_bytes
         } else {
             self.record_bytes
         };
+        let (bytes, _) = self.pread_chunked_range_interruptible(
+            base_ptr,
+            slot_stride,
+            num_slots,
+            tasks,
+            0,
+            read_len,
+            SSD_CHUNK_BYTES,
+            None,
+            0,
+        )?;
+        Ok(bytes)
+    }
+
+    /// Read byte range `[range_start .. range_end)` per task in `chunk_bytes` (`512 KiB`) chunks,
+    /// checking `cancel_epoch >= job_epoch` before every chunk so stale speculative waves abort immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pread_chunked_range_interruptible(
+        &self,
+        base_ptr: usize,
+        slot_stride: usize,
+        num_slots: usize,
+        tasks: &[(usize, usize, usize)],
+        range_start: usize,
+        range_end: usize,
+        chunk_bytes: usize,
+        cancel_epoch: Option<&AtomicU64>,
+        job_epoch: u64,
+    ) -> io::Result<(usize, bool)> {
+        assert!(base_ptr != 0 && slot_stride >= self.stride_bytes);
+        if tasks.is_empty() || range_start >= range_end {
+            return Ok((0, false));
+        }
+
+        let step = chunk_bytes.max(PAGE_ALIGN);
+        let mut chunks: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        for &(layer_idx, expert_id, slot) in tasks {
+            assert!(slot < num_slots);
+            let mut off = range_start;
+            while off < range_end {
+                let len = (range_end - off).min(step);
+                chunks.push((layer_idx, expert_id, slot, off, len));
+                off += len;
+            }
+        }
 
         let cap_bytes = self.max_inflight_pread_bytes.load(Ordering::Relaxed);
-        let wave_tasks = if cap_bytes == 0 {
-            tasks.len().max(1)
+        let wave_chunks = if cap_bytes == 0 {
+            chunks.len().max(1)
         } else {
-            (cap_bytes / read_len.max(1)).max(1)
+            (cap_bytes / step.min(range_end - range_start).max(1)).max(1)
         };
 
         let mut total = 0usize;
-        for wave in tasks.chunks(wave_tasks) {
+        let cancelled_flag = AtomicBool::new(false);
+        for wave in chunks.chunks(wave_chunks) {
+            if let Some(ce) = cancel_epoch {
+                if ce.load(Ordering::Acquire) >= job_epoch {
+                    cancelled_flag.store(true, Ordering::Release);
+                    break;
+                }
+            }
             let results: Vec<io::Result<usize>> = wave
                 .par_iter()
-                .map(|&(layer_idx, expert_id, slot)| {
-                    assert!(slot < num_slots);
-                    let dst = (base_ptr + slot * slot_stride) as *mut u8;
+                .map(|&(layer_idx, expert_id, slot, chunk_off, chunk_len)| {
+                    if let Some(ce) = cancel_epoch {
+                        if ce.load(Ordering::Acquire) >= job_epoch {
+                            cancelled_flag.store(true, Ordering::Release);
+                            return Ok(0);
+                        }
+                    }
+                    let (fd, base_off) = self.fd_and_offset(layer_idx, expert_id);
+                    let dst = (base_ptr + slot * slot_stride + chunk_off) as *mut u8;
                     let mut done = 0usize;
-                    let base_off = self.offset(layer_idx, expert_id);
-                    while done < read_len {
+                    while done < chunk_len {
                         let n = unsafe {
                             libc::pread(
-                                self.fd,
+                                fd,
                                 dst.add(done) as *mut libc::c_void,
-                                read_len - done,
-                                base_off + (done as libc::off_t),
+                                chunk_len - done,
+                                base_off + ((chunk_off + done) as libc::off_t),
                             )
                         };
                         if n < 0 {
@@ -272,24 +460,33 @@ impl NvmeSlabFile {
                         }
                         done += n as usize;
                     }
-                    Ok(done.min(self.record_bytes))
+                    let logical = if chunk_off >= self.record_bytes {
+                        0
+                    } else {
+                        done.min(self.record_bytes - chunk_off)
+                    };
+                    Ok(logical)
                 })
                 .collect();
             for r in results {
                 total += r?;
             }
+            if cancelled_flag.load(Ordering::Acquire) {
+                break;
+            }
         }
-        Ok(total)
+        Ok((total, cancelled_flag.load(Ordering::Acquire)))
     }
 }
 
 impl Drop for NvmeSlabFile {
     fn drop(&mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                libc::close(self.fd);
+        for fd in self.fds.drain(..) {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
             }
-            self.fd = -1;
         }
     }
 }
@@ -956,6 +1153,7 @@ struct DirectPfJob {
     slot_stride: usize,
     num_slots: usize,
     tasks: Vec<(usize, usize, usize)>,
+    w13_bytes: usize,
 }
 
 struct DirectPfState {
@@ -966,12 +1164,16 @@ struct DirectPfState {
 }
 
 /// Zero-copy background NVMe prefetcher DMAing directly into disjoint `AlignedArena` slots (`mx.from_dlpack`),
-/// with lock-free atomic epoch completion checks + macOS `MTLSharedEvent` signaling.
+/// with 2-phase `512 KiB`-chunked `w13`-first scheduling, atomic epoch cancellation, and `MTLSharedEvent` signaling.
 pub struct DirectArenaPrefetcher {
     slab: Arc<NvmeSlabFile>,
     state: Arc<(Mutex<DirectPfState>, Condvar)>,
     submitted_epoch: Arc<AtomicU64>,
     completed_epoch: Arc<AtomicU64>,
+    phase_a_completed_epoch: Arc<AtomicU64>,
+    cancel_epoch: Arc<AtomicU64>,
+    last_cancelled: Arc<AtomicBool>,
+    cancelled_waves: Arc<AtomicU64>,
     acc_bytes: Arc<AtomicUsize>,
     has_err: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
@@ -987,8 +1189,18 @@ impl DirectArenaPrefetcher {
         record_bytes: usize,
         nocache: bool,
     ) -> io::Result<Self> {
-        let slab = Arc::new(NvmeSlabFile::open(
-            path,
+        Self::open_striped(&[path.to_path_buf()], num_layers, num_experts, record_bytes, nocache)
+    }
+
+    pub fn open_striped(
+        paths: &[PathBuf],
+        num_layers: usize,
+        num_experts: usize,
+        record_bytes: usize,
+        nocache: bool,
+    ) -> io::Result<Self> {
+        let slab = Arc::new(NvmeSlabFile::open_striped(
+            paths,
             num_layers,
             num_experts,
             record_bytes,
@@ -1006,6 +1218,10 @@ impl DirectArenaPrefetcher {
         ));
         let submitted_epoch = Arc::new(AtomicU64::new(0));
         let completed_epoch = Arc::new(AtomicU64::new(0));
+        let phase_a_completed_epoch = Arc::new(AtomicU64::new(0));
+        let cancel_epoch = Arc::new(AtomicU64::new(0));
+        let last_cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_waves = Arc::new(AtomicU64::new(0));
         let acc_bytes = Arc::new(AtomicUsize::new(0));
         let has_err = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "macos")]
@@ -1014,6 +1230,10 @@ impl DirectArenaPrefetcher {
         let slab_w = Arc::clone(&slab);
         let st_w = Arc::clone(&state);
         let comp_w = Arc::clone(&completed_epoch);
+        let phase_a_w = Arc::clone(&phase_a_completed_epoch);
+        let cancel_w = Arc::clone(&cancel_epoch);
+        let last_canc_w = Arc::clone(&last_cancelled);
+        let canc_waves_w = Arc::clone(&cancelled_waves);
         let bytes_w = Arc::clone(&acc_bytes);
         let err_w = Arc::clone(&has_err);
         #[cfg(target_os = "macos")]
@@ -1033,18 +1253,79 @@ impl DirectArenaPrefetcher {
                 g.pending.take().unwrap()
             };
 
-            let res = slab_w.pread_batch_into_raw_ptr(job.base_ptr, job.slot_stride, job.num_slots, &job.tasks);
-            let (lock, cvar) = &*st_w;
-            let mut g = lock.lock().unwrap();
-            match res {
-                Ok(n) => {
-                    bytes_w.fetch_add(n, Ordering::Relaxed);
+            let mut was_cancelled = cancel_w.load(Ordering::Acquire) >= job.epoch;
+            let mut job_err: Option<io::Error> = None;
+
+            if !was_cancelled {
+                let read_len = if slab_w.direct_active() {
+                    slab_w.stride_bytes()
+                } else {
+                    slab_w.record_bytes()
+                };
+                let phase_a_end = if job.w13_bytes > 0 && job.w13_bytes < read_len {
+                    (((job.w13_bytes + PAGE_ALIGN - 1) / PAGE_ALIGN) * PAGE_ALIGN).min(read_len)
+                } else {
+                    read_len
+                };
+
+                match slab_w.pread_chunked_range_interruptible(
+                    job.base_ptr,
+                    job.slot_stride,
+                    job.num_slots,
+                    &job.tasks,
+                    0,
+                    phase_a_end,
+                    SSD_CHUNK_BYTES,
+                    Some(&cancel_w),
+                    job.epoch,
+                ) {
+                    Ok((n_a, canc_a)) => {
+                        bytes_w.fetch_add(n_a, Ordering::Relaxed);
+                        was_cancelled |= canc_a;
+                        if !was_cancelled {
+                            phase_a_w.store(job.epoch, Ordering::Release);
+                            let (lock, cvar) = &*st_w;
+                            let _g = lock.lock().unwrap();
+                            cvar.notify_all();
+                        }
+                    }
+                    Err(e) => job_err = Some(e),
                 }
-                Err(e) => {
-                    g.last_error = Some(e.to_string());
-                    err_w.store(true, Ordering::Release);
+
+                if job_err.is_none() && !was_cancelled && phase_a_end < read_len {
+                    match slab_w.pread_chunked_range_interruptible(
+                        job.base_ptr,
+                        job.slot_stride,
+                        job.num_slots,
+                        &job.tasks,
+                        phase_a_end,
+                        read_len,
+                        SSD_CHUNK_BYTES,
+                        Some(&cancel_w),
+                        job.epoch,
+                    ) {
+                        Ok((n_b, canc_b)) => {
+                            bytes_w.fetch_add(n_b, Ordering::Relaxed);
+                            was_cancelled |= canc_b;
+                        }
+                        Err(e) => job_err = Some(e),
+                    }
                 }
             }
+
+            let (lock, cvar) = &*st_w;
+            let mut g = lock.lock().unwrap();
+            if let Some(e) = job_err {
+                g.last_error = Some(e.to_string());
+                err_w.store(true, Ordering::Release);
+            }
+            if was_cancelled {
+                last_canc_w.store(true, Ordering::Release);
+                canc_waves_w.fetch_add(1, Ordering::Relaxed);
+            } else {
+                last_canc_w.store(false, Ordering::Release);
+            }
+            phase_a_w.store(job.epoch, Ordering::Release);
             #[cfg(target_os = "macos")]
             if let Some(ref ev) = ev_w {
                 ev.signal(job.epoch);
@@ -1058,6 +1339,10 @@ impl DirectArenaPrefetcher {
             state,
             submitted_epoch,
             completed_epoch,
+            phase_a_completed_epoch,
+            cancel_epoch,
+            last_cancelled,
+            cancelled_waves,
             acc_bytes,
             has_err,
             #[cfg(target_os = "macos")]
@@ -1084,6 +1369,31 @@ impl DirectArenaPrefetcher {
     #[inline]
     pub fn completed_epoch(&self) -> u64 {
         self.completed_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn phase_a_completed_epoch(&self) -> u64 {
+        self.phase_a_completed_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn was_cancelled(&self) -> bool {
+        self.last_cancelled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cancelled_waves(&self) -> u64 {
+        self.cancelled_waves.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cancel_stale_prefetch(&self, epoch: u64) {
+        self.cancel_epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 
     #[inline]
@@ -1115,14 +1425,19 @@ impl DirectArenaPrefetcher {
     }
 
     pub fn submit(&self, arena: &AlignedArena, tasks: Vec<(usize, usize, usize)>) {
+        let _ = self.submit_two_phase(arena, tasks, 0);
+    }
+
+    pub fn submit_two_phase(&self, arena: &AlignedArena, tasks: Vec<(usize, usize, usize)>, w13_bytes: usize) -> u64 {
         if tasks.is_empty() {
-            return;
+            return self.submitted_epoch();
         }
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap();
         while g.in_flight || g.pending.is_some() {
             g = cvar.wait(g).unwrap();
         }
+        self.last_cancelled.store(false, Ordering::Release);
         let epoch = self.submitted_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         g.pending = Some(DirectPfJob {
             epoch,
@@ -1130,8 +1445,27 @@ impl DirectArenaPrefetcher {
             slot_stride: arena.slot_stride(),
             num_slots: arena.num_slots(),
             tasks,
+            w13_bytes,
         });
         cvar.notify_all();
+        epoch
+    }
+
+    pub fn wait_phase_a(&self) -> io::Result<usize> {
+        let sub = self.submitted_epoch.load(Ordering::Acquire);
+        if self.phase_a_completed_epoch.load(Ordering::Acquire) >= sub && !self.has_err.load(Ordering::Acquire) {
+            return Ok(self.acc_bytes.load(Ordering::Acquire));
+        }
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        while self.phase_a_completed_epoch.load(Ordering::Acquire) < sub && (g.in_flight || g.pending.is_some()) {
+            g = cvar.wait(g).unwrap();
+        }
+        if let Some(err) = g.last_error.take() {
+            self.has_err.store(false, Ordering::Release);
+            return Err(io::Error::other(err));
+        }
+        Ok(self.acc_bytes.load(Ordering::Acquire))
     }
 
     pub fn wait(&self) -> io::Result<usize> {
@@ -1273,5 +1607,63 @@ mod tests {
         assert_ne!(off0, off1);
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_two_phase_512kb_interruptible_and_striped_raid0() {
+        let base = std::env::temp_dir().join("zeromoe_test_2phase_striped");
+        let _ = std::fs::create_dir_all(&base);
+        let num_layers = 2;
+        let num_experts = 4;
+        let w13_bytes = 1024 * 1024;
+        let w2_bytes = 1024 * 1024;
+        let record_bytes = w13_bytes + w2_bytes;
+
+        let mut stripe_paths = Vec::new();
+        let mut stripe_files: Vec<Vec<u8>> = vec![Vec::new(), Vec::new()];
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for l in 0..num_layers {
+            for e in 0..num_experts {
+                let mut rec = vec![((l * 19 + e * 7 + 1) & 0xFF) as u8; w13_bytes];
+                rec.extend(vec![((l * 29 + e * 11 + 5) & 0xFF) as u8; w2_bytes]);
+                let (s_idx, local_slot) = stripe_slot_for_expert(l, e, num_layers, num_experts, 2);
+                assert_eq!(stripe_files[s_idx].len(), local_slot * record_bytes);
+                stripe_files[s_idx].extend_from_slice(&rec);
+                expected.push(rec);
+            }
+        }
+        for (idx, data) in stripe_files.into_iter().enumerate() {
+            let p = base.join(format!("stripe_{idx}.bin"));
+            std::fs::write(&p, &data).unwrap();
+            stripe_paths.push(p);
+        }
+
+        let dpf = DirectArenaPrefetcher::open_striped(&stripe_paths, num_layers, num_experts, record_bytes, true)
+            .unwrap();
+        let arena = AlignedArena::new(num_layers * num_experts, record_bytes);
+        let tasks = vec![(0, 1, 0), (1, 3, 1)];
+        let ep1 = dpf.submit_two_phase(&arena, tasks, w13_bytes);
+        let pa = dpf.wait_phase_a().unwrap();
+        assert!(pa >= 2 * w13_bytes);
+        assert!(dpf.phase_a_completed_epoch() >= ep1);
+        assert_eq!(arena.slot_slice(0, w13_bytes), &expected[1][..w13_bytes]);
+        assert_eq!(arena.slot_slice(1, w13_bytes), &expected[7][..w13_bytes]);
+
+        let tot = dpf.wait().unwrap();
+        assert!(tot >= 2 * record_bytes);
+        assert!(!dpf.was_cancelled());
+        assert_eq!(arena.slot_slice(0, record_bytes), expected[1].as_slice());
+        assert_eq!(arena.slot_slice(1, record_bytes), expected[7].as_slice());
+
+        let big_tasks: Vec<(usize, usize, usize)> = (0..num_layers)
+            .flat_map(|l| (0..num_experts).map(move |e| (l, e, l * num_experts + e)))
+            .collect();
+        let ep2 = dpf.submit_two_phase(&arena, big_tasks.clone(), w13_bytes);
+        dpf.cancel_stale_prefetch(ep2);
+        let n_canc = dpf.wait().unwrap();
+        assert!(dpf.was_cancelled());
+        assert!(n_canc < big_tasks.len() * record_bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
