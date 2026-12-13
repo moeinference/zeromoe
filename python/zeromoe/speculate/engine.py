@@ -289,6 +289,44 @@ class MoESpecEngine:
         )
         self._res_masks: list[Any] | None = None
 
+    def _prefetch_ple_draft_async(
+        self,
+        draft_tokens_or_2d: Any = None,
+        *,
+        cur_tok: int | None = None,
+        tree_plan: Any | None = None,
+        init_q38_history: list[int] | None = None,
+        engram_context_tail: list[int] | None = None,
+    ) -> int:
+        """Kick off non-blocking Rust Direct-Clock PLE N-gram prefetch while draft/tree/DMA steps run."""
+        warmed = 0
+        q38_ple = getattr(self.model, "q38_ple_layer", None)
+        if q38_ple is not None and hasattr(q38_ple, "prefetch_draft_tokens_async"):
+            warmed += int(
+                q38_ple.prefetch_draft_tokens_async(
+                    draft_tokens_or_2d,
+                    cur_tok=cur_tok,
+                    init_history=init_q38_history,
+                    tree_plan=tree_plan,
+                )
+            )
+        engram_ple = getattr(self.model, "ple_layer", None)
+        if engram_ple is not None and hasattr(engram_ple, "prefetch_draft_tokens_async"):
+            ctx_tail = (
+                list(engram_context_tail)[-2:]
+                if engram_context_tail is not None
+                else list(getattr(self.model, "_token_history", ()))[-2:]
+            )
+            warmed += int(
+                engram_ple.prefetch_draft_tokens_async(
+                    draft_tokens_or_2d,
+                    cur_tok=cur_tok,
+                    context_tail=ctx_tail,
+                    tree_plan=tree_plan,
+                )
+            )
+        return warmed
+
     def _select_token(
         self,
         logits_1d: Any,
@@ -339,6 +377,10 @@ class MoESpecEngine:
         if use_cold_dma:
             self.model.begin_cold_prefetch_window()
 
+        base_q38_hist = (
+            list(self.model.q38_ple_layer._history) if getattr(self.model, "q38_ple_layer", None) is not None else None
+        )
+        base_engram_ctx = list(getattr(self.model, "_token_history", ()))[-2:]
         self.model.begin_speculative(save_base_state=True)
         skip_layers = (
             self.elb.select_rss_skip_layers(self.rss_skip_ratio)
@@ -367,6 +409,12 @@ class MoESpecEngine:
                 if use_cold_dma:
                     self.model.prefetch_predicted_cold_from_trace()
                 draft_tokens.append(d_tok)
+                self._prefetch_ple_draft_async(
+                    draft_tokens,
+                    cur_tok=cur_tok,
+                    init_q38_history=base_q38_hist,
+                    engram_context_tail=base_engram_ctx,
+                )
                 if eos_token_ids and d_tok in eos_token_ids:
                     break
         finally:
@@ -385,6 +433,10 @@ class MoESpecEngine:
         allowed_token_ids: list[int] | None,
     ) -> list[int]:
         """Nested `2+2` (`Profile N`) Self-Speculation: draft on HBM `Hi-2.5b` + async `Lo-2b` cold DMA prefetch."""
+        base_q38_hist = (
+            list(self.model.q38_ple_layer._history) if getattr(self.model, "q38_ple_layer", None) is not None else None
+        )
+        base_engram_ctx = list(getattr(self.model, "_token_history", ()))[-2:]
         self.model.begin_speculative(save_base_state=True)
         skip_layers = (
             self.elb.select_rss_skip_layers(self.rss_skip_ratio)
@@ -404,6 +456,12 @@ class MoESpecEngine:
                 if use_cold_dma:
                     self.model.prefetch_predicted_cold_from_trace()
                 draft_tokens.append(d_tok)
+                self._prefetch_ple_draft_async(
+                    draft_tokens,
+                    cur_tok=cur_tok,
+                    init_q38_history=base_q38_hist,
+                    engram_context_tail=base_engram_ctx,
+                )
                 if eos_token_ids and d_tok in eos_token_ids:
                     break
         finally:
@@ -451,7 +509,12 @@ class MoESpecEngine:
                 last_logits, last_hidden, matched_len = self.state_cache.prefill(self.model, prompt_tokens)
             else:
                 self.model.reset_cache()
-                logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
+                if regime == "pcie_uva" and len(prompt_tokens) > 256 and not rec_memo:
+                    logits_all, hidden_all = self.model.forward_prefill_chunked_ram_offload(
+                        prompt_tokens, layer_group=4, sub_chunk_size=256, last_logits_only=True
+                    )
+                else:
+                    logits_all, hidden_all = self.model.forward_with_hidden(prompt_tokens, last_logits_only=True)
                 last_logits, last_hidden, matched_len = logits_all[-1:], hidden_all[-1:], 0
                 if self.dflash_runner is not None:
                     self.dflash_runner.ingest_target_features(self.model._dflash_captured_layers)
@@ -525,6 +588,7 @@ class MoESpecEngine:
                         draft_tokens = [int(t) for t in cand[:sa_cap]]
                         draft_src = "sa"
                         sa_drafted += len(draft_tokens)
+                        self._prefetch_ple_draft_async(draft_tokens, cur_tok=cur_tok)
 
                 # Roofline Survival Gate cap on neural drafters (`NativeMTP` / `RSS`)
                 neural_scale = 1.0
@@ -541,6 +605,8 @@ class MoESpecEngine:
                         draft_tokens = [int(t) for t in self.external_drafter(cur_hidden, cur_tok, full_seq, mtp_k)]
                         draft_src = "mtp"
                         mtp_drafted += len(draft_tokens)
+                        if draft_tokens:
+                            self._prefetch_ple_draft_async(draft_tokens, cur_tok=cur_tok)
                 elif not draft_tokens and self.dflash_runner is not None:
                     df_cap_k = min(k_budget, 11) if self._use_mix_curve else min(k_budget, 7)
                     df_gamma = 0.35 if isinstance(self.dflash_runner, DFlashRunner) else None
@@ -560,6 +626,8 @@ class MoESpecEngine:
                             df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
                                 cur_tok, max_k=df_cap_k, top_b=4
                             )
+                        if df_toks_2d:
+                            self._prefetch_ple_draft_async(df_toks_2d, cur_tok=cur_tok)
                         active_tree = self.tree_builder.build_optimal_for_buckets(
                             cur_tok,
                             df_toks_2d,
@@ -600,6 +668,7 @@ class MoESpecEngine:
                             draft_tokens = df_toks[:k_opt]
                             draft_src = "mtp"
                             mtp_drafted += len(draft_tokens)
+                            self._prefetch_ple_draft_async(draft_tokens, cur_tok=cur_tok)
                 elif not draft_tokens and self.mtp_runner is not None:
                     raw_mtp_k = min(k_budget, self.max_mtp_draft_tokens)
                     mtp_k = max(1, int(round(raw_mtp_k * neural_scale))) if raw_mtp_k > 0 else 0
@@ -610,6 +679,8 @@ class MoESpecEngine:
                         force_no_gate = float(getattr(self.mtp_runner.gate, "base_threshold", 0.1)) <= 0.0
                         if self.tree_builder is not None and temperature <= 1e-6:
                             mtp_t2, mtp_p2 = self.mtp_runner.draft_topk(cur_hidden, cur_tok, max_k=mtp_k, top_b=4)
+                            if mtp_t2:
+                                self._prefetch_ple_draft_async(mtp_t2, cur_tok=cur_tok)
                             if mtp_t2 and (
                                 force_no_gate
                                 or self.mtp_runner.gate.accepts(mtp_p2[0][0], 0)
@@ -650,6 +721,7 @@ class MoESpecEngine:
                                     draft_tokens = mtp_toks[:k_opt]
                                     draft_src = "mtp"
                                     mtp_drafted += len(draft_tokens)
+                                    self._prefetch_ple_draft_async(draft_tokens, cur_tok=cur_tok)
                 # Stage 3: Nested `2+2` BitPlane-Hi Self-Speculation (`Profile N`) or Resident-Subnet (`RSS`)
                 elif (
                     not draft_tokens
@@ -699,6 +771,8 @@ class MoESpecEngine:
 
             verify_steps += 1
             if active_tree is not None:
+                if not active_tree.is_linear:
+                    self._prefetch_ple_draft_async(tree_plan=active_tree)
                 n_draft_cand = max(1, active_tree.num_nodes - 1)
                 early_cold: dict[int, list[int]] = {}
                 if self.routing_memo is not None and self.routing_memo.size > 0 and draft_src == "sa":

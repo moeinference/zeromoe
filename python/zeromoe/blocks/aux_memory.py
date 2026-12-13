@@ -66,15 +66,104 @@ class PLEEngramLayer:
                 np.ascontiguousarray(scaled_out_in.T), device=device, dtype=self._torch_dtype
             )
 
-    def forward(self, context_plus_tokens: list[int], m_count: int) -> Any:
-        """Gather N-gram memory features for the trailing `m_count` tokens in O(m_count) time."""
-        # Trigram hash only depends on `(t-2, t-1, t)`, so slicing the trailing `m_count + 2` tokens is exact!
-        tail_window = context_plus_tokens[-(int(m_count) + 2) :]
-        raw = self.table.gather_batch_ngram_rows(tail_window, int(m_count), self.num_heads)
-        rows_i8 = np.frombuffer(raw, dtype=np.int8).reshape(m_count, self.feat_dim).astype(np.float16)
+    def gather_features_cpu(
+        self,
+        context_before: list[int],
+        token_ids: list[int],
+        *,
+        tree_plan: Any | None = None,
+    ) -> np.ndarray:
+        """Gather `[M, feat_dim]` float16 N-gram features on CPU (supports both linear and branching trees)."""
+        m_count = len(token_ids)
+        if m_count == 0:
+            return np.zeros((0, self.feat_dim), dtype=np.float16)
+        ctx_tail = [int(t) for t in context_before[-2:]]
+        is_tree = tree_plan is not None and m_count >= 2 and not bool(getattr(tree_plan, "is_linear", True))
+        if is_tree:
+            p_list: list[int] = list(tree_plan.parent_idx)
+            node_tails: list[list[int]] = []
+            chunks: list[np.ndarray] = []
+            for i in range(m_count):
+                p = p_list[i] if i < len(p_list) else 0
+                prev_t = ctx_tail if p < 0 else node_tails[p]
+                win = [*prev_t, int(token_ids[i])]
+                raw_i = self.table.gather_batch_ngram_rows([t & 0xFFFFFFFF for t in win], 1, self.num_heads)
+                chunks.append(np.frombuffer(raw_i, dtype=np.int8).reshape(1, self.feat_dim).astype(np.float16))
+                node_tails.append(win[-2:])
+            return np.ascontiguousarray(np.concatenate(chunks, axis=0))
+
+        tail_window = [t & 0xFFFFFFFF for t in (*ctx_tail, *(int(x) for x in token_ids))]
+        raw = self.table.gather_batch_ngram_rows(tail_window, m_count, self.num_heads)
+        return np.frombuffer(raw, dtype=np.int8).reshape(m_count, self.feat_dim).astype(np.float16)
+
+    def forward_from_feat_gpu(self, feat_t: Any) -> Any:
+        """Pure-device `CUDAGraph`-capturable projection `[M, feat_dim] -> [M, hidden_dim]`."""
         if self.backend == "mlx":
-            return self.proj_lin(mx.array(rows_i8))
-        return torch.as_tensor(rows_i8, device=self.device, dtype=self._torch_dtype) @ self.proj_wt
+            return self.proj_lin(feat_t)
+        return feat_t @ self.proj_wt
+
+    def prefetch_draft_tokens_async(
+        self,
+        draft_tokens_or_2d: Any,
+        *,
+        cur_tok: int | None = None,
+        context_tail: list[int] | None = None,
+        tree_plan: Any | None = None,
+    ) -> int:
+        """Warm `PleDirectClockTable` N-gram rows on the Rust background worker during speculative drafting."""
+        ctx = [int(t) & 0xFFFFFFFF for t in (context_tail[-2:] if context_tail else [])]
+        row_ids: list[int] = []
+        if tree_plan is not None:
+            toks = [int(t) & 0xFFFFFFFF for t in tree_plan.tokens]
+            p_list = list(tree_plan.parent_idx)
+            node_tails: list[list[int]] = []
+            for i, tok in enumerate(toks):
+                p = p_list[i] if i < len(p_list) else 0
+                prev_t = ctx if p < 0 else node_tails[p]
+                win = [*prev_t, tok]
+                row_ids.extend(self.table.compute_ngram_row_ids(win, 1, self.num_heads))
+                node_tails.append(win[-2:])
+        elif draft_tokens_or_2d and isinstance(draft_tokens_or_2d[0], list | tuple):
+            cur_ctx = list(ctx)
+            if cur_tok is not None:
+                t0 = int(cur_tok) & 0xFFFFFFFF
+                win0 = [*cur_ctx, t0]
+                row_ids.extend(self.table.compute_ngram_row_ids(win0, 1, self.num_heads))
+                cur_ctx = win0[-2:]
+            for depth_cands in draft_tokens_or_2d:
+                if not depth_cands:
+                    break
+                for cand in depth_cands:
+                    tc = int(cand) & 0xFFFFFFFF
+                    row_ids.extend(self.table.compute_ngram_row_ids([*cur_ctx, tc], 1, self.num_heads))
+                cur_ctx = [*cur_ctx, int(depth_cands[0]) & 0xFFFFFFFF][-2:]
+        else:
+            seq = list(ctx)
+            m_cnt = 0
+            if cur_tok is not None:
+                seq.append(int(cur_tok) & 0xFFFFFFFF)
+                m_cnt += 1
+            for tok in draft_tokens_or_2d or ():
+                seq.append(int(tok) & 0xFFFFFFFF)
+                m_cnt += 1
+            if m_cnt > 0:
+                row_ids.extend(self.table.compute_ngram_row_ids(seq, m_cnt, self.num_heads))
+
+        if not row_ids:
+            return 0
+        dedup = list(dict.fromkeys(int(r) for r in row_ids))
+        self.table.prefetch_rows_async(dedup)
+        return len(dedup)
+
+    def forward(self, context_plus_tokens: list[int], m_count: int, *, tree_plan: Any | None = None) -> Any:
+        """Gather N-gram memory features for the trailing `m_count` tokens in O(m_count) time."""
+        m = int(m_count)
+        ctx_before = context_plus_tokens[:-m][-2:] if m < len(context_plus_tokens) else []
+        tok_ids = context_plus_tokens[-m:] if m > 0 else []
+        rows_f16 = self.gather_features_cpu(ctx_before, tok_ids, tree_plan=tree_plan)
+        if self.backend == "mlx":
+            return self.proj_lin(mx.array(rows_f16))
+        return torch.as_tensor(rows_f16, device=self.device, dtype=self._torch_dtype) @ self.proj_wt
 
 
 class Qwen38PLELayer:
@@ -273,6 +362,86 @@ class Qwen38PLELayer:
                 cur = [cur[1], t]
             snaps.append(list(cur))
         return snaps
+
+    def _compute_token_rows(self, tok: int, hist: list[int]) -> tuple[list[int], list[int]]:
+        u64_mask = (1 << 64) - 1
+        sign_bit = 1 << 63
+        p1 = hist[-1] if hist else self.eos_id
+        p2 = hist[-2] if len(hist) >= 2 else self.eos_id
+        m0 = self.multipliers_list[0] & u64_mask
+        m1 = self.multipliers_list[1] & u64_mask
+        m2 = self.multipliers_list[2] & u64_mask
+        t_u = int(tok) & u64_mask
+        p1_u = int(p1) & u64_mask
+        p2_u = int(p2) & u64_mask
+        n_rows = self.table.num_rows()
+        rows: list[int] = []
+        for h_i in range(self.num_heads):
+            x = ((t_u * m0) ^ (p1_u * m1)) & u64_mask
+            if h_i >= self.heads_per_ngram:
+                x = (x ^ (p2_u * m2)) & u64_mask
+            sx = (x - (1 << 64)) if (x & sign_bit) else x
+            mv = self.head_vocab_list[h_i]
+            rem = sx % mv
+            rows.append((self.head_offset_list[h_i] + rem) % n_rows)
+        t_int = int(tok)
+        if t_int == self.eos_id:
+            next_h: list[int] = []
+        elif len(hist) < 2:
+            next_h = [*hist, t_int]
+        else:
+            next_h = [hist[1], t_int]
+        return rows, next_h
+
+    def prefetch_draft_tokens_async(
+        self,
+        draft_tokens_or_2d: Any,
+        *,
+        cur_tok: int | None = None,
+        init_history: list[int] | None = None,
+        tree_plan: Any | None = None,
+    ) -> int:
+        """Warm `PleDirectClockTable` N-gram rows asynchronously in Rust without mutating `self._history`."""
+        base_hist = list(self._history if init_history is None else init_history)[:2]
+        row_ids: list[int] = []
+        if tree_plan is not None:
+            p_list = list(tree_plan.parent_idx)
+            node_hists: list[list[int]] = []
+            for i, raw_t in enumerate(tree_plan.tokens):
+                p = p_list[i] if i < len(p_list) else 0
+                ph = base_hist if p < 0 else node_hists[p]
+                r_i, nh_i = self._compute_token_rows(int(raw_t), ph)
+                row_ids.extend(r_i)
+                node_hists.append(nh_i)
+        elif draft_tokens_or_2d and isinstance(draft_tokens_or_2d[0], list | tuple):
+            cur_h = base_hist
+            if cur_tok is not None:
+                r0, cur_h = self._compute_token_rows(int(cur_tok), cur_h)
+                row_ids.extend(r0)
+            for depth_cands in draft_tokens_or_2d:
+                if not depth_cands:
+                    break
+                next_h = cur_h
+                for idx_c, cand in enumerate(depth_cands):
+                    rc, nh = self._compute_token_rows(int(cand), cur_h)
+                    row_ids.extend(rc)
+                    if idx_c == 0:
+                        next_h = nh
+                cur_h = next_h
+        else:
+            cur_h = base_hist
+            if cur_tok is not None:
+                r0, cur_h = self._compute_token_rows(int(cur_tok), cur_h)
+                row_ids.extend(r0)
+            for raw_t in draft_tokens_or_2d or ():
+                rt, cur_h = self._compute_token_rows(int(raw_t), cur_h)
+                row_ids.extend(rt)
+
+        if not row_ids:
+            return 0
+        dedup = list(dict.fromkeys(int(r) for r in row_ids))
+        self.table.prefetch_rows_async(dedup)
+        return len(dedup)
 
     def forward(self, token_ids: list[int], hyper: Any, *, tree_plan: Any | None = None) -> Any:
         """Compute `ple_out [S, 4, H]` and advance N-gram history + stride-3 conv ring (linear or tree)."""

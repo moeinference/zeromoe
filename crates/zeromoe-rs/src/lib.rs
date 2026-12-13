@@ -564,15 +564,21 @@ pub struct PyPleMmapTable {
 #[pymethods]
 impl PyPleMmapTable {
     #[new]
-    #[pyo3(signature = (path, row_bytes, direct_threshold_bytes=None, cache_budget_bytes=None))]
+    #[pyo3(signature = (path, row_bytes, direct_threshold_bytes=None, cache_budget_bytes=None, max_cache_bytes=None))]
     fn new(
         path: String,
         row_bytes: usize,
         direct_threshold_bytes: Option<usize>,
         cache_budget_bytes: Option<usize>,
+        max_cache_bytes: Option<usize>,
     ) -> PyResult<Self> {
-        let thresh = direct_threshold_bytes.unwrap_or(ple_mmap::DEFAULT_PLE_DIRECT_THRESHOLD_BYTES);
-        let budget = cache_budget_bytes.unwrap_or(ple_mmap::DEFAULT_PLE_CLOCK_CACHE_BYTES);
+        let explicit_cache = cache_budget_bytes.or(max_cache_bytes);
+        let thresh = direct_threshold_bytes.unwrap_or(if max_cache_bytes.is_some() {
+            1
+        } else {
+            ple_mmap::DEFAULT_PLE_DIRECT_THRESHOLD_BYTES
+        });
+        let budget = explicit_cache.unwrap_or(ple_mmap::DEFAULT_PLE_CLOCK_CACHE_BYTES);
         let inner = PleMmapTable::open_with_options(&PathBuf::from(path), row_bytes, thresh, budget)
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(Self { inner })
@@ -588,6 +594,25 @@ impl PyPleMmapTable {
 
     fn cache_capacity_bytes(&self) -> usize {
         self.inner.cache_capacity_bytes()
+    }
+
+    fn resident_cache_bytes(&self) -> usize {
+        self.inner.resident_cache_bytes()
+    }
+
+    fn prefetch_rows_async(&self, row_ids: Vec<u64>) {
+        self.inner.prefetch_rows_async(&row_ids);
+    }
+
+    fn wait_prefetch(&self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.wait_prefetch());
+    }
+
+    fn compute_ngram_row_ids(&self, seq_tokens: Vec<u32>, m_count: usize, num_heads: usize) -> PyResult<Vec<u64>> {
+        if m_count > seq_tokens.len() {
+            return Err(PyValueError::new_err("m_count exceeds seq_tokens length"));
+        }
+        Ok(self.inner.compute_ngram_row_ids(&seq_tokens, m_count, num_heads))
     }
 
     fn num_rows(&self) -> usize {
