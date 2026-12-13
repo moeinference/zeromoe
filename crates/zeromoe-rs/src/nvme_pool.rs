@@ -5,10 +5,11 @@
 
 use rayon::prelude::*;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -651,7 +652,306 @@ impl StageBankPacker {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mtl_shared_event {
+    use std::ffi::c_void;
+
+    #[link(name = "Metal", kind = "framework")]
+    extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
+    }
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const libc::c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    pub struct MtlSharedEvent {
+        device: *mut c_void,
+        event: *mut c_void,
+        sel_set_val: *mut c_void,
+        sel_get_val: *mut c_void,
+        sel_release: *mut c_void,
+    }
+
+    unsafe impl Send for MtlSharedEvent {}
+    unsafe impl Sync for MtlSharedEvent {}
+
+    impl MtlSharedEvent {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let device = MTLCreateSystemDefaultDevice();
+                if device.is_null() {
+                    return None;
+                }
+                let sel_new_ev = sel_registerName(b"newSharedEvent\0".as_ptr() as *const libc::c_char);
+                let sel_set_val = sel_registerName(b"setSignaledValue:\0".as_ptr() as *const libc::c_char);
+                let sel_get_val = sel_registerName(b"signaledValue\0".as_ptr() as *const libc::c_char);
+                let sel_release = sel_registerName(b"release\0".as_ptr() as *const libc::c_char);
+
+                let msg_new: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let event = msg_new(device, sel_new_ev);
+                if event.is_null() {
+                    let msg_rel: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_rel(device, sel_release);
+                    return None;
+                }
+                Some(Self {
+                    device,
+                    event,
+                    sel_set_val,
+                    sel_get_val,
+                    sel_release,
+                })
+            }
+        }
+
+        #[inline]
+        pub fn as_ptr(&self) -> usize {
+            self.event as usize
+        }
+
+        #[inline]
+        pub fn signal(&self, val: u64) {
+            unsafe {
+                let msg_set: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg_set(self.event, self.sel_set_val, val);
+            }
+        }
+
+        #[inline]
+        pub fn signaled_value(&self) -> u64 {
+            unsafe {
+                let msg_get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg_get(self.event, self.sel_get_val)
+            }
+        }
+    }
+
+    impl Drop for MtlSharedEvent {
+        fn drop(&mut self) {
+            unsafe {
+                let msg_rel: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                if !self.event.is_null() {
+                    msg_rel(self.event, self.sel_release);
+                    self.event = std::ptr::null_mut();
+                }
+                if !self.device.is_null() {
+                    msg_rel(self.device, self.sel_release);
+                    self.device = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
+/// Persistent 16KB-page-aligned `[ring_frames * num_layers, row_stride_u32]` metadata slab
+/// shared zero-copy with Apple Metal via `mx.from_dlpack` (`0` per-layer `mx.array` uploads).
+///
+/// Per-layer row layout (`u32` words at `meta_offset_u32 = ring_row * row_stride_u32`):
+/// - `[0]`: `n_units`
+/// - `[1]`: `n_inv`
+/// - `[2]`: `num_slots`
+/// - `[3]`: `max_units`
+/// - `[4 .. 4 + max_units]`: `unit_eids` (`i32` bits)
+/// - `[4 + max_units .. 4 + 5 * max_units]`: `unit_slots` (`[u * 4 + 0..3]` `u32`)
+/// - `[4 + 5 * max_units .. 4 + 6 * max_units]`: `unit_cnt` (`u32`)
+/// - `[4 + 6 * max_units .. 4 + 7 * max_units]`: `inv_slots` (`[0 .. n_inv]` `u32`)
+/// - `[4 + 7 * max_units .. 4 + 8 * max_units]`: `scores_f32` (`f32::to_bits` `u32`)
+pub struct ArenaMetadataRing {
+    arena: AlignedArena,
+    num_layers: usize,
+    ring_frames: usize,
+    max_units: usize,
+    row_stride_u32: usize,
+    frame_cursor: AtomicUsize,
+}
+
+impl ArenaMetadataRing {
+    pub fn new(num_layers: usize, max_units: usize, ring_frames: usize) -> Self {
+        let nl = num_layers.max(1);
+        let rf = ring_frames.max(2);
+        let mu = max_units.max(16);
+        let row_stride_u32 = ((8 * mu + 4 + 63) / 64) * 64;
+        let num_rows = rf * nl;
+        let arena = AlignedArena::new(1, num_rows * row_stride_u32 * 4);
+        Self {
+            arena,
+            num_layers: nl,
+            ring_frames: rf,
+            max_units: mu,
+            row_stride_u32,
+            frame_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> usize {
+        self.arena.as_ptr()
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.arena.total_bytes()
+    }
+
+    #[inline]
+    pub fn total_u32(&self) -> usize {
+        self.arena.total_bytes() / 4
+    }
+
+    #[inline]
+    pub fn num_rows(&self) -> usize {
+        self.ring_frames * self.num_layers
+    }
+
+    #[inline]
+    pub fn row_stride_u32(&self) -> usize {
+        self.row_stride_u32
+    }
+
+    #[inline]
+    pub fn max_units(&self) -> usize {
+        self.max_units
+    }
+
+    #[inline]
+    pub fn advance_frame(&self) -> usize {
+        self.frame_cursor.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Pack 4-slot unique-expert octa work units + flat scores directly in-place into the shared ring.
+    /// Returns `(n_units, meta_offset_u32, max_units)`.
+    pub fn pack_layer_in_place(&self, layer_idx: usize, encoded_ids: &[i32], scores: &[f32]) -> (usize, usize, usize) {
+        let n = encoded_ids.len().min(scores.len());
+        assert!(
+            n <= self.max_units,
+            "num_slots ({}) exceeds ArenaMetadataRing max_units ({})",
+            n,
+            self.max_units
+        );
+        let frame = if layer_idx == 0 {
+            self.advance_frame() % self.ring_frames
+        } else {
+            self.frame_cursor.load(Ordering::Relaxed) % self.ring_frames
+        };
+        let ring_row = frame * self.num_layers + (layer_idx % self.num_layers);
+        let meta_offset_u32 = ring_row * self.row_stride_u32;
+        let mu = self.max_units;
+
+        unsafe {
+            let base = (self.arena.as_ptr() as *mut u32).add(meta_offset_u32);
+            let u_eids_ptr = base.add(4) as *mut i32;
+            let u_slots_ptr = base.add(4 + mu);
+            let u_cnt_ptr = base.add(4 + 5 * mu);
+            let inv_ptr = base.add(4 + 6 * mu);
+            let sc_ptr = base.add(4 + 7 * mu);
+
+            let mut n_units = 0usize;
+            let mut n_inv = 0usize;
+
+            if n <= 64 {
+                // Zero-heap-allocation stack coalescer for M <= 8 decode & speculative verify
+                let mut open_eids = [0i32; 64];
+                let mut open_uids = [0u16; 64];
+                let mut open_len = 0usize;
+
+                for s in 0..n {
+                    let eid = encoded_ids[s];
+                    let sc = scores[s];
+                    *sc_ptr.add(s) = sc.to_bits();
+                    if eid == -1 || sc == 0.0 {
+                        *inv_ptr.add(n_inv) = s as u32;
+                        n_inv += 1;
+                        continue;
+                    }
+                    let mut found_pos: Option<usize> = None;
+                    for p in 0..open_len {
+                        if open_eids[p] == eid {
+                            found_pos = Some(p);
+                            break;
+                        }
+                    }
+                    if let Some(p) = found_pos {
+                        let u_idx = open_uids[p] as usize;
+                        let cnt = *u_cnt_ptr.add(u_idx) as usize;
+                        *u_slots_ptr.add(u_idx * 4 + cnt) = s as u32;
+                        let new_cnt = cnt + 1;
+                        *u_cnt_ptr.add(u_idx) = new_cnt as u32;
+                        if new_cnt == 4 {
+                            open_len -= 1;
+                            open_eids[p] = open_eids[open_len];
+                            open_uids[p] = open_uids[open_len];
+                        }
+                    } else {
+                        let u_idx = n_units;
+                        n_units += 1;
+                        *u_eids_ptr.add(u_idx) = eid;
+                        let su = s as u32;
+                        let sb = u_slots_ptr.add(u_idx * 4);
+                        *sb = su;
+                        *sb.add(1) = su;
+                        *sb.add(2) = su;
+                        *sb.add(3) = su;
+                        *u_cnt_ptr.add(u_idx) = 1;
+                        open_eids[open_len] = eid;
+                        open_uids[open_len] = u_idx as u16;
+                        open_len += 1;
+                    }
+                }
+            } else {
+                let mut open_unit: HashMap<i32, usize> = HashMap::with_capacity(128);
+                for s in 0..n {
+                    let eid = encoded_ids[s];
+                    let sc = scores[s];
+                    *sc_ptr.add(s) = sc.to_bits();
+                    if eid == -1 || sc == 0.0 {
+                        *inv_ptr.add(n_inv) = s as u32;
+                        n_inv += 1;
+                        continue;
+                    }
+                    if let Some(&u_idx) = open_unit.get(&eid) {
+                        let cnt = *u_cnt_ptr.add(u_idx) as usize;
+                        *u_slots_ptr.add(u_idx * 4 + cnt) = s as u32;
+                        let new_cnt = cnt + 1;
+                        *u_cnt_ptr.add(u_idx) = new_cnt as u32;
+                        if new_cnt == 4 {
+                            open_unit.remove(&eid);
+                        }
+                    } else {
+                        let u_idx = n_units;
+                        n_units += 1;
+                        *u_eids_ptr.add(u_idx) = eid;
+                        let su = s as u32;
+                        let sb = u_slots_ptr.add(u_idx * 4);
+                        *sb = su;
+                        *sb.add(1) = su;
+                        *sb.add(2) = su;
+                        *sb.add(3) = su;
+                        *u_cnt_ptr.add(u_idx) = 1;
+                        open_unit.insert(eid, u_idx);
+                    }
+                }
+            }
+
+            *base = n_units as u32;
+            *base.add(1) = n_inv as u32;
+            *base.add(2) = n as u32;
+            *base.add(3) = mu as u32;
+
+            (n_units, meta_offset_u32, mu)
+        }
+    }
+}
+
 struct DirectPfJob {
+    epoch: u64,
     base_ptr: usize,
     slot_stride: usize,
     num_slots: usize,
@@ -662,14 +962,20 @@ struct DirectPfState {
     pending: Option<DirectPfJob>,
     in_flight: bool,
     shutdown: bool,
-    bytes_read: usize,
     last_error: Option<String>,
 }
 
-/// Zero-copy background NVMe prefetcher DMAing directly into disjoint `AlignedArena` slots (`mx.from_dlpack`).
+/// Zero-copy background NVMe prefetcher DMAing directly into disjoint `AlignedArena` slots (`mx.from_dlpack`),
+/// with lock-free atomic epoch completion checks + macOS `MTLSharedEvent` signaling.
 pub struct DirectArenaPrefetcher {
     slab: Arc<NvmeSlabFile>,
     state: Arc<(Mutex<DirectPfState>, Condvar)>,
+    submitted_epoch: Arc<AtomicU64>,
+    completed_epoch: Arc<AtomicU64>,
+    acc_bytes: Arc<AtomicUsize>,
+    has_err: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    mtl_event: Option<Arc<mtl_shared_event::MtlSharedEvent>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -694,13 +1000,25 @@ impl DirectArenaPrefetcher {
                 pending: None,
                 in_flight: false,
                 shutdown: false,
-                bytes_read: 0,
                 last_error: None,
             }),
             Condvar::new(),
         ));
+        let submitted_epoch = Arc::new(AtomicU64::new(0));
+        let completed_epoch = Arc::new(AtomicU64::new(0));
+        let acc_bytes = Arc::new(AtomicUsize::new(0));
+        let has_err = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        let mtl_event = mtl_shared_event::MtlSharedEvent::new().map(Arc::new);
+
         let slab_w = Arc::clone(&slab);
         let st_w = Arc::clone(&state);
+        let comp_w = Arc::clone(&completed_epoch);
+        let bytes_w = Arc::clone(&acc_bytes);
+        let err_w = Arc::clone(&has_err);
+        #[cfg(target_os = "macos")]
+        let ev_w = mtl_event.as_ref().map(Arc::clone);
+
         let worker = thread::spawn(move || loop {
             let job = {
                 let (lock, cvar) = &*st_w;
@@ -718,21 +1036,32 @@ impl DirectArenaPrefetcher {
             let res = slab_w.pread_batch_into_raw_ptr(job.base_ptr, job.slot_stride, job.num_slots, &job.tasks);
             let (lock, cvar) = &*st_w;
             let mut g = lock.lock().unwrap();
-            g.in_flight = false;
             match res {
                 Ok(n) => {
-                    g.bytes_read += n;
-                    g.last_error = None;
+                    bytes_w.fetch_add(n, Ordering::Relaxed);
                 }
                 Err(e) => {
                     g.last_error = Some(e.to_string());
+                    err_w.store(true, Ordering::Release);
                 }
             }
+            #[cfg(target_os = "macos")]
+            if let Some(ref ev) = ev_w {
+                ev.signal(job.epoch);
+            }
+            comp_w.store(job.epoch, Ordering::Release);
+            g.in_flight = false;
             cvar.notify_all();
         });
         Ok(Self {
             slab,
             state,
+            submitted_epoch,
+            completed_epoch,
+            acc_bytes,
+            has_err,
+            #[cfg(target_os = "macos")]
+            mtl_event,
             worker: Some(worker),
         })
     }
@@ -747,6 +1076,44 @@ impl DirectArenaPrefetcher {
         self.slab.max_inflight_pread_bytes()
     }
 
+    #[inline]
+    pub fn submitted_epoch(&self) -> u64 {
+        self.submitted_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn completed_epoch(&self) -> u64 {
+        self.completed_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.completed_epoch() >= self.submitted_epoch()
+    }
+
+    #[inline]
+    pub fn shared_event_ptr(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            self.mtl_event.as_ref().map(|e| e.as_ptr()).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn signaled_value(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ref ev) = self.mtl_event {
+                return ev.signaled_value();
+            }
+        }
+        self.completed_epoch()
+    }
+
     pub fn submit(&self, arena: &AlignedArena, tasks: Vec<(usize, usize, usize)>) {
         if tasks.is_empty() {
             return;
@@ -756,7 +1123,9 @@ impl DirectArenaPrefetcher {
         while g.in_flight || g.pending.is_some() {
             g = cvar.wait(g).unwrap();
         }
+        let epoch = self.submitted_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         g.pending = Some(DirectPfJob {
+            epoch,
             base_ptr: arena.as_ptr(),
             slot_stride: arena.slot_stride(),
             num_slots: arena.num_slots(),
@@ -766,17 +1135,20 @@ impl DirectArenaPrefetcher {
     }
 
     pub fn wait(&self) -> io::Result<usize> {
+        let sub = self.submitted_epoch.load(Ordering::Acquire);
+        if self.completed_epoch.load(Ordering::Acquire) >= sub && !self.has_err.load(Ordering::Acquire) {
+            return Ok(self.acc_bytes.swap(0, Ordering::AcqRel));
+        }
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap();
         while g.in_flight || g.pending.is_some() {
             g = cvar.wait(g).unwrap();
         }
         if let Some(err) = g.last_error.take() {
+            self.has_err.store(false, Ordering::Release);
             return Err(io::Error::other(err));
         }
-        let n = g.bytes_read;
-        g.bytes_read = 0;
-        Ok(n)
+        Ok(self.acc_bytes.swap(0, Ordering::AcqRel))
     }
 }
 
@@ -881,8 +1253,24 @@ mod tests {
         dpf.submit(&dir_arena, vec![(2, 4, 3), (3, 1, 6)]);
         let dn = dpf.wait().unwrap();
         assert_eq!(dn, 2 * record_bytes);
+        assert!(dpf.is_complete());
+        assert_eq!(dpf.completed_epoch(), 1);
+        assert_eq!(dpf.signaled_value(), 1);
         assert_eq!(dir_arena.slot_slice(3, 1)[0], ((2 * 17 + 4 * 5 + 3) & 0xFF) as u8);
         assert_eq!(dir_arena.slot_slice(6, 1)[0], ((3 * 17 + 1 * 5 + 3) & 0xFF) as u8);
+
+        let ring = ArenaMetadataRing::new(4, 64, 2);
+        assert_eq!(ring.as_ptr() % METAL_PAGE_ALIGN, 0);
+        assert_eq!(ring.total_bytes() % METAL_PAGE_ALIGN, 0);
+        let ids = [3i32, -2, 3, -1, -2, 3, 3, 3];
+        let scs = [0.25f32, 0.25, 0.25, 0.0, 0.25, 0.25, 0.25, 0.25];
+        let (nu0, off0, mu0) = ring.pack_layer_in_place(0, &ids, &scs);
+        assert_eq!(mu0, 64);
+        // 3 appears 5 times -> 2 units (4 + 1); -2 appears 2 times -> 1 unit; -1 -> 1 invalid slot => 3 units total!
+        assert_eq!(nu0, 3);
+        let (nu1, off1, _) = ring.pack_layer_in_place(1, &ids[..4], &scs[..4]);
+        assert_eq!(nu1, 2);
+        assert_ne!(off0, off1);
 
         let _ = std::fs::remove_file(&tmp_path);
     }

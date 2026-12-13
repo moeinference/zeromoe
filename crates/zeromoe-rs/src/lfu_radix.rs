@@ -62,10 +62,31 @@ impl OnlineLfuTracker {
     }
 
     pub fn record_layer(&mut self, layer_idx: usize, expert_ids: &[i32]) {
+        self.record_layer_mode(layer_idx, expert_ids, false);
+    }
+
+    pub fn record_access(&mut self, layer_idx: usize, expert_id: i32, is_prefill: bool) {
+        self.record_layer_mode(layer_idx, &[expert_id], is_prefill);
+    }
+
+    pub fn record_layer_mode(&mut self, layer_idx: usize, expert_ids: &[i32], is_prefill: bool) {
         if layer_idx >= self.num_layers {
             return;
         }
         let base = layer_idx * self.num_experts;
+        if is_prefill {
+            // Prefill probation insertion: cold prompt burst experts enter at probation weight `1`
+            // without inflating frequency from repeated prompt hits or polluting decode Markov transitions.
+            for &eid in expert_ids {
+                if eid >= 0 && (eid as usize) < self.num_experts {
+                    let slot = base + (eid as usize);
+                    if self.counts[slot] == 0 {
+                        self.counts[slot] = 1;
+                    }
+                }
+            }
+            return;
+        }
         let mut cur_small: Vec<u16> = Vec::new();
         let track_markov = !expert_ids.is_empty() && expert_ids.len() <= 32 && self.num_experts <= (u16::MAX as usize);
         for &eid in expert_ids {
@@ -525,5 +546,21 @@ mod tests {
         assert_eq!(lfu.layer_counts(0)[4], 9);
         lfu.record_layer(0, &[1]);
         assert_eq!(lfu.predict_markov_next(0, 1), vec![4]);
+    }
+
+    #[test]
+    fn test_prefill_probation_caps_cold_weight_at_one() {
+        let mut lfu = OnlineLfuTracker::new(1, 8, 64);
+        for _ in 0..5 {
+            lfu.record_layer_mode(0, &[0, 1], false);
+        }
+        // Heavy prefill burst repeating cold experts 4, 5, 6 many times
+        lfu.record_layer_mode(0, &[4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6], true);
+        lfu.record_layer_mode(0, &[4, 5, 6], true);
+        assert_eq!(lfu.layer_counts(0)[0], 5);
+        assert_eq!(lfu.layer_counts(0)[1], 5);
+        assert_eq!(lfu.layer_counts(0)[4], 1);
+        assert_eq!(lfu.layer_counts(0)[5], 1);
+        assert_eq!(lfu.layer_counts(0)[6], 1);
     }
 }

@@ -12,7 +12,12 @@ from typing import Any
 import numpy as np
 
 from zeromoe._rs import py_pack_moe_octa_units
-from zeromoe.kernels.apple_metal_moe import HAS_MLX, Metal2Plus2LayerBank, _get_params
+from zeromoe.kernels.apple_metal_moe import (
+    HAS_MLX,
+    Metal2Plus2LayerBank,
+    _get_params,
+    metal_w2_slot_sum_epilogue,
+)
 
 if HAS_MLX:
     import mlx.core as mx
@@ -448,32 +453,394 @@ def _get_arena_w2_kernel() -> Any:
     return k
 
 
+_ZMOE_ARENA_PACK_OCTA_UNITS_SOURCE = r"""
+    uint32_t tid = thread_index_in_threadgroup;
+    uint32_t num_slots = params[0];
+
+    threadgroup int32_t tg_e[1024];
+    threadgroup uint8_t tg_leader[1024];
+    threadgroup uint16_t tg_uid[1024];
+
+    for (uint32_t s = tid; s < 1024u; s += 256u) {
+        int32_t my_e = -1;
+        if (s < num_slots) {
+            int32_t raw_e = expert_ids[s];
+            float sc = (float)scores[s];
+            if (raw_e != -1 && sc != 0.0f) {
+                my_e = raw_e;
+            }
+        }
+        tg_e[s] = my_e;
+        tg_leader[s] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t s = tid; s < num_slots; s += 256u) {
+        int32_t my_e = tg_e[s];
+        if (my_e != -1) {
+            uint32_t occ = 0u;
+            for (uint32_t j = 0u; j < s; ++j) {
+                if (tg_e[j] == my_e) {
+                    occ += 1u;
+                }
+            }
+            if ((occ & 3u) == 0u) {
+                tg_leader[s] = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint16_t u_cur = 0u;
+        uint16_t inv_cur = 0u;
+        for (uint32_t s = 0u; s < num_slots; ++s) {
+            if (tg_e[s] == -1) {
+                inv_cur += 1u;
+                inv_slots[inv_cur] = (uint32_t)s;
+            } else if (tg_leader[s] != 0u) {
+                tg_uid[s] = u_cur;
+                u_cur += 1u;
+            }
+        }
+        inv_slots[0] = (uint32_t)inv_cur;
+        for (uint32_t u = u_cur; u < num_slots; ++u) {
+            unit_eids[u] = -1;
+            unit_cnt[u] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t s = tid; s < num_slots; s += 256u) {
+        if (tg_leader[s] != 0u) {
+            int32_t my_e = tg_e[s];
+            uint32_t u = (uint32_t)tg_uid[s];
+            unit_eids[u] = my_e;
+            uint32_t c = 0u;
+            uint32_t base = u * 4u;
+            for (uint32_t j = s; j < num_slots && c < 4u; ++j) {
+                if (tg_e[j] == my_e) {
+                    unit_slots[base + c] = (uint32_t)j;
+                    c += 1u;
+                }
+            }
+            for (uint32_t r = c; r < 4u; ++r) {
+                unit_slots[base + r] = unit_slots[base];
+            }
+            unit_cnt[u] = (uint16_t)c;
+        }
+    }
+"""
+
+
+def _get_arena_pack_octa_kernel() -> Any:
+    k = _ARENA_KERNEL_CACHE.get("arena_pack_octa")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_arena_pack_octa_units",
+            input_names=["expert_ids", "scores", "params"],
+            output_names=["unit_eids", "unit_slots", "unit_cnt", "inv_slots"],
+            source=_ZMOE_ARENA_PACK_OCTA_UNITS_SOURCE,
+        )
+        _ARENA_KERNEL_CACHE["arena_pack_octa"] = k
+    return k
+
+
+_ZMOE_ARENA_RING_OCTA_W13_SOURCE = (
+    """
+    uint32_t mu = params[4];
+    const device int32_t* unit_eids = (const device int32_t*)(meta_row + 4u);
+    const device uint32_t* unit_slots = meta_row + 4u + mu;
+    const device uint32_t* unit_cnt = meta_row + 4u + 5u * mu;
+"""
+    + _ZMOE_ARENA_OCTA_W13_SOURCE
+)
+
+_ZMOE_ARENA_RING_OCTA_W2_SOURCE = (
+    """
+    uint32_t mu = params[3];
+    uint32_t n_inv = meta_row[1];
+    const device int32_t* unit_eids = (const device int32_t*)(meta_row + 4u);
+    const device uint32_t* unit_slots = meta_row + 4u + mu;
+    const device uint32_t* unit_cnt = meta_row + 4u + 5u * mu;
+    const device uint32_t* inv_slots = meta_row + 4u + 6u * mu;
+    const device float* scores = (const device float*)(meta_row + 4u + 7u * mu);
+"""
+    + _ZMOE_ARENA_OCTA_W2_SOURCE.replace(
+        "uint32_t n_inv = inv_slots[0];\n        for (uint32_t i = 1u; i <= n_inv; ++i)",
+        "for (uint32_t i = 0u; i < n_inv; ++i)",
+    )
+)
+
+
+def _get_arena_ring_w13_kernel() -> Any:
+    k = _ARENA_KERNEL_CACHE.get("arena_ring_w13")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_arena_ring_octa_w13_swiglu_gs64",
+            input_names=[
+                "x",
+                "meta_row",
+                "is_hot_lut",
+                "slot_lut",
+                "hot_w13",
+                "hot_s13",
+                "hot_z13",
+                "cold_w13",
+                "cold_s13",
+                "cold_z13",
+                "arena_u32",
+                "params",
+            ],
+            output_names=["out"],
+            source=_ZMOE_ARENA_RING_OCTA_W13_SOURCE,
+        )
+        _ARENA_KERNEL_CACHE["arena_ring_w13"] = k
+    return k
+
+
+def _get_arena_ring_w2_kernel() -> Any:
+    k = _ARENA_KERNEL_CACHE.get("arena_ring_w2")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_arena_ring_octa_w2_gs64",
+            input_names=[
+                "act",
+                "meta_row",
+                "is_hot_lut",
+                "slot_lut",
+                "hot_w2",
+                "hot_s2",
+                "hot_z2",
+                "cold_w2",
+                "cold_s2",
+                "cold_z2",
+                "arena_u32",
+                "params",
+            ],
+            output_names=["slot_out"],
+            source=_ZMOE_ARENA_RING_OCTA_W2_SOURCE,
+        )
+        _ARENA_KERNEL_CACHE["arena_ring_w2"] = k
+    return k
+
+
 def metal_moe_2plus2_arena_forward(
     x: Any,
-    encoded_ids_np: np.ndarray,
-    scores_np: np.ndarray,
+    encoded_ids: Any,
+    scores: Any,
     bank: Metal2Plus2LayerBank,
     arena_u32: Any,
     arena_stride_u32: int,
+    *,
+    meta_ring: Any | None = None,
+    meta_ring_mx: Any | None = None,
+    layer_idx: int = 0,
+    shared_out: Any | None = None,
+    shared_gate_logit: Any | None = None,
+    residual: Any | None = None,
 ) -> Any:
-    """Unified zero-copy Mode B Metal MoE FFN (`M = 1..4096`, `0` stage copies, exact `n_units` grid)."""
+    """Unified zero-copy Mode B Metal MoE FFN (`M = 1..4096`, `0` stage copies, shared ring + GPU-only fast path)."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2plus2_arena_forward")
 
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim
     inter_dim = bank.inter_dim
-    top_k = int(encoded_ids_np.shape[-1])
+    top_k = int(encoded_ids.shape[-1])
 
     x_2d = x.reshape(-1, k_dim)
     num_tok = int(x_2d.shape[0])
     num_slots = num_tok * top_k
+    n_tg_w13 = (inter_dim + 7) // 8
+    n_tg_w2 = (k_dim + 15) // 16
 
-    ids_c = np.ascontiguousarray(encoded_ids_np, dtype=np.int32).reshape(-1)
-    sc_f32 = np.ascontiguousarray(scores_np, dtype=np.float32).reshape(-1)
+    if not isinstance(encoded_ids, np.ndarray):
+        if num_slots > 1024:
+            chunk_tok = max(1, 1024 // max(1, top_k))
+            e_mat = encoded_ids.reshape(num_tok, top_k)
+            s_mat = scores.reshape(num_tok, top_k)
+            sh_mat = shared_out.reshape(num_tok, k_dim) if shared_out is not None else None
+            g_mat = shared_gate_logit.reshape(num_tok, -1) if shared_gate_logit is not None else None
+            r_mat = residual.reshape(num_tok, k_dim) if residual is not None else None
+            parts = [
+                metal_moe_2plus2_arena_forward(
+                    x_2d[s : s + chunk_tok],
+                    e_mat[s : s + chunk_tok],
+                    s_mat[s : s + chunk_tok],
+                    bank,
+                    arena_u32,
+                    arena_stride_u32,
+                    shared_out=sh_mat[s : s + chunk_tok] if sh_mat is not None else None,
+                    shared_gate_logit=g_mat[s : s + chunk_tok] if g_mat is not None else None,
+                    residual=r_mat[s : s + chunk_tok] if r_mat is not None else None,
+                )
+                for s in range(0, num_tok, chunk_tok)
+            ]
+            return mx.concatenate(parts, axis=0).reshape(*orig_prefix, k_dim)
+
+        e_flat = encoded_ids.reshape(-1).astype(mx.int32)
+        sc_flat = scores.reshape(-1).astype(x.dtype)
+        p_pack = _get_params(num_slots)
+        unit_eids, unit_slots, unit_cnt, inv_slots = _get_arena_pack_octa_kernel()(
+            inputs=[e_flat, sc_flat, p_pack],
+            template=[("T", x.dtype)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(num_slots,), (num_slots * 4,), (num_slots,), (num_slots + 1,)],
+            output_dtypes=[mx.int32, mx.uint32, mx.uint16, mx.uint32],
+        )
+        p_w13 = _get_params(inter_dim, k_dim, top_k, int(arena_stride_u32))
+        (act_flat,) = _get_arena_w13_kernel()(
+            inputs=[
+                x_2d,
+                unit_eids,
+                unit_slots,
+                unit_cnt,
+                bank.is_hot_lut,
+                bank.slot_lut,
+                bank.hot_w13,
+                bank.hot_s13,
+                bank.hot_z13,
+                bank.cold_w13,
+                bank.cold_s13,
+                bank.cold_z13,
+                arena_u32,
+                p_w13,
+            ],
+            template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
+            grid=(n_tg_w13 * 128, num_slots, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_slots, inter_dim)],
+            output_dtypes=[x.dtype],
+        )
+        p_w2 = _get_params(k_dim, inter_dim, int(arena_stride_u32))
+        (slot_out,) = _get_arena_w2_kernel()(
+            inputs=[
+                act_flat,
+                sc_flat,
+                unit_eids,
+                unit_slots,
+                unit_cnt,
+                inv_slots,
+                bank.is_hot_lut,
+                bank.slot_lut,
+                bank.hot_w2,
+                bank.hot_s2,
+                bank.hot_z2,
+                bank.cold_w2,
+                bank.cold_s2,
+                bank.cold_z2,
+                arena_u32,
+                p_w2,
+            ],
+            template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
+            grid=(n_tg_w2 * 128, num_slots, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_slots, k_dim)],
+            output_dtypes=[x.dtype],
+        )
+        out_2d = metal_w2_slot_sum_epilogue(
+            slot_out,
+            num_tok,
+            top_k,
+            k_dim,
+            dtype=x.dtype,
+            shared_out=shared_out,
+            shared_gate_logit=shared_gate_logit,
+            residual=residual,
+        )
+        return out_2d.reshape(*orig_prefix, k_dim)
+
+    ids_c = np.ascontiguousarray(encoded_ids, dtype=np.int32).reshape(-1)
+    sc_f32 = np.ascontiguousarray(scores, dtype=np.float32).reshape(-1)
+
+    if meta_ring is not None and meta_ring_mx is not None:
+        n_units, meta_offset_u32, max_units = meta_ring.pack_layer_from_ptrs(
+            int(layer_idx),
+            ids_c.ctypes.data,
+            sc_f32.ctypes.data,
+            num_slots,
+        )
+        if n_units == 0:
+            out_z = mx.zeros_like(x_2d)
+            if shared_out is not None:
+                sh_v = shared_out.reshape(num_tok, k_dim).astype(x.dtype)
+                if shared_gate_logit is not None:
+                    sh_v = sh_v * mx.sigmoid(shared_gate_logit.reshape(num_tok, 1).astype(x.dtype))
+                out_z = out_z + sh_v
+            if residual is not None:
+                out_z = out_z + residual.reshape(num_tok, k_dim).astype(x.dtype)
+            return out_z.reshape(*orig_prefix, k_dim)
+
+        meta_row_mx = meta_ring_mx[meta_offset_u32 : meta_offset_u32 + meta_ring.row_stride_u32()]
+        p_w13 = _get_params(inter_dim, k_dim, top_k, int(arena_stride_u32), int(max_units))
+        (act_flat,) = _get_arena_ring_w13_kernel()(
+            inputs=[
+                x_2d,
+                meta_row_mx,
+                bank.is_hot_lut,
+                bank.slot_lut,
+                bank.hot_w13,
+                bank.hot_s13,
+                bank.hot_z13,
+                bank.cold_w13,
+                bank.cold_s13,
+                bank.cold_z13,
+                arena_u32,
+                p_w13,
+            ],
+            template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
+            grid=(n_tg_w13 * 128, n_units, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_slots, inter_dim)],
+            output_dtypes=[x.dtype],
+        )
+        p_w2 = _get_params(k_dim, inter_dim, int(arena_stride_u32), int(max_units))
+        (slot_out,) = _get_arena_ring_w2_kernel()(
+            inputs=[
+                act_flat,
+                meta_row_mx,
+                bank.is_hot_lut,
+                bank.slot_lut,
+                bank.hot_w2,
+                bank.hot_s2,
+                bank.hot_z2,
+                bank.cold_w2,
+                bank.cold_s2,
+                bank.cold_z2,
+                arena_u32,
+                p_w2,
+            ],
+            template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
+            grid=(n_tg_w2 * 128, n_units, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_slots, k_dim)],
+            output_dtypes=[x.dtype],
+        )
+        out_2d = metal_w2_slot_sum_epilogue(
+            slot_out,
+            num_tok,
+            top_k,
+            k_dim,
+            dtype=x.dtype,
+            shared_out=shared_out,
+            shared_gate_logit=shared_gate_logit,
+            residual=residual,
+        )
+        return out_2d.reshape(*orig_prefix, k_dim)
+
     n_units, b_eids, b_slots, b_cnt, b_inv = py_pack_moe_octa_units(ids_c.tobytes(), sc_f32.tobytes())
     if n_units == 0:
-        return mx.zeros_like(x)
+        out_z = mx.zeros_like(x_2d)
+        if shared_out is not None:
+            sh_v = shared_out.reshape(num_tok, k_dim).astype(x.dtype)
+            if shared_gate_logit is not None:
+                sh_v = sh_v * mx.sigmoid(shared_gate_logit.reshape(num_tok, 1).astype(x.dtype))
+            out_z = out_z + sh_v
+        if residual is not None:
+            out_z = out_z + residual.reshape(num_tok, k_dim).astype(x.dtype)
+        return out_z.reshape(*orig_prefix, k_dim)
 
     unit_eids = mx.array(np.frombuffer(b_eids, dtype=np.int32))
     unit_slots = mx.array(np.frombuffer(b_slots, dtype=np.uint32))
@@ -481,7 +848,6 @@ def metal_moe_2plus2_arena_forward(
     inv_slots = mx.array(np.frombuffer(b_inv, dtype=np.uint32))
     sc_flat = mx.array(sc_f32).astype(x.dtype)
 
-    n_tg_w13 = (inter_dim + 7) // 8
     p_w13 = _get_params(inter_dim, k_dim, top_k, int(arena_stride_u32))
     (act_flat,) = _get_arena_w13_kernel()(
         inputs=[
@@ -507,7 +873,6 @@ def metal_moe_2plus2_arena_forward(
         output_dtypes=[x.dtype],
     )
 
-    n_tg_w2 = (k_dim + 15) // 16
     p_w2 = _get_params(k_dim, inter_dim, int(arena_stride_u32))
     (slot_out,) = _get_arena_w2_kernel()(
         inputs=[
@@ -534,5 +899,14 @@ def metal_moe_2plus2_arena_forward(
         output_shapes=[(num_slots, k_dim)],
         output_dtypes=[x.dtype],
     )
-    out_2d = mx.sum(slot_out.reshape(num_tok, top_k, k_dim), axis=1)
+    out_2d = metal_w2_slot_sum_epilogue(
+        slot_out,
+        num_tok,
+        top_k,
+        k_dim,
+        dtype=x.dtype,
+        shared_out=shared_out,
+        shared_gate_logit=shared_gate_logit,
+        residual=residual,
+    )
     return out_2d.reshape(*orig_prefix, k_dim)

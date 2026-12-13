@@ -113,12 +113,22 @@ class TieredMoELayer:
         self._prev_mlx_topk_ids: Any = None
         self._last_mlx_topk_ids: Any = None
         self._direct_arena_mx: Any = direct_arena_mx
-        if self._direct_arena_mx is None and backend == "mlx" and HAS_MLX and getattr(pool, "use_direct_arena", False):
-            shared_ar = getattr(pool, "_mlx_direct_arena_array", None)
-            if shared_ar is None:
-                shared_ar = mx.from_dlpack(pool.direct_arena_u32_view)
-                pool._mlx_direct_arena_array = shared_ar  # type: ignore[attr-defined]
-            self._direct_arena_mx = shared_ar
+        self._meta_ring_mx: Any = None
+        self._cached_arena_enc_ver: int = -1
+        self._cached_arena_enc_lut_mx: Any = None
+        if backend == "mlx" and HAS_MLX and getattr(pool, "use_direct_arena", False):
+            if self._direct_arena_mx is None:
+                shared_ar = getattr(pool, "_mlx_direct_arena_array", None)
+                if shared_ar is None:
+                    shared_ar = mx.from_dlpack(pool.direct_arena_u32_view)
+                    pool._mlx_direct_arena_array = shared_ar  # type: ignore[attr-defined]
+                self._direct_arena_mx = shared_ar
+            if getattr(pool, "arena_meta_u32_view", None) is not None:
+                shared_mr = getattr(pool, "_mlx_arena_meta_array", None)
+                if shared_mr is None:
+                    shared_mr = mx.from_dlpack(pool.arena_meta_u32_view)
+                    pool._mlx_arena_meta_array = shared_mr  # type: ignore[attr-defined]
+                self._meta_ring_mx = shared_mr
         self.cuda_runner = cuda_runner
         if backend == "torch" and self.cuda_runner is None:
             self.cuda_runner = CudaTwoStreamMoERunner(device=device)
@@ -166,6 +176,11 @@ class TieredMoELayer:
                     return mx.zeros((1, *shape), dtype=dt)
                 return mx.array(np.stack([it[idx] for it in items], axis=0))
 
+            lo_slot_map_mx = (
+                mx.array(np.where(tmap_np <= -2, -(tmap_np + 2), -1).astype(np.int32), dtype=mx.int32)
+                if lo_items
+                else None
+            )
             bank = Metal2Plus2LayerBank(
                 is_hot_lut=mx.array(is_hot_lut),
                 slot_lut=mx.array(slot_lut),
@@ -186,8 +201,12 @@ class TieredMoELayer:
                 has_nested_lo=bool(lo_items),
                 cold_lo_w13=_mx_stk(lo_items, 0, (2 * n, k // 16), mx.uint32) if lo_items else None,
                 cold_lo_w2=_mx_stk(lo_items, 1, (k, n // 16), mx.uint32) if lo_items else None,
+                lo_slot_map=lo_slot_map_mx,
             )
-            mx.eval(bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2)
+            eval_list = [bank.is_hot_lut, bank.slot_lut, bank.hot_w13, bank.cold_w13, bank.hot_w2, bank.cold_w2]
+            if bank.lo_slot_map is not None and bank.cold_lo_w13 is not None and bank.cold_lo_w2 is not None:
+                eval_list.extend([bank.lo_slot_map, bank.cold_lo_w13, bank.cold_lo_w2])
+            mx.eval(*eval_list)
             self.metal_bank = bank
             self.is_mode_a = bool(np.all(tmap_np != TIER_SSD_SENTINEL))
             self._resident_mask_dev = mx.array(tmap_np != TIER_SSD_SENTINEL)
@@ -453,7 +472,20 @@ class TieredMoELayer:
         if self.is_mode_a or is_rss_draft:
             if self.backend == "mlx":
                 assert self.metal_bank is not None
-                routed_out = metal_moe_2plus2_forward(x, topk_ids, topk_weights, self.metal_bank)
+                sh_raw: Any = None
+                sh_gate: Any = None
+                if precomputed_shared_out is not None:
+                    sh_raw = precomputed_shared_out
+                elif self.shared_expert is not None:
+                    sh_raw, sh_gate = self.shared_expert.forward_ungated_with_logit(x)
+                return metal_moe_2plus2_forward(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    self.metal_bank,
+                    shared_out=sh_raw,
+                    shared_gate_logit=sh_gate,
+                )
             else:
                 assert self.cuda_bank is not None and self.cuda_runner is not None
                 skip_cold = is_rss_draft and self.use_cuda_uva_for_warm
@@ -472,6 +504,7 @@ class TieredMoELayer:
                 topk_weights,
                 next_pred_ids_dev=next_pred_ids_dev,
                 next_layer_idx=next_layer_idx,
+                precomputed_shared_out=precomputed_shared_out,
             )
         else:
             routed_out = self._forward_mode_b_with_nvme_stage(
@@ -551,44 +584,99 @@ class TieredMoELayer:
         *,
         next_pred_ids_dev: Any | None = None,
         next_layer_idx: int | None = None,
+        precomputed_shared_out: Any | None = None,
     ) -> Any:
-        """Zero-copy Apple Metal Mode B: overlap `Layer l` GPU MoE + `Layer l+1` Mixer behind `l+1` NVMe DMA."""
+        """Zero-copy Apple Metal Mode B: zero-eval 100%-resident GPU fast path + shared-ring miss path."""
         assert self.metal_bank is not None and self._direct_arena_mx is not None
+        stride_u32 = self.pool.direct_arena_stride_u32
+        m_tok = int(x.shape[0])
+
+        sh_raw: Any = None
+        sh_gate: Any = None
+        if precomputed_shared_out is not None:
+            sh_raw = precomputed_shared_out
+        elif self.shared_expert is not None:
+            sh_raw, sh_gate = self.shared_expert.forward_ungated_with_logit(x)
+
+        if self.pool.layer_is_fully_arena_resident(self.layer_idx):
+            ver = self.pool._direct_layer_ver[self.layer_idx]
+            if self._cached_arena_enc_lut_mx is None or self._cached_arena_enc_ver != ver:
+                self._cached_arena_enc_lut_mx = mx.array(
+                    self.pool.get_direct_arena_enc_lut(self.layer_idx),
+                    dtype=mx.int32,
+                )
+                self._cached_arena_enc_ver = ver
+            self.pool._direct_active_slots = self.pool.get_layer_direct_slots(self.layer_idx)
+            if (
+                next_pred_ids_dev is not None
+                and next_layer_idx is not None
+                and not self.pool.layer_is_fully_arena_resident(next_layer_idx)
+            ):
+                mx.eval(next_pred_ids_dev)
+                pred_eids = np.array(next_pred_ids_dev, dtype=np.int32).reshape(-1).tolist()
+                self.pool.submit_direct_prefetch(next_layer_idx, pred_eids)
+            clipped_ids = mx.clip(topk_ids, 0, self.num_experts - 1)
+            enc_ids_mx = mx.where(topk_ids >= 0, self._cached_arena_enc_lut_mx[clipped_ids], -1)
+            return metal_moe_2plus2_arena_forward(
+                x,
+                enc_ids_mx,
+                topk_weights,
+                self.metal_bank,
+                self._direct_arena_mx,
+                stride_u32,
+                shared_out=sh_raw,
+                shared_gate_logit=sh_gate,
+            )
+
         if next_pred_ids_dev is not None and next_layer_idx is not None:
             mx.eval(topk_ids, topk_weights, next_pred_ids_dev)
             pred_eids = np.array(next_pred_ids_dev, dtype=np.int32).reshape(-1).tolist()
         else:
             mx.eval(topk_ids, topk_weights)
             pred_eids = None
-        shared_out = None
-        if self.shared_expert is not None:
-            shared_out = self.shared_expert(x)
-            mx.async_eval(shared_out)
+        if sh_raw is not None:
+            mx.async_eval(sh_raw)
         ids_np = np.array(topk_ids, dtype=np.int32)
         w_np = np.array(topk_weights, dtype=np.float32)
-        enc_ids_np, res_w_np = self.pool.resolve_step_experts_direct_arena(self.layer_idx, ids_np, w_np)
+        enc_ids_np, res_w_np = self.pool.resolve_step_experts_direct_arena(
+            self.layer_idx,
+            ids_np,
+            w_np,
+            is_prefill=(m_tok > 16),
+        )
         if pred_eids is not None and next_layer_idx is not None:
             self.pool.submit_direct_prefetch(next_layer_idx, pred_eids)
-        m_tok = int(x.shape[0])
-        stride_u32 = self.pool.direct_arena_stride_u32
         if m_tok <= 512:
-            routed_out = metal_moe_2plus2_arena_forward(
-                x, enc_ids_np, res_w_np, self.metal_bank, self._direct_arena_mx, stride_u32
+            return metal_moe_2plus2_arena_forward(
+                x,
+                enc_ids_np,
+                res_w_np,
+                self.metal_bank,
+                self._direct_arena_mx,
+                stride_u32,
+                meta_ring=self.pool.arena_meta_ring,
+                meta_ring_mx=self._meta_ring_mx,
+                layer_idx=self.layer_idx,
+                shared_out=sh_raw,
+                shared_gate_logit=sh_gate,
             )
-        else:
-            parts = [
-                metal_moe_2plus2_arena_forward(
-                    x[s : s + 512],
-                    enc_ids_np[s : s + 512],
-                    res_w_np[s : s + 512],
-                    self.metal_bank,
-                    self._direct_arena_mx,
-                    stride_u32,
-                )
-                for s in range(0, m_tok, 512)
-            ]
-            routed_out = mx.concatenate(parts, axis=0)
-        return (routed_out + shared_out) if shared_out is not None else routed_out
+        parts = [
+            metal_moe_2plus2_arena_forward(
+                x[s : s + 512],
+                enc_ids_np[s : s + 512],
+                res_w_np[s : s + 512],
+                self.metal_bank,
+                self._direct_arena_mx,
+                stride_u32,
+                meta_ring=self.pool.arena_meta_ring,
+                meta_ring_mx=self._meta_ring_mx,
+                layer_idx=self.layer_idx,
+                shared_out=sh_raw[s : s + 512] if sh_raw is not None else None,
+                shared_gate_logit=sh_gate[s : s + 512] if sh_gate is not None else None,
+            )
+            for s in range(0, m_tok, 512)
+        ]
+        return mx.concatenate(parts, axis=0)
 
     def _forward_mode_b_with_nvme_stage(
         self,

@@ -73,7 +73,6 @@ def _get_params(*vals: int) -> Any:
     arr = _PARAMS_CACHE.get(key)
     if arr is None:
         arr = mx.array(list(key), dtype=mx.uint32)
-        mx.eval(arr)
         _PARAMS_CACHE[key] = arr
     return arr
 
@@ -182,6 +181,8 @@ _ZMOE_OCTA_W13_SWIGLU_2PLUS2_SOURCE = r"""
     uint32_t N2 = inter_dim * 2u;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    uint32_t use_nested_lo = params[3];
+    int32_t lo_slot = (use_nested_lo != 0u) ? lo_slot_map[expert_id] : -1;
     uint32_t n_groups = K >> 6;
 
     float g0_0 = 0.0f, g1_0 = 0.0f, u0_0 = 0.0f, u1_0 = 0.0f;
@@ -235,6 +236,72 @@ _ZMOE_OCTA_W13_SWIGLU_2PLUS2_SOURCE = r"""
             if (cnt > 3u) ZMOE_A4(xr3, g0_3, g1_3, u0_3, u1_3)
             #undef ZMOE_A4
             #undef ZMOE_D4
+        }
+    } else if (lo_slot >= 0) {
+        uint32_t kw = K >> 4;
+        size_t be = (size_t)local_e * (size_t)N2;
+        size_t be_lo = (size_t)lo_slot * (size_t)N2;
+        const device uint32_t* wg0 = cold_w13 + (be + (size_t)n0) * (size_t)kw;
+        const device uint32_t* wg1 = has_n1 ? (wg0 + kw) : wg0;
+        const device uint32_t* wu0 = cold_w13 + (be + (size_t)(n0 + inter_dim)) * (size_t)kw;
+        const device uint32_t* wu1 = has_n1 ? (wu0 + kw) : wu0;
+        const device uint32_t* wgl0 = cold_lo_w13 + (be_lo + (size_t)n0) * (size_t)kw;
+        const device uint32_t* wgl1 = has_n1 ? (wgl0 + kw) : wgl0;
+        const device uint32_t* wul0 = cold_lo_w13 + (be_lo + (size_t)(n0 + inter_dim)) * (size_t)kw;
+        const device uint32_t* wul1 = has_n1 ? (wul0 + kw) : wul0;
+        const device S* sg0 = cold_s13 + (be + (size_t)n0) * (size_t)n_groups;
+        const device S* bg0 = cold_z13 + (be + (size_t)n0) * (size_t)n_groups;
+        const device S* sg1 = has_n1 ? (sg0 + n_groups) : sg0;
+        const device S* bg1 = has_n1 ? (bg0 + n_groups) : bg0;
+        const device S* su0 = cold_s13 + (be + (size_t)(n0 + inter_dim)) * (size_t)n_groups;
+        const device S* bu0 = cold_z13 + (be + (size_t)(n0 + inter_dim)) * (size_t)n_groups;
+        const device S* su1 = has_n1 ? (su0 + n_groups) : su0;
+        const device S* bu1 = has_n1 ? (bu0 + n_groups) : bu0;
+
+        for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
+            uint32_t pgh0 = wg0[w_i], pgh1 = wg1[w_i], puh0 = wu0[w_i], puh1 = wu1[w_i];
+            uint32_t pgl0 = wgl0[w_i], pgl1 = wgl1[w_i], pul0 = wul0[w_i], pul1 = wul1[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            float sgv0 = (float)sg0[g], bgv0 = (float)bg0[g];
+            float sgv1 = (float)sg1[g], bgv1 = (float)bg1[g];
+            float suv0 = (float)su0[g], buv0 = (float)bu0[g];
+            float suv1 = (float)su1[g], buv1 = (float)bu1[g];
+
+            #define ZMOE_D22_Q(PH, PL, SH) ((float)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+            #define ZMOE_D22_8(PH, PL, BSH, VA, VB) \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 0u), (float)(VA).x, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 2u), (float)(VA).y, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 4u), (float)(VA).z, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 6u), (float)(VA).w, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 8u), (float)(VB).x, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 10u), (float)(VB).y, \
+                fma(ZMOE_D22_Q(PH, PL, (BSH) + 12u), (float)(VB).z, \
+                    ZMOE_D22_Q(PH, PL, (BSH) + 14u) * (float)(VB).w)))))))
+            #define ZMOE_A22(XR, G0, G1, U0, U1) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(XR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(XR + k0 + 4u); \
+                vec<T, 4> v2 = *(const device vec<T, 4>*)(XR + k0 + 8u); \
+                vec<T, 4> v3 = *(const device vec<T, 4>*)(XR + k0 + 12u); \
+                float xs_a = ((float)v0.x + (float)v0.y) + ((float)v0.z + (float)v0.w) + \
+                             ((float)v1.x + (float)v1.y) + ((float)v1.z + (float)v1.w); \
+                G0 = fma(ZMOE_D22_8(pgh0, pgl0, 0u, v0, v1), sgv0, fma(xs_a, bgv0, G0)); \
+                G1 = fma(ZMOE_D22_8(pgh1, pgl1, 0u, v0, v1), sgv1, fma(xs_a, bgv1, G1)); \
+                U0 = fma(ZMOE_D22_8(puh0, pul0, 0u, v0, v1), suv0, fma(xs_a, buv0, U0)); \
+                U1 = fma(ZMOE_D22_8(puh1, pul1, 0u, v0, v1), suv1, fma(xs_a, buv1, U1)); \
+                float xs_b = ((float)v2.x + (float)v2.y) + ((float)v2.z + (float)v2.w) + \
+                             ((float)v3.x + (float)v3.y) + ((float)v3.z + (float)v3.w); \
+                G0 = fma(ZMOE_D22_8(pgh0, pgl0, 16u, v2, v3), sgv0, fma(xs_b, bgv0, G0)); \
+                G1 = fma(ZMOE_D22_8(pgh1, pgl1, 16u, v2, v3), sgv1, fma(xs_b, bgv1, G1)); \
+                U0 = fma(ZMOE_D22_8(puh0, pul0, 16u, v2, v3), suv0, fma(xs_b, buv0, U0)); \
+                U1 = fma(ZMOE_D22_8(puh1, pul1, 16u, v2, v3), suv1, fma(xs_b, buv1, U1)); \
+            }
+            ZMOE_A22(xr0, g0_0, g1_0, u0_0, u1_0)
+            if (cnt > 1u) ZMOE_A22(xr1, g0_1, g1_1, u0_1, u1_1)
+            if (cnt > 2u) ZMOE_A22(xr2, g0_2, g1_2, u0_2, u1_2)
+            if (cnt > 3u) ZMOE_A22(xr3, g0_3, g1_3, u0_3, u1_3)
+            #undef ZMOE_A22
+            #undef ZMOE_D22_8
+            #undef ZMOE_D22_Q
         }
     } else {
         uint32_t kw = K >> 4;
@@ -353,6 +420,8 @@ _ZMOE_OCTA_W2_2PLUS2_SOURCE = r"""
     uint32_t expert_id = (uint32_t)raw_eid;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    uint32_t use_nested_lo = params[2];
+    int32_t lo_slot = (use_nested_lo != 0u) ? lo_slot_map[expert_id] : -1;
     uint32_t n_groups = K >> 6;
 
     float a0_0 = 0.0f, a1_0 = 0.0f, a2_0 = 0.0f, a3_0 = 0.0f;
@@ -406,6 +475,72 @@ _ZMOE_OCTA_W2_2PLUS2_SOURCE = r"""
             if (cnt > 3u) ZMOE_W2_A4(ar3, a0_3, a1_3, a2_3, a3_3)
             #undef ZMOE_W2_A4
             #undef ZMOE_W2_D4
+        }
+    } else if (lo_slot >= 0) {
+        uint32_t kw = K >> 4;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        size_t be_lo = (size_t)lo_slot * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = cold_w2 + be * (size_t)kw;
+        const device uint32_t* w1 = has1 ? (w0 + kw) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw) : w0;
+        const device uint32_t* wl0 = cold_lo_w2 + be_lo * (size_t)kw;
+        const device uint32_t* wl1 = has1 ? (wl0 + kw) : wl0;
+        const device uint32_t* wl2 = has2 ? (wl0 + 2u * kw) : wl0;
+        const device uint32_t* wl3 = has3 ? (wl0 + 3u * kw) : wl0;
+        const device S* s0 = cold_s2 + be * (size_t)n_groups;
+        const device S* b0 = cold_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
+            uint32_t ph0 = w0[w_i], ph1 = w1[w_i], ph2 = w2[w_i], ph3 = w3[w_i];
+            uint32_t pl0 = wl0[w_i], pl1 = wl1[w_i], pl2 = wl2[w_i], pl3 = wl3[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            float sv0 = (float)s0[g], bv0 = (float)b0[g];
+            float sv1 = (float)s1[g], bv1 = (float)b1[g];
+            float sv2 = (float)s2[g], bv2 = (float)b2[g];
+            float sv3 = (float)s3[g], bv3 = (float)b3[g];
+
+            #define ZMOE_W2_D22_Q(PH, PL, SH) ((float)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+            #define ZMOE_W2_D22_8(PH, PL, BSH, VA, VB) \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 0u), (float)(VA).x, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 2u), (float)(VA).y, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 4u), (float)(VA).z, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 6u), (float)(VA).w, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 8u), (float)(VB).x, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 10u), (float)(VB).y, \
+                fma(ZMOE_W2_D22_Q(PH, PL, (BSH) + 12u), (float)(VB).z, \
+                    ZMOE_W2_D22_Q(PH, PL, (BSH) + 14u) * (float)(VB).w)))))))
+            #define ZMOE_W2_A22(AR, A0, A1, A2, A3) { \
+                vec<T, 4> v0 = *(const device vec<T, 4>*)(AR + k0); \
+                vec<T, 4> v1 = *(const device vec<T, 4>*)(AR + k0 + 4u); \
+                vec<T, 4> v2 = *(const device vec<T, 4>*)(AR + k0 + 8u); \
+                vec<T, 4> v3 = *(const device vec<T, 4>*)(AR + k0 + 12u); \
+                float xs_a = ((float)v0.x + (float)v0.y) + ((float)v0.z + (float)v0.w) + \
+                             ((float)v1.x + (float)v1.y) + ((float)v1.z + (float)v1.w); \
+                A0 = fma(ZMOE_W2_D22_8(ph0, pl0, 0u, v0, v1), sv0, fma(xs_a, bv0, A0)); \
+                A1 = fma(ZMOE_W2_D22_8(ph1, pl1, 0u, v0, v1), sv1, fma(xs_a, bv1, A1)); \
+                A2 = fma(ZMOE_W2_D22_8(ph2, pl2, 0u, v0, v1), sv2, fma(xs_a, bv2, A2)); \
+                A3 = fma(ZMOE_W2_D22_8(ph3, pl3, 0u, v0, v1), sv3, fma(xs_a, bv3, A3)); \
+                float xs_b = ((float)v2.x + (float)v2.y) + ((float)v2.z + (float)v2.w) + \
+                             ((float)v3.x + (float)v3.y) + ((float)v3.z + (float)v3.w); \
+                A0 = fma(ZMOE_W2_D22_8(ph0, pl0, 16u, v2, v3), sv0, fma(xs_b, bv0, A0)); \
+                A1 = fma(ZMOE_W2_D22_8(ph1, pl1, 16u, v2, v3), sv1, fma(xs_b, bv1, A1)); \
+                A2 = fma(ZMOE_W2_D22_8(ph2, pl2, 16u, v2, v3), sv2, fma(xs_b, bv2, A2)); \
+                A3 = fma(ZMOE_W2_D22_8(ph3, pl3, 16u, v2, v3), sv3, fma(xs_b, bv3, A3)); \
+            }
+            ZMOE_W2_A22(ar0, a0_0, a1_0, a2_0, a3_0)
+            if (cnt > 1u) ZMOE_W2_A22(ar1, a0_1, a1_1, a2_1, a3_1)
+            if (cnt > 2u) ZMOE_W2_A22(ar2, a0_2, a1_2, a2_2, a3_2)
+            if (cnt > 3u) ZMOE_W2_A22(ar3, a0_3, a1_3, a2_3, a3_3)
+            #undef ZMOE_W2_A22
+            #undef ZMOE_W2_D22_8
+            #undef ZMOE_W2_D22_Q
         }
     } else {
         uint32_t kw = K >> 4;
@@ -508,6 +643,9 @@ _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
     uint32_t tok_idx = slot_idx / TOP_K;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    uint32_t use_nested_lo = params[3];
+    uint32_t top_lo_k = params[4];
+    int32_t lo_slot = (use_nested_lo != 0u && (slot_idx % TOP_K) < top_lo_k) ? lo_slot_map[expert_id] : -1;
     uint32_t n_groups = K >> 6;
     const device T* x_row = x + (size_t)tok_idx * (size_t)K;
 
@@ -540,6 +678,49 @@ _ZMOE_PER_SLOT_W13_SWIGLU_2PLUS2_SOURCE = r"""
             acc_g = fma(ZMOE_PS_D4(pg), (float)sg[g], fma(xs, (float)bg[g], acc_g));
             acc_u = fma(ZMOE_PS_D4(pu), (float)su[g], fma(xs, (float)bu[g], acc_u));
             #undef ZMOE_PS_D4
+        }
+    } else if (lo_slot >= 0) {
+        uint32_t kw = K >> 4;
+        size_t base_e = (size_t)local_e * (size_t)N2;
+        size_t base_lo = (size_t)lo_slot * (size_t)N2;
+        const device uint32_t* wg = cold_w13 + (base_e + (size_t)n) * (size_t)kw;
+        const device uint32_t* wu = cold_w13 + (base_e + (size_t)(n + inter_dim)) * (size_t)kw;
+        const device uint32_t* wgl = cold_lo_w13 + (base_lo + (size_t)n) * (size_t)kw;
+        const device uint32_t* wul = cold_lo_w13 + (base_lo + (size_t)(n + inter_dim)) * (size_t)kw;
+        const device S* sg = cold_s13 + (base_e + (size_t)n) * (size_t)n_groups;
+        const device S* bg = cold_z13 + (base_e + (size_t)n) * (size_t)n_groups;
+        const device S* su = cold_s13 + (base_e + (size_t)(n + inter_dim)) * (size_t)n_groups;
+        const device S* bu = cold_z13 + (base_e + (size_t)(n + inter_dim)) * (size_t)n_groups;
+
+        for (uint32_t w_i = lane; w_i < kw; w_i += 32u) {
+            uint32_t pgh = wg[w_i], puh = wu[w_i];
+            uint32_t pgl = wgl[w_i], pul = wul[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(x_row + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(x_row + k0 + 4u);
+            vec<T, 4> v2 = *(const device vec<T, 4>*)(x_row + k0 + 8u);
+            vec<T, 4> v3 = *(const device vec<T, 4>*)(x_row + k0 + 12u);
+            float xs_a = ((float)v0.x + (float)v0.y) + ((float)v0.z + (float)v0.w) +
+                         ((float)v1.x + (float)v1.y) + ((float)v1.z + (float)v1.w);
+            float xs_b = ((float)v2.x + (float)v2.y) + ((float)v2.z + (float)v2.w) +
+                         ((float)v3.x + (float)v3.y) + ((float)v3.z + (float)v3.w);
+            #define ZMOE_PS_D22_Q(PH, PL, SH) ((float)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+            #define ZMOE_PS_D22_8(PH, PL, BSH, VA, VB) \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 0u), (float)(VA).x, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 2u), (float)(VA).y, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 4u), (float)(VA).z, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 6u), (float)(VA).w, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 8u), (float)(VB).x, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 10u), (float)(VB).y, \
+                fma(ZMOE_PS_D22_Q(PH, PL, (BSH) + 12u), (float)(VB).z, \
+                    ZMOE_PS_D22_Q(PH, PL, (BSH) + 14u) * (float)(VB).w)))))))
+            float sg_f = (float)sg[g], bg_f = (float)bg[g], su_f = (float)su[g], bu_f = (float)bu[g];
+            acc_g = fma(ZMOE_PS_D22_8(pgh, pgl, 0u, v0, v1), sg_f, fma(xs_a, bg_f, acc_g));
+            acc_g = fma(ZMOE_PS_D22_8(pgh, pgl, 16u, v2, v3), sg_f, fma(xs_b, bg_f, acc_g));
+            acc_u = fma(ZMOE_PS_D22_8(puh, pul, 0u, v0, v1), su_f, fma(xs_a, bu_f, acc_u));
+            acc_u = fma(ZMOE_PS_D22_8(puh, pul, 16u, v2, v3), su_f, fma(xs_b, bu_f, acc_u));
+            #undef ZMOE_PS_D22_8
+            #undef ZMOE_PS_D22_Q
         }
     } else {
         uint32_t kw = K >> 4;
@@ -593,6 +774,9 @@ _ZMOE_PER_SLOT_W2_4CH_2PLUS2_SOURCE = r"""
 
     uint32_t N = params[0];
     uint32_t K = params[1];
+    uint32_t TOP_K = params[2];
+    uint32_t use_nested_lo = params[3];
+    uint32_t top_lo_k = params[4];
     uint32_t n0 = (tg_n * 4u + simd_id) * 4u;
     if (n0 >= N) return;
     bool has1 = (n0 + 1u) < N;
@@ -615,6 +799,7 @@ _ZMOE_PER_SLOT_W2_4CH_2PLUS2_SOURCE = r"""
     uint32_t expert_id = (uint32_t)raw_eid;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    int32_t lo_slot = (use_nested_lo != 0u && (slot_idx % TOP_K) < top_lo_k) ? lo_slot_map[expert_id] : -1;
     const device T* xr = act + (size_t)slot_idx * (size_t)K;
     uint32_t n_groups = K >> 6;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -653,6 +838,64 @@ _ZMOE_PER_SLOT_W2_4CH_2PLUS2_SOURCE = r"""
             a2 = fma(ZMOE_D4(p2), (float)s2[g], fma(xs, (float)b2[g], a2));
             a3 = fma(ZMOE_D4(p3), (float)s3[g], fma(xs, (float)b3[g], a3));
             #undef ZMOE_D4
+        }
+    } else if (lo_slot >= 0) {
+        uint32_t kw2 = K >> 4;
+        size_t be = (size_t)local_e * (size_t)N + (size_t)n0;
+        size_t be_lo = (size_t)lo_slot * (size_t)N + (size_t)n0;
+        const device uint32_t* w0 = cold_w2 + be * (size_t)kw2;
+        const device uint32_t* w1 = has1 ? (w0 + kw2) : w0;
+        const device uint32_t* w2 = has2 ? (w0 + 2u * kw2) : w0;
+        const device uint32_t* w3 = has3 ? (w0 + 3u * kw2) : w0;
+        const device uint32_t* wl0 = cold_lo_w2 + be_lo * (size_t)kw2;
+        const device uint32_t* wl1 = has1 ? (wl0 + kw2) : wl0;
+        const device uint32_t* wl2 = has2 ? (wl0 + 2u * kw2) : wl0;
+        const device uint32_t* wl3 = has3 ? (wl0 + 3u * kw2) : wl0;
+        const device S* s0 = cold_s2 + be * (size_t)n_groups;
+        const device S* b0 = cold_z2 + be * (size_t)n_groups;
+        const device S* s1 = has1 ? (s0 + n_groups) : s0;
+        const device S* b1 = has1 ? (b0 + n_groups) : b0;
+        const device S* s2 = has2 ? (s0 + 2u * n_groups) : s0;
+        const device S* b2 = has2 ? (b0 + 2u * n_groups) : b0;
+        const device S* s3 = has3 ? (s0 + 3u * n_groups) : s0;
+        const device S* b3 = has3 ? (b0 + 3u * n_groups) : b0;
+
+        for (uint32_t w_i = lane; w_i < kw2; w_i += 32u) {
+            uint32_t ph0 = w0[w_i], ph1 = w1[w_i], ph2 = w2[w_i], ph3 = w3[w_i];
+            uint32_t pl0 = wl0[w_i], pl1 = wl1[w_i], pl2 = wl2[w_i], pl3 = wl3[w_i];
+            uint32_t g = w_i >> 2, k0 = w_i << 4;
+            vec<T, 4> v0 = *(const device vec<T, 4>*)(xr + k0);
+            vec<T, 4> v1 = *(const device vec<T, 4>*)(xr + k0 + 4u);
+            vec<T, 4> v2 = *(const device vec<T, 4>*)(xr + k0 + 8u);
+            vec<T, 4> v3 = *(const device vec<T, 4>*)(xr + k0 + 12u);
+            float xs_a = ((float)v0.x + (float)v0.y) + ((float)v0.z + (float)v0.w) +
+                         ((float)v1.x + (float)v1.y) + ((float)v1.z + (float)v1.w);
+            float xs_b = ((float)v2.x + (float)v2.y) + ((float)v2.z + (float)v2.w) +
+                         ((float)v3.x + (float)v3.y) + ((float)v3.z + (float)v3.w);
+            #define ZMOE_PS22_Q(PH, PL, SH) ((float)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+            #define ZMOE_PS22_8(PH, PL, BSH, VA, VB) \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 0u), (float)(VA).x, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 2u), (float)(VA).y, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 4u), (float)(VA).z, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 6u), (float)(VA).w, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 8u), (float)(VB).x, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 10u), (float)(VB).y, \
+                fma(ZMOE_PS22_Q(PH, PL, (BSH) + 12u), (float)(VB).z, \
+                    ZMOE_PS22_Q(PH, PL, (BSH) + 14u) * (float)(VB).w)))))))
+            float sf0 = (float)s0[g], bf0 = (float)b0[g];
+            float sf1 = (float)s1[g], bf1 = (float)b1[g];
+            float sf2 = (float)s2[g], bf2 = (float)b2[g];
+            float sf3 = (float)s3[g], bf3 = (float)b3[g];
+            a0 = fma(ZMOE_PS22_8(ph0, pl0, 0u, v0, v1), sf0, fma(xs_a, bf0, a0));
+            a1 = fma(ZMOE_PS22_8(ph1, pl1, 0u, v0, v1), sf1, fma(xs_a, bf1, a1));
+            a2 = fma(ZMOE_PS22_8(ph2, pl2, 0u, v0, v1), sf2, fma(xs_a, bf2, a2));
+            a3 = fma(ZMOE_PS22_8(ph3, pl3, 0u, v0, v1), sf3, fma(xs_a, bf3, a3));
+            a0 = fma(ZMOE_PS22_8(ph0, pl0, 16u, v2, v3), sf0, fma(xs_b, bf0, a0));
+            a1 = fma(ZMOE_PS22_8(ph1, pl1, 16u, v2, v3), sf1, fma(xs_b, bf1, a1));
+            a2 = fma(ZMOE_PS22_8(ph2, pl2, 16u, v2, v3), sf2, fma(xs_b, bf2, a2));
+            a3 = fma(ZMOE_PS22_8(ph3, pl3, 16u, v2, v3), sf3, fma(xs_b, bf3, a3));
+            #undef ZMOE_PS22_8
+            #undef ZMOE_PS22_Q
         }
     } else {
         uint32_t kw2 = K >> 4;
@@ -812,12 +1055,14 @@ def _get_octa_w13_kernel() -> Any:
                 "unit_cnt",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w13",
                 "hot_s13",
                 "hot_z13",
                 "cold_w13",
                 "cold_s13",
                 "cold_z13",
+                "cold_lo_w13",
                 "params",
             ],
             output_names=["out"],
@@ -841,12 +1086,14 @@ def _get_octa_w2_kernel() -> Any:
                 "inv_slots",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w2",
                 "hot_s2",
                 "hot_z2",
                 "cold_w2",
                 "cold_s2",
                 "cold_z2",
+                "cold_lo_w2",
                 "params",
             ],
             output_names=["slot_out"],
@@ -867,12 +1114,14 @@ def _get_per_slot_w13_kernel() -> Any:
                 "scores",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w13",
                 "hot_s13",
                 "hot_z13",
                 "cold_w13",
                 "cold_s13",
                 "cold_z13",
+                "cold_lo_w13",
                 "params",
             ],
             output_names=["out"],
@@ -893,12 +1142,14 @@ def _get_per_slot_w2_kernel() -> Any:
                 "scores",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w2",
                 "hot_s2",
                 "hot_z2",
                 "cold_w2",
                 "cold_s2",
                 "cold_z2",
+                "cold_lo_w2",
                 "params",
             ],
             output_names=["slot_out"],
@@ -1022,6 +1273,8 @@ _ZMOE_SIMDMAT_W13_2PLUS2_SOURCE = r"""
     uint32_t N2 = inter_dim * 2u;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    uint32_t use_nested_lo = params[3];
+    int32_t lo_slot = (use_nested_lo != 0u) ? lo_slot_map[expert_id] : -1;
     uint32_t n_groups = K >> 6;
 
     threadgroup half tg_x[512];
@@ -1122,6 +1375,66 @@ _ZMOE_SIMDMAT_W13_2PLUS2_SOURCE = r"""
                     tot_g1 = fma(tg_acc_g[simd_id][cell1], (float)hot_s13[sr1], fma(xs1, (float)hot_z13[sr1], tot_g1));
                     tot_u1 = fma(tg_acc_u[simd_id][cell1], (float)hot_s13[ur1], fma(xs1, (float)hot_z13[ur1], tot_u1));
                 }
+            } else if (lo_slot >= 0) {
+                size_t r_use = (size_t)(valid_row ? n_row : n0);
+                size_t be_lo = (size_t)lo_slot * (size_t)N2;
+                const device uint32_t* wg_ptr = cold_w13 + (be + r_use) * (size_t)kw2 + (g << 2);
+                const device uint32_t* wu_ptr = cold_w13 + (be + r_use + inter_dim) * (size_t)kw2 + (g << 2);
+                const device uint32_t* wgl_ptr = cold_lo_w13 + (be_lo + r_use) * (size_t)kw2 + (g << 2);
+                const device uint32_t* wul_ptr = cold_lo_w13 + (be_lo + r_use + inter_dim) * (size_t)kw2 + (g << 2);
+                #define ZMOE_SM_Q4(PH, PL, SH) ((half)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+                for (uint32_t w_sub = 0u; w_sub < 4u; ++w_sub) {
+                    uint32_t pg = valid_row ? wg_ptr[w_sub] : 0u;
+                    uint32_t pu = valid_row ? wu_ptr[w_sub] : 0u;
+                    uint32_t pgl = valid_row ? wgl_ptr[w_sub] : 0u;
+                    uint32_t pul = valid_row ? wul_ptr[w_sub] : 0u;
+                    uint32_t sh_lo = w_pair << 1;
+                    tg_wg[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM_Q4(pg, pgl, sh_lo);
+                    tg_wg[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM_Q4(pg, pgl, sh_lo + 2u);
+                    tg_wu[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM_Q4(pu, pul, sh_lo);
+                    tg_wu[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM_Q4(pu, pul, sh_lo + 2u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(mat_x, tg_x + ((w_sub * 2u) << 6), 8);
+                    simdgroup_load(mat_wg, &tg_wg[simd_id][0], 8);
+                    simdgroup_load(mat_wu, &tg_wu[simd_id][0], 8);
+                    simdgroup_multiply_accumulate(dg, mat_wg, mat_x, dg);
+                    simdgroup_multiply_accumulate(du, mat_wu, mat_x, du);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                    uint32_t sh_hi = 16u + sh_lo;
+                    tg_wg[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM_Q4(pg, pgl, sh_hi);
+                    tg_wg[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM_Q4(pg, pgl, sh_hi + 2u);
+                    tg_wu[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM_Q4(pu, pul, sh_hi);
+                    tg_wu[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM_Q4(pu, pul, sh_hi + 2u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(mat_x, tg_x + ((w_sub * 2u + 1u) << 6), 8);
+                    simdgroup_load(mat_wg, &tg_wg[simd_id][0], 8);
+                    simdgroup_load(mat_wu, &tg_wu[simd_id][0], 8);
+                    simdgroup_multiply_accumulate(dg, mat_wg, mat_x, dg);
+                    simdgroup_multiply_accumulate(du, mat_wu, mat_x, du);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                #undef ZMOE_SM_Q4
+                simdgroup_store(dg, &tg_acc_g[simd_id][0], 8);
+                simdgroup_store(du, &tg_acc_u[simd_id][0], 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                if ((n0 + r0) < inter_dim) {
+                    size_t sr0 = (be + (size_t)(n0 + r0)) * (size_t)n_groups + g;
+                    size_t ur0 = (be + (size_t)(n0 + r0 + inter_dim)) * (size_t)n_groups + g;
+                    float xs0 = tg_xsum[c0];
+                    float ag0 = tg_acc_g[simd_id][cell0], au0 = tg_acc_u[simd_id][cell0];
+                    tot_g0 = fma(ag0, (float)cold_s13[sr0], fma(xs0, (float)cold_z13[sr0], tot_g0));
+                    tot_u0 = fma(au0, (float)cold_s13[ur0], fma(xs0, (float)cold_z13[ur0], tot_u0));
+                }
+                if ((n0 + r1) < inter_dim) {
+                    size_t sr1 = (be + (size_t)(n0 + r1)) * (size_t)n_groups + g;
+                    size_t ur1 = (be + (size_t)(n0 + r1 + inter_dim)) * (size_t)n_groups + g;
+                    float xs1 = tg_xsum[c1];
+                    float ag1 = tg_acc_g[simd_id][cell1], au1 = tg_acc_u[simd_id][cell1];
+                    tot_g1 = fma(ag1, (float)cold_s13[sr1], fma(xs1, (float)cold_z13[sr1], tot_g1));
+                    tot_u1 = fma(au1, (float)cold_s13[ur1], fma(xs1, (float)cold_z13[ur1], tot_u1));
+                }
             } else {
                 size_t r_use = (size_t)(valid_row ? n_row : n0);
                 const device uint32_t* wg_ptr = cold_w13 + (be + r_use) * (size_t)kw2 + (g << 2);
@@ -1219,6 +1532,8 @@ _ZMOE_SIMDMAT_W2_2PLUS2_SOURCE = r"""
     uint32_t expert_id = (uint32_t)raw_eid;
     uint32_t is_hot = is_hot_lut[expert_id];
     uint32_t local_e = slot_lut[expert_id];
+    uint32_t use_nested_lo = params[2];
+    int32_t lo_slot = (use_nested_lo != 0u) ? lo_slot_map[expert_id] : -1;
     uint32_t n_groups = K >> 6;
 
     threadgroup half tg_a[512];
@@ -1301,6 +1616,47 @@ _ZMOE_SIMDMAT_W2_2PLUS2_SOURCE = r"""
                     size_t sr1 = (be + (size_t)(n0 + r1)) * (size_t)n_groups + g;
                     tot1 = fma(tg_acc[simd_id][cell1], (float)hot_s2[sr1], fma(tg_asum[c1], (float)hot_z2[sr1], tot1));
                 }
+            } else if (lo_slot >= 0) {
+                size_t r_use = (size_t)(valid_row ? n_row : n0);
+                size_t be_lo = (size_t)lo_slot * (size_t)N;
+                const device uint32_t* w_ptr = cold_w2 + (be + r_use) * (size_t)kw2 + (g << 2);
+                const device uint32_t* wl_ptr = cold_lo_w2 + (be_lo + r_use) * (size_t)kw2 + (g << 2);
+                #define ZMOE_SM2_Q4(PH, PL, SH) ((half)(((((PH) >> (SH)) & 3u) << 2) | (((PL) >> (SH)) & 3u)))
+                for (uint32_t w_sub = 0u; w_sub < 4u; ++w_sub) {
+                    uint32_t pw = valid_row ? w_ptr[w_sub] : 0u;
+                    uint32_t pwl = valid_row ? wl_ptr[w_sub] : 0u;
+                    uint32_t sh_lo = w_pair << 1;
+                    tg_w[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM2_Q4(pw, pwl, sh_lo);
+                    tg_w[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM2_Q4(pw, pwl, sh_lo + 2u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(mat_a, tg_a + ((w_sub * 2u) << 6), 8);
+                    simdgroup_load(mat_w, &tg_w[simd_id][0], 8);
+                    simdgroup_multiply_accumulate(dm, mat_w, mat_a, dm);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                    uint32_t sh_hi = 16u + sh_lo;
+                    tg_w[simd_id][w_row * 8u + w_pair + 0u] = ZMOE_SM2_Q4(pw, pwl, sh_hi);
+                    tg_w[simd_id][w_row * 8u + w_pair + 1u] = ZMOE_SM2_Q4(pw, pwl, sh_hi + 2u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(mat_a, tg_a + ((w_sub * 2u + 1u) << 6), 8);
+                    simdgroup_load(mat_w, &tg_w[simd_id][0], 8);
+                    simdgroup_multiply_accumulate(dm, mat_w, mat_a, dm);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                #undef ZMOE_SM2_Q4
+                simdgroup_store(dm, &tg_acc[simd_id][0], 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                if ((n0 + r0) < N) {
+                    size_t sr0 = (be + (size_t)(n0 + r0)) * (size_t)n_groups + g;
+                    float xs0 = tg_asum[c0];
+                    tot0 = fma(tg_acc[simd_id][cell0], (float)cold_s2[sr0], fma(xs0, (float)cold_z2[sr0], tot0));
+                }
+                if ((n0 + r1) < N) {
+                    size_t sr1 = (be + (size_t)(n0 + r1)) * (size_t)n_groups + g;
+                    float xs1 = tg_asum[c1];
+                    tot1 = fma(tg_acc[simd_id][cell1], (float)cold_s2[sr1], fma(xs1, (float)cold_z2[sr1], tot1));
+                }
             } else {
                 size_t r_use = (size_t)(valid_row ? n_row : n0);
                 const device uint32_t* w_ptr = cold_w2 + (be + r_use) * (size_t)kw2 + (g << 2);
@@ -1380,12 +1736,14 @@ def _get_simdmat_w13_kernel() -> Any:
                 "unit_cnt",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w13",
                 "hot_s13",
                 "hot_z13",
                 "cold_w13",
                 "cold_s13",
                 "cold_z13",
+                "cold_lo_w13",
                 "params",
             ],
             output_names=["out"],
@@ -1410,12 +1768,14 @@ def _get_simdmat_w2_kernel() -> Any:
                 "inv_slots",
                 "is_hot_lut",
                 "slot_lut",
+                "lo_slot_map",
                 "hot_w2",
                 "hot_s2",
                 "hot_z2",
                 "cold_w2",
                 "cold_s2",
                 "cold_z2",
+                "cold_lo_w2",
                 "params",
             ],
             output_names=["slot_out"],
@@ -1424,6 +1784,86 @@ def _get_simdmat_w2_kernel() -> Any:
         )
         _KERNEL_CACHE["simdmat_w2"] = k
     return k
+
+
+_ZMOE_W2_SLOT_SUM_EPILOGUE_SOURCE = r"""
+    uint32_t m = threadgroup_position_in_grid.y;
+    uint32_t n = thread_position_in_grid.x;
+    uint32_t top_k = params[0];
+    uint32_t N = params[1];
+    uint32_t has_shared = params[2];
+    uint32_t has_gate = params[3];
+    uint32_t has_residual = params[4];
+    if (n >= N) return;
+
+    float acc = 0.0f;
+    size_t row_base = (size_t)m * (size_t)top_k * (size_t)N + (size_t)n;
+    for (uint32_t s = 0u; s < top_k; ++s) {
+        acc += (float)slot_out[row_base + (size_t)s * (size_t)N];
+    }
+    if (has_shared != 0u) {
+        float g_scale = (has_gate != 0u) ? (1.0f / (1.0f + exp(-(float)shared_gate_logit[m]))) : 1.0f;
+        acc = fma((float)shared_out[(size_t)m * (size_t)N + (size_t)n], g_scale, acc);
+    }
+    if (has_residual != 0u) {
+        acc += (float)residual[(size_t)m * (size_t)N + (size_t)n];
+    }
+    out[(size_t)m * (size_t)N + (size_t)n] = (T)acc;
+"""
+
+
+def _get_w2_slot_sum_epilogue_kernel() -> Any:
+    k = _KERNEL_CACHE.get("w2_slot_sum_epilogue")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_w2_slot_sum_epilogue",
+            input_names=["slot_out", "shared_out", "shared_gate_logit", "residual", "params"],
+            output_names=["out"],
+            source=_ZMOE_W2_SLOT_SUM_EPILOGUE_SOURCE,
+        )
+        _KERNEL_CACHE["w2_slot_sum_epilogue"] = k
+    return k
+
+
+def metal_w2_slot_sum_epilogue(
+    slot_out: Any,
+    num_tok: int,
+    top_k: int,
+    k_dim: int,
+    *,
+    dtype: Any,
+    shared_out: Any | None = None,
+    shared_gate_logit: Any | None = None,
+    residual: Any | None = None,
+) -> Any:
+    """Fused Metal `slot_sum + sigmoid-gated shared_expert_add + residual_add` epilogue (`0` extra dispatches)."""
+    has_shared = 1 if shared_out is not None else 0
+    has_gate = 1 if (shared_out is not None and shared_gate_logit is not None) else 0
+    has_res = 1 if residual is not None else 0
+    sh_arg = (
+        shared_out.reshape(num_tok, k_dim).astype(dtype) if shared_out is not None else _get_cached_dummy((1, 1), dtype)
+    )
+    g_arg = (
+        shared_gate_logit.reshape(num_tok).astype(dtype)
+        if (has_gate != 0 and shared_gate_logit is not None)
+        else _get_cached_dummy((1,), dtype)
+    )
+    res_arg = (
+        residual.reshape(num_tok, k_dim).astype(dtype)
+        if residual is not None
+        else _get_cached_dummy((1, 1), dtype)
+    )
+    p_ep = _get_params(top_k, k_dim, has_shared, has_gate, has_res)
+    n_tg = (k_dim + 127) // 128
+    (out_2d,) = _get_w2_slot_sum_epilogue_kernel()(
+        inputs=[slot_out, sh_arg, g_arg, res_arg, p_ep],
+        template=[("T", dtype)],
+        grid=(n_tg * 128, num_tok, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(num_tok, k_dim)],
+        output_dtypes=[dtype],
+    )
+    return out_2d
 
 
 def metal_gdn_recurrent_scan(
@@ -1711,117 +2151,9 @@ class Metal2Plus2LayerBank:
     has_nested_lo: bool = False
     skip_lo_plane: bool = False
     top_lo_k: int | None = None
-    cold_lo_w13: Any = None  # uint32 [N_cold, 2*N, K // 16]
-    cold_lo_w2: Any = None  # uint32 [N_cold, K, N // 16]
-
-
-def _dilate_2bit_u16_mlx(x: Any) -> Any:
-    v = x & mx.array(0x0000FFFF, dtype=mx.uint32)
-    v = (v | (v << 8)) & mx.array(0x00FF00FF, dtype=mx.uint32)
-    v = (v | (v << 4)) & mx.array(0x0F0F0F0F, dtype=mx.uint32)
-    return (v | (v << 2)) & mx.array(0x33333333, dtype=mx.uint32)
-
-
-def _merge_hi_lo_mlx(hi_w: Any, lo_w: Any) -> Any:
-    """Fuse `hi_w` + `lo_w` (`uint32 [..., C // 16]`) into exact 4-bit `uint32 [..., C // 8]` on Apple Metal."""
-    w0 = (_dilate_2bit_u16_mlx(hi_w) << 2) | _dilate_2bit_u16_mlx(lo_w)
-    w1 = (_dilate_2bit_u16_mlx(hi_w >> 16) << 2) | _dilate_2bit_u16_mlx(lo_w >> 16)
-    return mx.stack([w0, w1], axis=-1).reshape(*hi_w.shape[:-1], hi_w.shape[-1] * 2)
-
-
-def _materialize_nested_active_metal_bank(
-    bank: Metal2Plus2LayerBank,
-    expert_ids: Any,
-    scores: Any | None = None,
-) -> tuple[Metal2Plus2LayerBank, Any]:
-    """On-the-fly fuse deduplicated active (or PagedMoE top-`J`) cold experts' `Hi + Lo` planes into exact 4-bit."""
-    top_k = int(expert_ids.shape[-1])
-    raw_top_lo = getattr(bank, "top_lo_k", None)
-    eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
-    if eff_top_lo <= 0:
-        return bank, expert_ids
-
-    if scores is not None and eff_top_lo < top_k:
-        mx.eval(expert_ids, scores)
-        sc_2d = np.asarray(scores, dtype=np.float32).reshape(-1, top_k)
-    else:
-        mx.eval(expert_ids)
-        sc_2d = None
-
-    e_np = np.asarray(expert_ids, dtype=np.int32)
-    orig_shape = e_np.shape
-    e_2d = e_np.reshape(-1, top_k).copy()
-    is_hot_np = np.asarray(bank.is_hot_lut, dtype=np.uint32)
-    slot_np = np.asarray(bank.slot_lut, dtype=np.uint32)
-    num_e = len(is_hot_np)
-
-    if sc_2d is not None and eff_top_lo < top_k:
-        promote_mask = np.zeros_like(e_2d, dtype=bool)
-        for row_i in range(e_2d.shape[0]):
-            top_cols = np.argsort(-sc_2d[row_i], kind="stable")[:eff_top_lo]
-            promote_mask[row_i, top_cols] = True
-        cand = e_2d[promote_mask]
-    else:
-        promote_mask = None
-        cand = e_2d.reshape(-1)
-
-    uniq = np.unique(cand)
-    uniq = uniq[(uniq >= 0) & (uniq < num_e)]
-    cold_e = uniq[is_hot_np[uniq] == 0]
-    if cold_e.size == 0:
-        return bank, expert_ids
-    cold_slots = slot_np[cold_e].astype(np.int32)
-    cold_seen = {int(e): i for i, e in enumerate(cold_e.tolist())}
-
-    n_hot = int(bank.hot_w13.shape[0])
-    c_idx = mx.array(cold_slots, dtype=mx.int32)
-    merged_w13 = _merge_hi_lo_mlx(bank.cold_w13[c_idx], bank.cold_lo_w13[c_idx])
-    merged_w2 = _merge_hi_lo_mlx(bank.cold_w2[c_idx], bank.cold_lo_w2[c_idx])
-    hot_w13 = mx.concatenate([bank.hot_w13, merged_w13], axis=0)
-    hot_s13 = mx.concatenate([bank.hot_s13, bank.cold_s13[c_idx]], axis=0)
-    hot_z13 = mx.concatenate([bank.hot_z13, bank.cold_z13[c_idx]], axis=0)
-    hot_w2 = mx.concatenate([bank.hot_w2, merged_w2], axis=0)
-    hot_s2 = mx.concatenate([bank.hot_s2, bank.cold_s2[c_idx]], axis=0)
-    hot_z2 = mx.concatenate([bank.hot_z2, bank.cold_z2[c_idx]], axis=0)
-
-    if promote_mask is not None:
-        # Append virtual hot IDs `num_e + rel_idx` so top-J slots get exact 4-bit while tail slots keep Hi-2.5b!
-        n_prom = len(cold_e)
-        new_is_hot = np.concatenate([is_hot_np, np.ones((n_prom,), dtype=np.uint32)], axis=0)
-        new_slot = np.concatenate([slot_np, np.arange(n_hot, n_hot + n_prom, dtype=np.uint32)], axis=0)
-        for row_i in range(e_2d.shape[0]):
-            for col_i in range(top_k):
-                if promote_mask[row_i, col_i]:
-                    ev = int(e_2d[row_i, col_i])
-                    rel = cold_seen.get(ev)
-                    if rel is not None:
-                        e_2d[row_i, col_i] = num_e + rel
-    else:
-        new_is_hot = is_hot_np.copy()
-        new_slot = slot_np.copy()
-        for e, rel_idx in cold_seen.items():
-            new_is_hot[e] = 1
-            new_slot[e] = n_hot + rel_idx
-
-    tmp_bank = Metal2Plus2LayerBank(
-        is_hot_lut=mx.array(new_is_hot),
-        slot_lut=mx.array(new_slot),
-        hot_w13=hot_w13,
-        hot_s13=hot_s13,
-        hot_z13=hot_z13,
-        hot_w2=hot_w2,
-        hot_s2=hot_s2,
-        hot_z2=hot_z2,
-        cold_w13=bank.cold_w13,
-        cold_s13=bank.cold_s13,
-        cold_z13=bank.cold_z13,
-        cold_w2=bank.cold_w2,
-        cold_s2=bank.cold_s2,
-        cold_z2=bank.cold_z2,
-        hidden_dim=bank.hidden_dim,
-        inter_dim=bank.inter_dim,
-    )
-    return tmp_bank, mx.array(e_2d.reshape(orig_shape))
+    cold_lo_w13: Any = None  # uint32 [N_lo, 2*N, K // 16]
+    cold_lo_w2: Any = None  # uint32 [N_lo, K, N // 16]
+    lo_slot_map: Any = None  # int32 [E] (-1 -> Hi-only +1.5*s, >=0 -> index into cold_lo_w13/cold_lo_w2)
 
 
 _METAL_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
@@ -1844,13 +2176,13 @@ def metal_moe_2plus2_forward(
     *,
     force_per_slot: bool | None = None,
     use_simdgroup_matrix: bool | None = None,
+    shared_out: Any | None = None,
+    shared_gate_logit: Any | None = None,
+    residual: Any | None = None,
 ) -> Any:
-    """Execute zero-atomic Progressive `2+2` MoE FFN with unique-expert W13+W2 coalescing on Apple Metal."""
+    """Execute zero-atomic Progressive `2+2` MoE FFN with in-kernel `(q_hi << 2) | q_lo` merge on Apple Metal."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2plus2_forward")
-
-    if bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None:
-        bank, expert_ids = _materialize_nested_active_metal_bank(bank, expert_ids, scores=scores)
 
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim
@@ -1860,8 +2192,40 @@ def metal_moe_2plus2_forward(
     x_2d = x.reshape(-1, k_dim)
     num_tok = int(x_2d.shape[0])
     num_slots = num_tok * top_k
-    e_flat = expert_ids.reshape(-1).astype(mx.int32)
-    sc_flat = scores.reshape(-1).astype(x.dtype)
+
+    use_nested_lo = bool(
+        bank.has_nested_lo and (not bank.skip_lo_plane) and bank.cold_lo_w13 is not None and bank.cold_lo_w2 is not None
+    )
+    raw_top_lo = getattr(bank, "top_lo_k", None)
+    eff_top_lo = top_k if raw_top_lo is None else max(0, min(top_k, int(raw_top_lo)))
+    if use_nested_lo and eff_top_lo <= 0:
+        use_nested_lo = False
+
+    if use_nested_lo and eff_top_lo < top_k:
+        e_2d = expert_ids.reshape(num_tok, top_k)
+        s_2d = scores.reshape(num_tok, top_k)
+        ord_idx = mx.argsort(-s_2d.astype(mx.float32), axis=-1)
+        e_flat = mx.take_along_axis(e_2d, ord_idx, axis=-1).reshape(-1).astype(mx.int32)
+        sc_flat = mx.take_along_axis(s_2d, ord_idx, axis=-1).reshape(-1).astype(x.dtype)
+        force_per_slot = True
+    else:
+        e_flat = expert_ids.reshape(-1).astype(mx.int32)
+        sc_flat = scores.reshape(-1).astype(x.dtype)
+
+    if use_nested_lo:
+        lo_slot_map_arg = (
+            bank.lo_slot_map
+            if bank.lo_slot_map is not None
+            else mx.where(bank.is_hot_lut == 0, bank.slot_lut.astype(mx.int32), -1)
+        )
+        cold_lo_w13_arg = bank.cold_lo_w13
+        cold_lo_w2_arg = bank.cold_lo_w2
+        use_lo_flag = 1
+    else:
+        lo_slot_map_arg = _get_cached_dummy((1,), mx.int32)
+        cold_lo_w13_arg = bank.cold_w13
+        cold_lo_w2_arg = bank.cold_w2
+        use_lo_flag = 0
 
     eff_per_slot = _METAL_BUCKET_PER_SLOT.get(num_tok, False) if force_per_slot is None else bool(force_per_slot)
     if use_simdgroup_matrix is not None:
@@ -1880,13 +2244,21 @@ def metal_moe_2plus2_forward(
     if eff_simdmat:
         if num_slots > 1024:
             chunk_tok = max(4, 1024 // max(1, top_k))
+            e_mat = expert_ids.reshape(num_tok, top_k)
+            s_mat = scores.reshape(num_tok, top_k)
+            sh_mat = shared_out.reshape(num_tok, k_dim) if shared_out is not None else None
+            g_mat = shared_gate_logit.reshape(num_tok, -1) if shared_gate_logit is not None else None
+            r_mat = residual.reshape(num_tok, k_dim) if residual is not None else None
             parts = [
                 metal_moe_2plus2_forward(
                     x_2d[s : s + chunk_tok],
-                    expert_ids.reshape(num_tok, top_k)[s : s + chunk_tok],
-                    scores.reshape(num_tok, top_k)[s : s + chunk_tok],
+                    e_mat[s : s + chunk_tok],
+                    s_mat[s : s + chunk_tok],
                     bank,
                     use_simdgroup_matrix=True,
+                    shared_out=sh_mat[s : s + chunk_tok] if sh_mat is not None else None,
+                    shared_gate_logit=g_mat[s : s + chunk_tok] if g_mat is not None else None,
+                    residual=r_mat[s : s + chunk_tok] if r_mat is not None else None,
                 )
                 for s in range(0, num_tok, chunk_tok)
             ]
@@ -1902,7 +2274,7 @@ def metal_moe_2plus2_forward(
             output_dtypes=[mx.int32, mx.uint16, mx.uint16, mx.uint16],
         )
         n_tg_w13_sm = (inter_dim + 31) // 32
-        p_w13_sm = _get_params(inter_dim, k_dim, top_k)
+        p_w13_sm = _get_params(inter_dim, k_dim, top_k, use_lo_flag)
         (act_sm,) = _get_simdmat_w13_kernel()(
             inputs=[
                 x_2d,
@@ -1911,12 +2283,14 @@ def metal_moe_2plus2_forward(
                 u_cnt8,
                 bank.is_hot_lut,
                 bank.slot_lut,
+                lo_slot_map_arg,
                 bank.hot_w13,
                 bank.hot_s13,
                 bank.hot_z13,
                 bank.cold_w13,
                 bank.cold_s13,
                 bank.cold_z13,
+                cold_lo_w13_arg,
                 p_w13_sm,
             ],
             template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
@@ -1926,7 +2300,7 @@ def metal_moe_2plus2_forward(
             output_dtypes=[x.dtype],
         )
         n_tg_w2_sm = (k_dim + 31) // 32
-        p_w2_sm = _get_params(k_dim, inter_dim)
+        p_w2_sm = _get_params(k_dim, inter_dim, use_lo_flag)
         (slot_out_sm,) = _get_simdmat_w2_kernel()(
             inputs=[
                 act_sm,
@@ -1937,12 +2311,14 @@ def metal_moe_2plus2_forward(
                 inv_s8,
                 bank.is_hot_lut,
                 bank.slot_lut,
+                lo_slot_map_arg,
                 bank.hot_w2,
                 bank.hot_s2,
                 bank.hot_z2,
                 bank.cold_w2,
                 bank.cold_s2,
                 bank.cold_z2,
+                cold_lo_w2_arg,
                 p_w2_sm,
             ],
             template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
@@ -1951,7 +2327,16 @@ def metal_moe_2plus2_forward(
             output_shapes=[(num_slots, k_dim)],
             output_dtypes=[x.dtype],
         )
-        out_sm = mx.sum(slot_out_sm.reshape(num_tok, top_k, k_dim), axis=1)
+        out_sm = metal_w2_slot_sum_epilogue(
+            slot_out_sm,
+            num_tok,
+            top_k,
+            k_dim,
+            dtype=x.dtype,
+            shared_out=shared_out,
+            shared_gate_logit=shared_gate_logit,
+            residual=residual,
+        )
         return out_sm.reshape(*orig_prefix, k_dim)
 
     use_octa = (not eff_per_slot) and (num_tok >= 2) and (num_slots <= 256)
@@ -1967,7 +2352,7 @@ def metal_moe_2plus2_forward(
         )
 
         n_tg_w13 = (inter_dim + 7) // 8
-        p_w13 = _get_params(inter_dim, k_dim, top_k)
+        p_w13 = _get_params(inter_dim, k_dim, top_k, use_lo_flag)
         (act_flat,) = _get_octa_w13_kernel()(
             inputs=[
                 x_2d,
@@ -1976,12 +2361,14 @@ def metal_moe_2plus2_forward(
                 unit_cnt,
                 bank.is_hot_lut,
                 bank.slot_lut,
+                lo_slot_map_arg,
                 bank.hot_w13,
                 bank.hot_s13,
                 bank.hot_z13,
                 bank.cold_w13,
                 bank.cold_s13,
                 bank.cold_z13,
+                cold_lo_w13_arg,
                 p_w13,
             ],
             template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
@@ -1992,7 +2379,7 @@ def metal_moe_2plus2_forward(
         )
 
         n_tg_w2 = (k_dim + 15) // 16
-        p_w2 = _get_params(k_dim, inter_dim)
+        p_w2 = _get_params(k_dim, inter_dim, use_lo_flag)
         (slot_out,) = _get_octa_w2_kernel()(
             inputs=[
                 act_flat,
@@ -2003,12 +2390,14 @@ def metal_moe_2plus2_forward(
                 inv_slots,
                 bank.is_hot_lut,
                 bank.slot_lut,
+                lo_slot_map_arg,
                 bank.hot_w2,
                 bank.hot_s2,
                 bank.hot_z2,
                 bank.cold_w2,
                 bank.cold_s2,
                 bank.cold_z2,
+                cold_lo_w2_arg,
                 p_w2,
             ],
             template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
@@ -2017,11 +2406,20 @@ def metal_moe_2plus2_forward(
             output_shapes=[(num_slots, k_dim)],
             output_dtypes=[x.dtype],
         )
-        out_2d = mx.sum(slot_out.reshape(num_tok, top_k, k_dim), axis=1)
+        out_2d = metal_w2_slot_sum_epilogue(
+            slot_out,
+            num_tok,
+            top_k,
+            k_dim,
+            dtype=x.dtype,
+            shared_out=shared_out,
+            shared_gate_logit=shared_gate_logit,
+            residual=residual,
+        )
         return out_2d.reshape(*orig_prefix, k_dim)
 
     n_tg_w13 = (inter_dim + 3) // 4
-    p_w13 = _get_params(inter_dim, k_dim, top_k)
+    p_w13 = _get_params(inter_dim, k_dim, top_k, use_lo_flag, eff_top_lo)
     (act_flat,) = _get_per_slot_w13_kernel()(
         inputs=[
             x_2d,
@@ -2029,12 +2427,14 @@ def metal_moe_2plus2_forward(
             sc_flat,
             bank.is_hot_lut,
             bank.slot_lut,
+            lo_slot_map_arg,
             bank.hot_w13,
             bank.hot_s13,
             bank.hot_z13,
             bank.cold_w13,
             bank.cold_s13,
             bank.cold_z13,
+            cold_lo_w13_arg,
             p_w13,
         ],
         template=[("T", x.dtype), ("S", bank.hot_s13.dtype)],
@@ -2045,7 +2445,7 @@ def metal_moe_2plus2_forward(
     )
 
     n_tg_w2 = (k_dim + 15) // 16
-    p_w2 = _get_params(k_dim, inter_dim)
+    p_w2 = _get_params(k_dim, inter_dim, top_k, use_lo_flag, eff_top_lo)
     (slot_out,) = _get_per_slot_w2_kernel()(
         inputs=[
             act_flat,
@@ -2053,12 +2453,14 @@ def metal_moe_2plus2_forward(
             sc_flat,
             bank.is_hot_lut,
             bank.slot_lut,
+            lo_slot_map_arg,
             bank.hot_w2,
             bank.hot_s2,
             bank.hot_z2,
             bank.cold_w2,
             bank.cold_s2,
             bank.cold_z2,
+            cold_lo_w2_arg,
             p_w2,
         ],
         template=[("T", x.dtype), ("S", bank.hot_s2.dtype)],
@@ -2067,7 +2469,16 @@ def metal_moe_2plus2_forward(
         output_shapes=[(num_slots, k_dim)],
         output_dtypes=[x.dtype],
     )
-    out_2d = mx.sum(slot_out.reshape(num_tok, top_k, k_dim), axis=1)
+    out_2d = metal_w2_slot_sum_epilogue(
+        slot_out,
+        num_tok,
+        top_k,
+        k_dim,
+        dtype=x.dtype,
+        shared_out=shared_out,
+        shared_gate_logit=shared_gate_logit,
+        residual=residual,
+    )
     return out_2d.reshape(*orig_prefix, k_dim)
 
 
@@ -2079,7 +2490,6 @@ def _get_cached_dummy(shape: tuple[int, ...], dtype: Any) -> Any:
     arr = _DUMMY_TENSOR_CACHE.get(key)
     if arr is None:
         arr = mx.zeros(shape, dtype=dtype)
-        mx.eval(arr)
         _DUMMY_TENSOR_CACHE[key] = arr
     return arr
 

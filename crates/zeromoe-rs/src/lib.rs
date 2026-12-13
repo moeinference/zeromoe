@@ -16,7 +16,9 @@ use bitplane_simd::{
     pack_int4_g64_f32, pack_moe_octa_units, repack_mlx_q4_switch_layer,
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
-use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker};
+use nvme_pool::{
+    AlignedArena, ArenaMetadataRing, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker,
+};
 use ple_mmap::PleMmapTable;
 use suffix_automaton::TokenSuffixAutomaton;
 
@@ -521,6 +523,118 @@ impl PyDirectArenaPrefetcher {
     fn max_inflight_pread_bytes(&self) -> usize {
         self.inner.max_inflight_pread_bytes()
     }
+
+    fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    fn submitted_epoch(&self) -> u64 {
+        self.inner.submitted_epoch()
+    }
+
+    fn completed_epoch(&self) -> u64 {
+        self.inner.completed_epoch()
+    }
+
+    fn shared_event_ptr(&self) -> usize {
+        self.inner.shared_event_ptr()
+    }
+
+    fn signaled_value(&self) -> u64 {
+        self.inner.signaled_value()
+    }
+}
+
+#[pyclass]
+pub struct PyArenaMetadataRing {
+    inner: ArenaMetadataRing,
+}
+
+#[pymethods]
+impl PyArenaMetadataRing {
+    #[new]
+    #[pyo3(signature = (num_layers, max_units=4096, ring_frames=2))]
+    fn new(num_layers: usize, max_units: usize, ring_frames: usize) -> Self {
+        Self {
+            inner: ArenaMetadataRing::new(num_layers, max_units, ring_frames),
+        }
+    }
+
+    fn ptr_address(&self) -> usize {
+        self.inner.as_ptr()
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.inner.total_bytes()
+    }
+
+    fn total_u32(&self) -> usize {
+        self.inner.total_u32()
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn row_stride_u32(&self) -> usize {
+        self.inner.row_stride_u32()
+    }
+
+    fn max_units(&self) -> usize {
+        self.inner.max_units()
+    }
+
+    fn advance_frame(&self) -> usize {
+        self.inner.advance_frame()
+    }
+
+    fn pack_layer(
+        &self,
+        layer_idx: usize,
+        encoded_ids_bytes: &[u8],
+        scores_f32_bytes: &[u8],
+    ) -> PyResult<(usize, usize, usize)> {
+        if encoded_ids_bytes.len() % 4 != 0 || scores_f32_bytes.len() != encoded_ids_bytes.len() {
+            return Err(PyValueError::new_err("encoded_ids and scores byte length mismatch"));
+        }
+        let n = encoded_ids_bytes.len() / 4;
+        if n > self.inner.max_units() {
+            return Err(PyValueError::new_err("num_slots exceeds PyArenaMetadataRing max_units"));
+        }
+        if (encoded_ids_bytes.as_ptr() as usize) % 4 == 0 && (scores_f32_bytes.as_ptr() as usize) % 4 == 0 {
+            let ids = unsafe { std::slice::from_raw_parts(encoded_ids_bytes.as_ptr() as *const i32, n) };
+            let scs = unsafe { std::slice::from_raw_parts(scores_f32_bytes.as_ptr() as *const f32, n) };
+            return Ok(self.inner.pack_layer_in_place(layer_idx, ids, scs));
+        }
+        let mut ids_v = vec![0i32; n];
+        let mut sc_v = vec![0.0f32; n];
+        unsafe {
+            std::ptr::copy_nonoverlapping(encoded_ids_bytes.as_ptr(), ids_v.as_mut_ptr() as *mut u8, n * 4);
+            std::ptr::copy_nonoverlapping(scores_f32_bytes.as_ptr(), sc_v.as_mut_ptr() as *mut u8, n * 4);
+        }
+        Ok(self.inner.pack_layer_in_place(layer_idx, &ids_v, &sc_v))
+    }
+
+    fn pack_layer_from_ptrs(
+        &self,
+        layer_idx: usize,
+        ids_ptr: usize,
+        scores_ptr: usize,
+        num_slots: usize,
+    ) -> PyResult<(usize, usize, usize)> {
+        if num_slots == 0 {
+            return Ok((0, 0, self.inner.max_units()));
+        }
+        if ids_ptr == 0 || scores_ptr == 0 || ids_ptr % 4 != 0 || scores_ptr % 4 != 0 {
+            return Err(PyValueError::new_err("ids_ptr and scores_ptr must be non-null and 4-byte aligned"));
+        }
+        if num_slots > self.inner.max_units() {
+            return Err(PyValueError::new_err("num_slots exceeds PyArenaMetadataRing max_units"));
+        }
+        let ids = unsafe { std::slice::from_raw_parts(ids_ptr as *const i32, num_slots) };
+        let scs = unsafe { std::slice::from_raw_parts(scores_ptr as *const f32, num_slots) };
+        Ok(self.inner.pack_layer_in_place(layer_idx, ids, scs))
+    }
 }
 
 #[pyclass]
@@ -661,8 +775,14 @@ impl PyOnlineLfuTracker {
         }
     }
 
-    fn record_layer(&mut self, layer_idx: usize, expert_ids: Vec<i32>) {
-        self.inner.record_layer(layer_idx, &expert_ids);
+    #[pyo3(signature = (layer_idx, expert_ids, is_prefill=false))]
+    fn record_layer(&mut self, layer_idx: usize, expert_ids: Vec<i32>, is_prefill: bool) {
+        self.inner.record_layer_mode(layer_idx, &expert_ids, is_prefill);
+    }
+
+    #[pyo3(signature = (layer_idx, expert_id, is_prefill=false))]
+    fn record_access(&mut self, layer_idx: usize, expert_id: i32, is_prefill: bool) {
+        self.inner.record_access(layer_idx, expert_id, is_prefill);
     }
 
     fn ingest_histogram_and_pair(
@@ -803,6 +923,7 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNvmeSlabReader>()?;
     m.add_class::<PyAsyncSlabPrefetcher>()?;
     m.add_class::<PyDirectArenaPrefetcher>()?;
+    m.add_class::<PyArenaMetadataRing>()?;
     m.add_class::<PySuffixAutomaton>()?;
     m.add_class::<PyPleMmapTable>()?;
     m.add_class::<PyOnlineLfuTracker>()?;
