@@ -298,13 +298,14 @@ def test_cuda_deterministic_greedy_parity_5_of_5(tmp_path: Path) -> None:
         branch_nodes = [0, 2, 4]
         model.import_prefix_state(snap)
         model.begin_speculative(save_base_state=True)
-        lg_tree, _ = model.forward_with_hidden(tree.tokens, tree_plan=tree)
+        lg_tree_raw, _ = model.forward_with_hidden(tree.tokens, tree_plan=tree)
+        lg_tree = lg_tree_raw.clone()
         model.commit_speculative_tree(branch_nodes, tree.num_nodes)
-        lg_after_tree = model.forward([99])
+        lg_after_tree = model.forward([99]).clone()
 
         model.import_prefix_state(snap)
-        lg_seq_branch = [model.forward([tree.tokens[idx]])[0] for idx in branch_nodes]
-        lg_after_seq = model.forward([99])
+        lg_seq_branch = [model.forward([tree.tokens[idx]])[0].clone() for idx in branch_nodes]
+        lg_after_seq = model.forward([99]).clone()
 
         for step_k, node_idx in enumerate(branch_nodes):
             diff = float((lg_tree[node_idx].float() - lg_seq_branch[step_k].float()).abs().max().item())
