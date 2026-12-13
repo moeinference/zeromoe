@@ -1,7 +1,8 @@
-"""Universal ~150-LOC OpenAI `/v1` HTTP Connector built on `http.server.ThreadingHTTPServer`."""
+"""Universal Zero-Dependency OpenAI `/v1` + Anthropic `/v1/messages` HTTP Connector."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import resource
 import sys
@@ -12,8 +13,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 from zeromoe.kernels import HAS_TORCH
-from zeromoe.serve.tokenizer_jinja import MultimodalNotSupportedError, SlabTokenizer, parse_qwen_response
+from zeromoe.serve.tokenizer_jinja import (
+    FORBIDDEN_CONTENT_TYPES,
+    MultimodalNotSupportedError,
+    SlabTokenizer,
+    parse_qwen_response,
+)
 from zeromoe.speculate import CascadedSpecEngine
+from zeromoe.speculate.json_pda_mask import JsonPdaDraftMasker
 
 
 def _current_rss_gb() -> float:
@@ -32,6 +39,17 @@ def _current_vram_gb(backend: str) -> tuple[float, float]:
     alloc = torch.cuda.memory_allocated() / (1024.0**3)
     total = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
     return round(alloc, 2), round(total, 2)
+
+
+def _backend_stream_ctx(engine: Any) -> Any:
+    if getattr(getattr(engine, "model", None), "backend", "") == "mlx":
+        try:
+            import mlx.core as mx
+
+            return mx.stream(mx.default_stream(mx.default_device()))
+        except Exception:
+            return contextlib.nullcontext()
+    return contextlib.nullcontext()
 
 
 def active_runtime_profile(model: Any) -> str:
@@ -85,6 +103,222 @@ def build_engine_status(engine: CascadedSpecEngine, *, server_metrics: dict[str,
     return status
 
 
+def _check_block_not_multimodal(blk: dict[str, Any]) -> None:
+    btype = str(blk.get("type", "")).lower()
+    if btype in FORBIDDEN_CONTENT_TYPES or "image_url" in blk:
+        raise MultimodalNotSupportedError(
+            f"ZeroMoE is strictly text/code-only; unsupported multimodal content block {btype!r}"
+        )
+
+
+def _normalize_anthropic_tools(raw_tools: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return None
+    out: list[dict[str, Any]] = []
+    for t in raw_tools:
+        if not isinstance(t, dict):
+            continue
+        if "function" in t and isinstance(t["function"], dict):
+            out.append(t)
+            continue
+        name = str(t.get("name", "")).strip()
+        if not name:
+            continue
+        schema = t.get("input_schema") or t.get("parameters") or {"type": "object", "properties": {}}
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(t.get("description", "")),
+                    "parameters": schema,
+                },
+            }
+        )
+    return out or None
+
+
+def _extract_tool_result_text(raw_content: Any) -> str:
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                _check_block_not_multimodal(item)
+                if item.get("type") == "text" or "text" in item:
+                    parts.append(str(item.get("text", "")))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+        return "".join(parts)
+    return json.dumps(raw_content, ensure_ascii=False)
+
+
+def render_anthropic_messages_prompt(
+    tok: SlabTokenizer,
+    req: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]] | None]:
+    """Convert an Anthropic `/v1/messages` payload into rendered model prompt + normalized tool schemas."""
+    oai_tools = _normalize_anthropic_tools(req.get("tools"))
+    oai_msgs: list[dict[str, Any]] = []
+
+    raw_sys = req.get("system")
+    sys_parts: list[str] = []
+    if isinstance(raw_sys, str) and raw_sys.strip():
+        sys_parts.append(raw_sys)
+    elif isinstance(raw_sys, list):
+        for blk in raw_sys:
+            if isinstance(blk, str) and blk:
+                sys_parts.append(blk)
+            elif isinstance(blk, dict):
+                _check_block_not_multimodal(blk)
+                if blk.get("type") == "text" or "text" in blk:
+                    txt = str(blk.get("text", ""))
+                    if txt:
+                        sys_parts.append(txt)
+
+    use_fallback_xml = getattr(tok, "_chat_template", None) is None
+    if use_fallback_xml and oai_tools:
+        tools_xml = "\n".join(json.dumps(t, ensure_ascii=False) for t in oai_tools)
+        sys_parts.append(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            f"<tools>\n{tools_xml}\n</tools>\n\n"
+            "For each function call, return a json object with function name and arguments within "
+            "<tool_call></tool_call> XML tags:\n"
+            '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
+        )
+
+    if sys_parts:
+        oai_msgs.append({"role": "system", "content": "\n\n".join(sys_parts)})
+
+    for msg in req.get("messages", []) or ():
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user"))
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            oai_msgs.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            oai_msgs.append({"role": role, "content": str(content or "")})
+            continue
+
+        if role == "assistant":
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tcs: list[dict[str, Any]] = []
+            fallback_tc_xml: list[str] = []
+            for blk in content:
+                if isinstance(blk, str):
+                    text_parts.append(blk)
+                    continue
+                if not isinstance(blk, dict):
+                    continue
+                _check_block_not_multimodal(blk)
+                btype = str(blk.get("type", "")).lower()
+                if btype == "thinking":
+                    think_parts.append(str(blk.get("thinking", "")))
+                elif btype == "tool_use":
+                    tc_id = str(blk.get("id") or f"toolu_{uuid.uuid4().hex[:12]}")
+                    tc_name = str(blk.get("name", ""))
+                    tc_in = blk.get("input", {})
+                    args_obj = tc_in if isinstance(tc_in, dict) else {}
+                    if isinstance(tc_in, str):
+                        try:
+                            parsed_in = json.loads(tc_in)
+                            args_obj = parsed_in if isinstance(parsed_in, dict) else {"value": parsed_in}
+                        except ValueError:
+                            args_obj = {}
+                    args_s = json.dumps(args_obj, ensure_ascii=False)
+                    tcs.append({"id": tc_id, "type": "function", "function": {"name": tc_name, "arguments": args_s}})
+                    if use_fallback_xml:
+                        tc_json = json.dumps({"name": tc_name, "arguments": args_obj}, ensure_ascii=False)
+                        fallback_tc_xml.append(f"<tool_call>\n{tc_json}\n</tool_call>")
+                elif btype == "text" or "text" in blk:
+                    text_parts.append(str(blk.get("text", "")))
+            body_text = "".join(text_parts)
+            if use_fallback_xml and fallback_tc_xml:
+                body_text = (body_text + "\n" + "\n".join(fallback_tc_xml)).strip()
+            a_msg: dict[str, Any] = {"role": "assistant", "content": body_text}
+            if think_parts:
+                a_msg["reasoning_content"] = "\n\n".join(think_parts)
+            if tcs:
+                a_msg["tool_calls"] = tcs
+            oai_msgs.append(a_msg)
+        else:
+            user_texts: list[str] = []
+            emitted_tool = False
+            for blk in content:
+                if isinstance(blk, str):
+                    user_texts.append(blk)
+                    continue
+                if not isinstance(blk, dict):
+                    continue
+                _check_block_not_multimodal(blk)
+                btype = str(blk.get("type", "")).lower()
+                if btype == "tool_result":
+                    tr_txt = _extract_tool_result_text(blk.get("content"))
+                    if blk.get("is_error"):
+                        tr_txt = f"[Tool Error]\n{tr_txt}"
+                    if use_fallback_xml:
+                        oai_msgs.append({"role": "user", "content": f"<tool_response>\n{tr_txt}\n</tool_response>"})
+                    else:
+                        oai_msgs.append(
+                            {"role": "tool", "tool_call_id": str(blk.get("tool_use_id", "")), "content": tr_txt}
+                        )
+                    emitted_tool = True
+                elif btype == "text" or "text" in blk:
+                    user_texts.append(str(blk.get("text", "")))
+            joined_u = "".join(user_texts)
+            if joined_u or not emitted_tool:
+                oai_msgs.append({"role": "user", "content": joined_u})
+
+    thinking_cfg = req.get("thinking")
+    enable_thinking: bool | None = None
+    if isinstance(thinking_cfg, dict):
+        enable_thinking = thinking_cfg.get("type") == "enabled"
+    elif "enable_thinking" in req:
+        enable_thinking = req.get("enable_thinking")
+
+    prompt_s = tok.render_chat_prompt(
+        oai_msgs,
+        tools=oai_tools,
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+    )
+    return prompt_s, oai_tools
+
+
+def _find_earliest_stop(text: str, stop_seqs: list[str]) -> tuple[int, str | None]:
+    best_pos = -1
+    best_seq: str | None = None
+    for seq in stop_seqs:
+        p = text.find(seq)
+        if p != -1 and (best_pos == -1 or p < best_pos or (p == best_pos and len(seq) > len(best_seq or ""))):
+            best_pos = p
+            best_seq = seq
+    return best_pos, best_seq
+
+
+def _safe_emit_end(text: str, sent: int, markers: tuple[str, ...]) -> int:
+    guard = len(text)
+    avail = guard - sent
+    if avail <= 0:
+        return guard
+    for m in markers:
+        max_k = min(len(m) - 1, avail)
+        for k in range(max_k, 0, -1):
+            if m.startswith(text[-k:]):
+                guard = min(guard, len(text) - k)
+                break
+    return guard
+
+
 class OpenAIConnectorServer(HTTPServer):
     """Stdlib `HTTPServer` keeping single-thread GPU/CUDA-Graph stream affinity for `ZeroMoE`."""
 
@@ -94,7 +328,20 @@ class OpenAIConnectorServer(HTTPServer):
         self.lock = threading.Lock()
         self.started_at = time.monotonic()
         self.stats = {"requests_served": 0, "total_tokens_generated": 0, "tps": 0.0, "ttft": 0.0, "tpv": 1.0}
+        self._json_pda_masker: JsonPdaDraftMasker | None = None
         super().__init__(addr, _OpenAIHandler)
+
+    def get_json_pda_masker(self) -> JsonPdaDraftMasker | None:
+        if self._json_pda_masker is None and self.tokenizer is not None:
+            v_sz = int(getattr(self.tokenizer, "vocab_size", 0) or 0)
+            if v_sz > 0:
+                vocab = [self.tokenizer.decode([i]) for i in range(v_sz)]
+                self._json_pda_masker = JsonPdaDraftMasker(
+                    vocab,
+                    eos_token_ids=self.tokenizer.eos_token_ids,
+                    require_root_object=True,
+                )
+        return self._json_pda_masker
 
     def record(self, res: Any) -> None:
         self.stats["requests_served"] += 1
@@ -126,7 +373,10 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
     def _cors(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta",
+        )
 
     def _json(self, code: int, payload: dict[str, Any]) -> None:
         body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -152,15 +402,373 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [{"id": mid, "object": "model", "context_window": ctx}]})
         self._json(404, {"error": {"message": f"Unknown endpoint GET {path}"}})
 
+    def _handle_anthropic_messages(self, path: str, req: dict[str, Any]) -> None:
+        srv, tok = self.server, self.server.tokenizer
+        try:
+            prompt_s, oai_tools = render_anthropic_messages_prompt(tok, req)
+            p_ids = tok.encode(prompt_s)
+        except MultimodalNotSupportedError as mm_err:
+            return self._json(
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "multimodal_disabled",
+                        "message": str(mm_err),
+                    },
+                },
+            )
+
+        if path == "/v1/messages/count_tokens":
+            return self._json(200, {"input_tokens": len(p_ids)})
+
+        raw_max = req.get("max_tokens")
+        max_toks = int(raw_max if raw_max is not None else 2048)
+        if max_toks <= 0:
+            return self._json(
+                400,
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens must be > 0"}},
+            )
+        temp = float(req.get("temperature", 0.0))
+        stop_seqs = [str(s) for s in (req.get("stop_sequences") or ()) if isinstance(s, str) and s]
+        stop_check = (lambda gen_ids: any(s in tok.decode(gen_ids) for s in stop_seqs)) if stop_seqs else None
+
+        msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+        resp_model = str(req.get("model") or srv.engine.model.manifest.model_id)
+
+        if req.get("stream", False):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self._cors()
+            self.end_headers()
+
+            def _anth_sse(event_name: str, payload: dict[str, Any]) -> None:
+                raw_ev = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+                self.wfile.write(raw_ev)
+                self.wfile.flush()
+
+            _anth_sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": resp_model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": len(p_ids), "output_tokens": 0},
+                    },
+                },
+            )
+
+            emitted: list[int] = []
+            sent = 0
+            next_block_idx = 0
+            open_text_idx: int | None = None
+            hold_structured = False
+            thinking_emitted = False
+            guard_markers = ("<tool_call>", "<think>", *stop_seqs)
+
+            def _emit_text_delta(chunk: str) -> None:
+                nonlocal next_block_idx, open_text_idx
+                if not chunk:
+                    return
+                if open_text_idx is None:
+                    open_text_idx = next_block_idx
+                    next_block_idx += 1
+                    _anth_sse(
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": open_text_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        },
+                    )
+                _anth_sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": open_text_idx,
+                        "delta": {"type": "text_delta", "text": chunk},
+                    },
+                )
+
+            def _close_open_text() -> None:
+                nonlocal open_text_idx
+                if open_text_idx is not None:
+                    _anth_sse("content_block_stop", {"type": "content_block_stop", "index": open_text_idx})
+                    open_text_idx = None
+
+            def _on_tok(c_ids: list[int]) -> None:
+                nonlocal sent, hold_structured, thinking_emitted, next_block_idx
+                emitted.extend(c_ids)
+                if hold_structured:
+                    if not thinking_emitted:
+                        full_think = tok.decode(emitted)
+                        end_th = full_think.find("</think>")
+                        if end_th != -1:
+                            th_start = full_think.find("<think>")
+                            inner_th = (
+                                full_think[th_start + len("<think>") : end_th].strip()
+                                if th_start != -1
+                                else full_think[:end_th].strip()
+                            )
+                            if inner_th:
+                                th_idx = next_block_idx
+                                next_block_idx += 1
+                                _anth_sse(
+                                    "content_block_start",
+                                    {
+                                        "type": "content_block_start",
+                                        "index": th_idx,
+                                        "content_block": {"type": "thinking", "thinking": ""},
+                                    },
+                                )
+                                _anth_sse(
+                                    "content_block_delta",
+                                    {
+                                        "type": "content_block_delta",
+                                        "index": th_idx,
+                                        "delta": {"type": "thinking_delta", "thinking": inner_th},
+                                    },
+                                )
+                                _anth_sse("content_block_stop", {"type": "content_block_stop", "index": th_idx})
+                            thinking_emitted = True
+                            after_idx = end_th + len("</think>")
+                            while after_idx < len(full_think) and full_think[after_idx] in "\r\n":
+                                after_idx += 1
+                            sent = after_idx
+                            hold_structured = False
+                        else:
+                            return
+                    else:
+                        return
+
+                full_s = tok.decode(emitted)
+                if sent == 0 and not thinking_emitted:
+                    lstripped = full_s.lstrip()
+                    if lstripped.startswith("<think>"):
+                        hold_structured = True
+                        return
+                    if lstripped and "<think>".startswith(lstripped):
+                        return
+
+                tc_i = full_s.find("<tool_call>", sent)
+                stop_i, _ = _find_earliest_stop(full_s[sent:], stop_seqs) if stop_seqs else (-1, None)
+                abs_stop_i = (sent + stop_i) if stop_i != -1 else -1
+
+                cuts = [pos for pos in (tc_i, abs_stop_i) if pos != -1]
+                if cuts:
+                    cut = min(cuts)
+                    if cut > sent:
+                        _emit_text_delta(full_s[sent:cut])
+                    sent = cut
+                    hold_structured = True
+                    return
+
+                guard = _safe_emit_end(full_s, sent, guard_markers)
+                if guard > sent:
+                    _emit_text_delta(full_s[sent:guard])
+                    sent = guard
+
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_toks,
+                "temperature": temp,
+                "eos_token_ids": tok.eos_token_ids,
+                "on_tokens": _on_tok,
+            }
+            if stop_check is not None:
+                gen_kwargs["stop_check"] = stop_check
+
+            with srv.lock, _backend_stream_ctx(srv.engine):
+                res = srv.engine.generate(p_ids, **gen_kwargs)
+            srv.record(res)
+
+            raw_final = tok.decode(res.output_tokens)
+            stop_pos, matched_stop = _find_earliest_stop(raw_final, stop_seqs) if stop_seqs else (-1, None)
+            tc_first = raw_final.find("<tool_call>")
+            if stop_pos != -1 and (tc_first == -1 or stop_pos < tc_first):
+                raw_final = raw_final[:stop_pos]
+            else:
+                matched_stop = None
+
+            clean_c, reas_c, tcs = parse_qwen_response(raw_final, tools=oai_tools)
+            if reas_c and not thinking_emitted:
+                _close_open_text()
+                th_idx = next_block_idx
+                next_block_idx += 1
+                _anth_sse(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": th_idx,
+                        "content_block": {"type": "thinking", "thinking": ""},
+                    },
+                )
+                _anth_sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": th_idx,
+                        "delta": {"type": "thinking_delta", "thinking": reas_c},
+                    },
+                )
+                _anth_sse("content_block_stop", {"type": "content_block_stop", "index": th_idx})
+                thinking_emitted = True
+
+            if sent == 0 and clean_c:
+                _emit_text_delta(clean_c)
+            elif not tcs and not reas_c and len(raw_final) > sent:
+                _emit_text_delta(raw_final[sent:])
+            elif not tcs and open_text_idx is None and not thinking_emitted:
+                open_text_idx = next_block_idx
+                next_block_idx += 1
+                _anth_sse(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": open_text_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                )
+            _close_open_text()
+
+            for tc in tcs:
+                tb_idx = next_block_idx
+                next_block_idx += 1
+                tool_id = f"toolu_{uuid.uuid4().hex[:12]}"
+                fn_name = tc["function"]["name"]
+                args_json = tc["function"]["arguments"]
+                _anth_sse(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": tb_idx,
+                        "content_block": {"type": "tool_use", "id": tool_id, "name": fn_name, "input": {}},
+                    },
+                )
+                _anth_sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": tb_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": args_json},
+                    },
+                )
+                _anth_sse("content_block_stop", {"type": "content_block_stop", "index": tb_idx})
+
+            hit_eos = bool(res.output_tokens and res.output_tokens[-1] in tok.eos_token_ids)
+            if tcs:
+                stop_reason, stop_seq_out = "tool_use", None
+            elif matched_stop is not None:
+                stop_reason, stop_seq_out = "stop_sequence", matched_stop
+            elif len(res.output_tokens) >= max_toks and not hit_eos:
+                stop_reason, stop_seq_out = "max_tokens", None
+            else:
+                stop_reason, stop_seq_out = "end_turn", None
+
+            _anth_sse(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq_out},
+                    "usage": {"input_tokens": len(p_ids), "output_tokens": len(res.output_tokens)},
+                },
+            )
+            _anth_sse("message_stop", {"type": "message_stop"})
+            return
+
+        gen_kwargs = {
+            "max_new_tokens": max_toks,
+            "temperature": temp,
+            "eos_token_ids": tok.eos_token_ids,
+        }
+        if stop_check is not None:
+            gen_kwargs["stop_check"] = stop_check
+        with srv.lock:
+            res = srv.engine.generate(p_ids, **gen_kwargs)
+        srv.record(res)
+
+        raw_out = tok.decode(res.output_tokens)
+        stop_pos, matched_stop = _find_earliest_stop(raw_out, stop_seqs) if stop_seqs else (-1, None)
+        tc_first = raw_out.find("<tool_call>")
+        if stop_pos != -1 and (tc_first == -1 or stop_pos < tc_first):
+            raw_out = raw_out[:stop_pos]
+        else:
+            matched_stop = None
+
+        clean_c, reas_c, tcs = parse_qwen_response(raw_out, tools=oai_tools)
+        blocks: list[dict[str, Any]] = []
+        if reas_c:
+            blocks.append({"type": "thinking", "thinking": reas_c})
+        if clean_c or (not tcs and not reas_c):
+            blocks.append({"type": "text", "text": clean_c or ""})
+        for tc in tcs:
+            try:
+                parsed_input = json.loads(tc["function"]["arguments"])
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {"value": parsed_input}
+            except ValueError:
+                parsed_input = {}
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_{uuid.uuid4().hex[:12]}",
+                    "name": tc["function"]["name"],
+                    "input": parsed_input,
+                }
+            )
+
+        hit_eos = bool(res.output_tokens and res.output_tokens[-1] in tok.eos_token_ids)
+        if tcs:
+            stop_reason, stop_seq_out = "tool_use", None
+        elif matched_stop is not None:
+            stop_reason, stop_seq_out = "stop_sequence", matched_stop
+        elif len(res.output_tokens) >= max_toks and not hit_eos:
+            stop_reason, stop_seq_out = "max_tokens", None
+        else:
+            stop_reason, stop_seq_out = "end_turn", None
+
+        self._json(
+            200,
+            {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": resp_model,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": stop_seq_out,
+                "usage": {
+                    "input_tokens": len(p_ids),
+                    "output_tokens": len(res.output_tokens),
+                },
+            },
+        )
+
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path not in ("/v1/completions", "/v1/chat/completions"):
+        valid_paths = (
+            "/v1/completions",
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+        )
+        if path not in valid_paths:
             return self._json(404, {"error": {"message": f"Unknown endpoint POST {path}"}})
         n_bytes = int(self.headers.get("Content-Length", "0") or 0)
         try:
             req = json.loads(self.rfile.read(n_bytes).decode("utf-8") if n_bytes > 0 else "{}")
         except json.JSONDecodeError:
             return self._json(400, {"error": {"message": "Invalid JSON body"}})
+
+        if path in ("/v1/messages", "/v1/messages/count_tokens"):
+            return self._handle_anthropic_messages(path, req)
 
         srv, tok, is_chat = self.server, self.server.tokenizer, (path == "/v1/chat/completions")
         req_tools = req.get("tools") if is_chat else None
@@ -185,6 +793,9 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
         max_toks, temp = int(raw_max if raw_max is not None else 2048), float(req.get("temperature", 0.0))
         seed_s = req.get("reference_file_text")
         seed_ids = tok.encode(seed_s) if isinstance(seed_s, str) and seed_s else None
+        resp_fmt = req.get("response_format")
+        use_json_pda = isinstance(resp_fmt, dict) and resp_fmt.get("type") in ("json_object", "json_schema")
+        pda_masker = srv.get_json_pda_masker() if use_json_pda else None
         req_id, created, mid = f"zmoe-{uuid.uuid4().hex[:12]}", int(time.time()), srv.engine.model.manifest.model_id
 
         if req.get("stream", False):
@@ -231,16 +842,18 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
                     _sse({"index": 0, "text": full_s[sent:], "finish_reason": None})
                     sent = len(full_s)
 
-            with srv.lock:
-                res = srv.engine.generate(
-                    p_ids,
-                    max_new_tokens=max_toks,
-                    temperature=temp,
-                    eos_token_ids=tok.eos_token_ids,
-                    seed_reference_tokens=seed_ids,
-                    allowed_token_ids=req.get("allowed_token_ids"),
-                    on_tokens=_on_tok,
-                )
+            oai_stream_kw: dict[str, Any] = {
+                "max_new_tokens": max_toks,
+                "temperature": temp,
+                "eos_token_ids": tok.eos_token_ids,
+                "seed_reference_tokens": seed_ids,
+                "allowed_token_ids": req.get("allowed_token_ids"),
+                "on_tokens": _on_tok,
+            }
+            if pda_masker is not None:
+                oai_stream_kw["json_pda_masker"] = pda_masker
+            with srv.lock, _backend_stream_ctx(srv.engine):
+                res = srv.engine.generate(p_ids, **oai_stream_kw)
             srv.record(res)
             final_s = tok.decode(res.output_tokens)
             fin = "length" if len(res.output_tokens) >= max_toks else "stop"
@@ -275,15 +888,17 @@ class _OpenAIHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             return
 
-        with srv.lock:
-            res = srv.engine.generate(
-                p_ids,
-                max_new_tokens=max_toks,
-                temperature=temp,
-                eos_token_ids=tok.eos_token_ids,
-                seed_reference_tokens=seed_ids,
-                allowed_token_ids=req.get("allowed_token_ids"),
-            )
+        oai_kw: dict[str, Any] = {
+            "max_new_tokens": max_toks,
+            "temperature": temp,
+            "eos_token_ids": tok.eos_token_ids,
+            "seed_reference_tokens": seed_ids,
+            "allowed_token_ids": req.get("allowed_token_ids"),
+        }
+        if pda_masker is not None:
+            oai_kw["json_pda_masker"] = pda_masker
+        with srv.lock, _backend_stream_ctx(srv.engine):
+            res = srv.engine.generate(p_ids, **oai_kw)
         srv.record(res)
         out_s = tok.decode(res.output_tokens)
         fin = "length" if len(res.output_tokens) >= max_toks else "stop"

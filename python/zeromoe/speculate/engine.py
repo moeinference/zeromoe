@@ -425,6 +425,8 @@ class MoESpecEngine:
         b_active: int = 1,
         use_radix_cache: bool = True,
         on_tokens: Callable[[list[int]], None] | None = None,
+        json_pda_masker: Any | None = None,
+        stop_check: Callable[[list[int]], bool] | None = None,
     ) -> SpecGenerationResult:
         """Generate up to `max_new_tokens` using `HybridStateCache` + `MoESpecEngine` (`Roofline Survival Gate`)."""
         regime = self.survival_policy.regime
@@ -478,10 +480,11 @@ class MoESpecEngine:
         generated: list[int] = [first_tok]
         full_seq: list[int] = [*prompt_tokens, first_tok]
         sa.extend_tokens([first_tok])
+        pda_state = json_pda_masker.advance_token_id(first_tok) if json_pda_masker is not None else None
         if on_tokens is not None:
             on_tokens([first_tok])
 
-        if eos_token_ids and first_tok in eos_token_ids:
+        if (eos_token_ids and first_tok in eos_token_ids) or (stop_check is not None and stop_check(generated)):
             decode_ms = (time.perf_counter() - t_dec0) * 1000.0
             return SpecGenerationResult(
                 generated, matched_len, prefill_ms, decode_ms, 0.0, 0, 0, 0, 0, 0, 1.0, 0, 0, regime
@@ -522,9 +525,13 @@ class MoESpecEngine:
                     )
                     if cand and match_len >= min_ml:
                         sa_cap = min(k_budget, max(3, match_len)) if regime == "nvme_ssd" else k_budget
-                        draft_tokens = [int(t) for t in cand[:sa_cap]]
-                        draft_src = "sa"
-                        sa_drafted += len(draft_tokens)
+                        sa_cand = [int(t) for t in cand[:sa_cap]]
+                        if json_pda_masker is not None and pda_state is not None:
+                            sa_cand = json_pda_masker.truncate_draft_sequence(sa_cand, pda_state)
+                        if sa_cand:
+                            draft_tokens = sa_cand
+                            draft_src = "sa"
+                            sa_drafted += len(draft_tokens)
 
                 # Roofline Survival Gate cap on neural drafters (`NativeMTP` / `RSS`)
                 neural_scale = 1.0
@@ -560,15 +567,20 @@ class MoESpecEngine:
                             df_toks_2d, df_probs_2d = self.dflash_runner.draft_block_topk(
                                 cur_tok, max_k=df_cap_k, top_b=4
                             )
-                        active_tree = self.tree_builder.build_optimal_for_buckets(
-                            cur_tok,
-                            df_toks_2d,
-                            df_probs_2d,
-                            eco_gate=self.eco_gate,
-                            max_k=df_cap_k,
-                            allowed_m_buckets=cg_buckets,
-                            prob_gamma=df_gamma,
-                        )
+                        if json_pda_masker is not None and pda_state is not None:
+                            df_toks_2d, df_probs_2d = json_pda_masker.filter_topk_grid(
+                                df_toks_2d, df_probs_2d, state=pda_state
+                            )
+                        if df_toks_2d:
+                            active_tree = self.tree_builder.build_optimal_for_buckets(
+                                cur_tok,
+                                df_toks_2d,
+                                df_probs_2d,
+                                eco_gate=self.eco_gate,
+                                max_k=min(df_cap_k, len(df_toks_2d)),
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
+                            )
                         if active_tree is not None:
                             draft_src = "mtp"
                             mtp_drafted += max(0, active_tree.num_nodes - 1)
@@ -610,6 +622,10 @@ class MoESpecEngine:
                         force_no_gate = float(getattr(self.mtp_runner.gate, "base_threshold", 0.1)) <= 0.0
                         if self.tree_builder is not None and temperature <= 1e-6:
                             mtp_t2, mtp_p2 = self.mtp_runner.draft_topk(cur_hidden, cur_tok, max_k=mtp_k, top_b=4)
+                            if json_pda_masker is not None and pda_state is not None and mtp_t2:
+                                mtp_t2, mtp_p2 = json_pda_masker.filter_topk_grid(
+                                    mtp_t2, mtp_p2, state=pda_state
+                                )
                             if mtp_t2 and (
                                 force_no_gate
                                 or self.mtp_runner.gate.accepts(mtp_p2[0][0], 0)
@@ -807,6 +823,8 @@ class MoESpecEngine:
                             generated.extend(emitted_tree)
                             full_seq.extend(emitted_tree)
                             sa.extend_tokens(emitted_tree)
+                            if json_pda_masker is not None and pda_state is not None:
+                                pda_state = json_pda_masker.advance_tokens(emitted_tree, pda_state)
                             if on_tokens is not None and emitted_tree:
                                 on_tokens(emitted_tree)
                             cur_tok = emitted_tree[-1]
@@ -814,7 +832,9 @@ class MoESpecEngine:
                             cur_hidden = v_hidden[win_node : win_node + 1]
                         else:
                             self.model.commit_speculative(0, active_tree.num_nodes)
-                        if hit_eos or len(generated) >= max_new_tokens:
+                        if hit_eos or len(generated) >= max_new_tokens or (
+                            stop_check is not None and stop_check(generated)
+                        ):
                             break
                         verify_steps += 1
                 else:
@@ -859,12 +879,14 @@ class MoESpecEngine:
                     generated.extend(emitted_tree)
                     full_seq.extend(emitted_tree)
                     sa.extend_tokens(emitted_tree)
+                    if json_pda_masker is not None and pda_state is not None:
+                        pda_state = json_pda_masker.advance_tokens(emitted_tree, pda_state)
                     if on_tokens is not None and emitted_tree:
                         on_tokens(emitted_tree)
                     cur_tok = emitted_tree[-1]
                     win_node = commit_path[-1]
                     cur_hidden = v_hidden[win_node : win_node + 1]
-                    if hit_eos:
+                    if hit_eos or (stop_check is not None and stop_check(generated)):
                         break
                     continue
 
@@ -888,11 +910,13 @@ class MoESpecEngine:
             generated.append(next_tok)
             full_seq.append(next_tok)
             sa.extend_tokens([next_tok])
+            if json_pda_masker is not None and pda_state is not None:
+                pda_state = json_pda_masker.advance_token_id(next_tok, pda_state)
             if on_tokens is not None:
                 on_tokens([next_tok])
             cur_tok = next_tok
             cur_hidden = hidden_1[-1:]
-            if eos_token_ids and next_tok in eos_token_ids:
+            if (eos_token_ids and next_tok in eos_token_ids) or (stop_check is not None and stop_check(generated)):
                 break
 
         decode_ms = max(1e-3, (time.perf_counter() - t_dec0) * 1000.0)

@@ -25,6 +25,7 @@ from zeromoe.speculate.expert_tree import (
     make_linear_tree_plan,
     verify_tree_greedy,
 )
+from zeromoe.speculate.json_pda_mask import JsonPdaDraftMasker, PdaState, advance_pda_text
 from zeromoe.speculate.mtp_dflash import FRVocabHead, NativeMTPRunner, StaircaseConfidenceGate
 from zeromoe.speculate.routing_memo import RoutingMemoTable, compute_routing_jaccard
 from zeromoe.speculate.zmoe_draft import (
@@ -42,9 +43,11 @@ __all__ = [
     "EcoTruncationGate",
     "ExpertTreeBuilder",
     "FRVocabHead",
+    "JsonPdaDraftMasker",
     "Layer0ExpertOracle",
     "MoESpecEngine",
     "NativeMTPRunner",
+    "PdaState",
     "RSSGenerationResult",
     "ResidentSubnetSpecEngine",
     "RooflineSurvivalPolicy",
@@ -57,6 +60,7 @@ __all__ = [
     "ZMOE_DRAFT_WEIGHTS_FILENAME",
     "ZeroMoEDraftConfig",
     "ZeroMoEDraftRunner",
+    "advance_pda_text",
     "apply_expert_budget_torch",
     "compile_tree_metadata",
     "compute_routing_jaccard",
