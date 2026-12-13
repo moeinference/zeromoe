@@ -59,11 +59,11 @@ def select_metal_moe_bucket_kernel_deterministic(
     m = int(m_bucket)
     if m <= 1:
         return "per_slot"
-    if m < 4 or (not _METAL_ALLOW_SIMDMAT) or int(inter_dim) < 32:
+    if m < 32 or (not _METAL_ALLOW_SIMDMAT) or int(inter_dim) < 32:
         return "octa_dedup"
     total_slots = m * max(1, int(top_k))
     n_exp = max(1, int(num_experts))
-    if m >= 16 or total_slots >= max(32, n_exp // 4):
+    if m >= 32 and total_slots >= 4 * n_exp:
         return "simdgroup_matrix"
     return "octa_dedup"
 

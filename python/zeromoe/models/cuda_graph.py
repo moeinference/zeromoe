@@ -110,6 +110,12 @@ class CUDAGraphDecodeMixin:
         assert HAS_TORCH and self.device is not None
         saved_state = self.export_prefix_state(cursor_kv=True)  # type: ignore[attr-defined]
         saved_spec_hist_len = self._spec_hist_len
+        saved_lfu_hist = (
+            self._lfu_hist_gpu.clone() if getattr(self, "_lfu_hist_gpu", None) is not None else None  # type: ignore[attr-defined]
+        )
+        saved_lfu_pair = (
+            self._lfu_pair_gpu.clone() if getattr(self, "_lfu_pair_gpu", None) is not None else None  # type: ignore[attr-defined]
+        )
         dt = preferred_torch_dtype(self.device)
         in_h = torch.zeros((m_tok, self.hidden_dim), device=self.device, dtype=dt)
 
@@ -431,6 +437,10 @@ class CUDAGraphDecodeMixin:
 
         self.import_prefix_state(saved_state)  # type: ignore[attr-defined]
         self._spec_hist_len = saved_spec_hist_len
+        if saved_lfu_hist is not None and getattr(self, "_lfu_hist_gpu", None) is not None:
+            self._lfu_hist_gpu.copy_(saved_lfu_hist)  # type: ignore[attr-defined]
+        if saved_lfu_pair is not None and getattr(self, "_lfu_pair_gpu", None) is not None:
+            self._lfu_pair_gpu.copy_(saved_lfu_pair)  # type: ignore[attr-defined]
         if is_spec:
             for blk in self.blocks:
                 blk.moe.spec_verify_active = True

@@ -2990,15 +2990,20 @@ class CudaTwoStreamMoERunner:
         # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` non-det, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
         if deterministic and can_monomoe and force_per_slot is None:
             use_per_slot = False
+        elif m_tok == 1 or (use_nested and eff_top_lo < top_k):
+            use_per_slot = True
+        elif force_per_slot is not None:
+            use_per_slot = bool(force_per_slot)
+        elif m_tok in self.per_slot_m_buckets or m_tok in _CUDA_BUCKET_PER_SLOT:
+            use_per_slot = m_tok in self.per_slot_m_buckets or _CUDA_BUCKET_PER_SLOT.get(m_tok, False)
         else:
+            sm_maj = (
+                int(torch.cuda.get_device_capability(x.device)[0])
+                if (x.is_cuda and torch.cuda.is_available())
+                else 8
+            )
             use_per_slot = (
-                True
-                if (m_tok == 1 or (use_nested and eff_top_lo < top_k))
-                else (
-                    bool(force_per_slot)
-                    if force_per_slot is not None
-                    else (m_tok in self.per_slot_m_buckets or _CUDA_BUCKET_PER_SLOT.get(m_tok, False))
-                )
+                select_moe_bucket_kernel_deterministic(m_tok, num_e, top_k, inter, sm_maj) == "per_slot_gemv"
             )
         if use_per_slot and num_slots <= self.max_slots:
             if (

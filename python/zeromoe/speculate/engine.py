@@ -272,6 +272,8 @@ class MoESpecEngine:
         self.rss_skip_ratio: float = max(0.0, min(0.5, eff_skip_ratio))
         self.rss_skip_layer_ratio: float = self.rss_skip_ratio
         self.rebalance_interval: int = max(0, int(rebalance_interval))
+        if self.rebalance_interval > 0:
+            model._rebalance_interval = self.rebalance_interval
         use_elb = (
             (self.survival_policy.regime in ("pcie_uva", "nvme_ssd") or self.rss_skip_ratio > 0.0)
             if enable_elb_prefetch is None
@@ -384,7 +386,12 @@ class MoESpecEngine:
     ) -> list[int]:
         """Nested `2+2` (`Profile N`) Self-Speculation: draft on HBM `Hi-2.5b` + async `Lo-2b` cold DMA prefetch."""
         self.model.begin_speculative(save_base_state=True)
-        self.model.set_draft_bitplane_hi(True)
+        skip_layers = (
+            self.elb.select_rss_skip_layers(self.rss_skip_ratio)
+            if (self.elb is not None and self.rss_skip_ratio > 0.0)
+            else None
+        )
+        self.model.set_draft_bitplane_hi(True, skip_moe_layers=skip_layers)
         use_cold_dma = self.model.has_selective_cold_cache
         if use_cold_dma:
             self.model.begin_cold_prefetch_window()
@@ -401,6 +408,8 @@ class MoESpecEngine:
                     break
         finally:
             self.model.set_draft_bitplane_hi(False)
+            for blk in self.model.blocks:
+                blk.skip_moe_in_draft = False
             self.model.commit_speculative(0, len(draft_tokens))
         return draft_tokens
 
@@ -534,6 +543,7 @@ class MoESpecEngine:
                         mtp_drafted += len(draft_tokens)
                 elif not draft_tokens and self.dflash_runner is not None:
                     df_cap_k = min(k_budget, 11) if self._use_mix_curve else min(k_budget, 7)
+                    df_gamma = 0.35 if isinstance(self.dflash_runner, DFlashRunner) else None
                     cg_buckets = (
                         ((4, 5, 6, 8, 12) if self._use_mix_curve else (4, 5, 6, 8))
                         if getattr(self.model, "_cg_enabled", False)
@@ -557,6 +567,7 @@ class MoESpecEngine:
                             eco_gate=self.eco_gate,
                             max_k=df_cap_k,
                             allowed_m_buckets=cg_buckets,
+                            prob_gamma=df_gamma,
                         )
                         if active_tree is not None:
                             draft_src = "mtp"
@@ -577,7 +588,13 @@ class MoESpecEngine:
                         else:
                             df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=df_cap_k)
                         k_opt = (
-                            self.eco_gate.select_m(df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets) - 1
+                            self.eco_gate.select_m(
+                                df_probs,
+                                max_k=df_cap_k,
+                                allowed_m_buckets=cg_buckets,
+                                prob_gamma=df_gamma,
+                            )
+                            - 1
                         )
                         if k_opt > 0:
                             draft_tokens = df_toks[:k_opt]

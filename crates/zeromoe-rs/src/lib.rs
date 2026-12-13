@@ -665,6 +665,17 @@ impl PyOnlineLfuTracker {
         self.inner.record_layer(layer_idx, &expert_ids);
     }
 
+    fn ingest_histogram_and_pair(
+        &mut self,
+        layer_idx: usize,
+        hist_counts: Vec<u32>,
+        prev_eids: Vec<i32>,
+        cur_eids: Vec<i32>,
+    ) {
+        self.inner
+            .ingest_histogram_and_pair(layer_idx, &hist_counts, &prev_eids, &cur_eids);
+    }
+
     fn step_and_maybe_decay(&mut self) -> bool {
         self.inner.step_and_maybe_decay()
     }

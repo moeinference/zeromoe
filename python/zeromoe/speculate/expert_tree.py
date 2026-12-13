@@ -559,11 +559,12 @@ class ExpertTreeBuilder:
         self.max_fork_depth = int(max_fork_depth)
         self.expert_aware = bool(expert_aware)
 
-    def _cal_p(self, p: float, *, is_alt: bool) -> float:
+    def _cal_p(self, p: float, *, is_alt: bool, gamma: float | None = None) -> float:
         p_clamped = max(0.0, min(1.0, float(p)))
         if p_clamped <= 0.0:
             return 0.0
-        base = p_clamped**self.prob_gamma
+        eff_g = self.prob_gamma if gamma is None else float(gamma)
+        base = p_clamped if is_alt else (p_clamped**eff_g)
         return base * self.alt_discount if is_alt else base
 
     def build(
@@ -575,6 +576,7 @@ class ExpertTreeBuilder:
         target_m: int = 8,
         conv_kernel: int = 4,
         expert_sets: dict[int, tuple[int, ...]] | None = None,
+        prob_gamma: float | None = None,
     ) -> SpecTreePlan:
         """Build a `target_m`-node tree rooted at `anchor_token`.
 
@@ -651,7 +653,7 @@ class ExpertTreeBuilder:
                 if it in child_toks[parent_idx]:
                     continue
                 is_prim = b_idx == 0
-                eff_p = p_parent * self._cal_p(float(raw_p), is_alt=not is_prim)
+                eff_p = p_parent * self._cal_p(float(raw_p), is_alt=not is_prim, gamma=prob_gamma)
                 if b_idx > 0 and (next_pos >= self.max_fork_depth or float(raw_p) < self.min_branch_prob):
                     if float(raw_p) >= 0.01:
                         spare_frontier.append((parent_idx, next_pos, it, eff_p, False))
@@ -726,6 +728,7 @@ class ExpertTreeBuilder:
         allowed_m_buckets: tuple[int, ...] | None = None,
         conv_kernel: int = 4,
         expert_sets: dict[int, tuple[int, ...]] | None = None,
+        prob_gamma: float | None = None,
     ) -> SpecTreePlan | None:
         """Single-pass tree construction + Tree-Aware `EcoGate` bucket selection (`M* in allowed_m_buckets`).
 
@@ -735,11 +738,39 @@ class ExpertTreeBuilder:
         """
         if not cand_tokens or max_k <= 0:
             return None
-        root_mass = min(1.0, sum(max(0.0, float(p)) for p in cand_probs[0])) if cand_probs and cand_probs[0] else 0.0
+        eff_gamma = (
+            float(getattr(eco_gate, "prob_gamma", self.prob_gamma)) if prob_gamma is None else float(prob_gamma)
+        )
+        max_pos = min(len(cand_tokens), int(max_k))
         if hasattr(eco_gate, "lookup_k_star"):
-            if eco_gate.lookup_k_star(root_mass, max_k=max_k, allowed_m_buckets=allowed_m_buckets) <= 0:
+            p0_raw = max(0.0, min(1.0, float(cand_probs[0][0]))) if (cand_probs and cand_probs[0]) else 0.0
+            p0_cal = (p0_raw**eff_gamma) if p0_raw > 0.0 else 0.0
+            alt0_sum = (
+                sum(max(0.0, min(1.0, float(p))) for p in cand_probs[0][1:])
+                if (cand_probs and cand_probs[0])
+                else 0.0
+            )
+            depth1_mass = min(1.0, p0_cal + alt0_sum)
+            if eco_gate.lookup_k_star(depth1_mass, max_k=max_k) <= 0:
                 return None
-        max_m = min(len(cand_tokens) + 1, int(max_k) + 1)
+            max_trunk_depth = 0
+            cum_trunk = 1.0
+            for d in range(1, max_pos + 1):
+                row_p = cand_probs[d - 1]
+                p_raw = max(0.0, min(1.0, float(row_p[0]))) if row_p else 0.0
+                p_cal = (p_raw**eff_gamma) if p_raw > 0.0 else 0.0
+                cum_trunk *= p_cal
+                bar_trunk = (cum_trunk ** (1.0 / float(d))) if cum_trunk > 0.0 else 0.0
+                if d <= eco_gate.lookup_k_star(bar_trunk, max_k=max_k):
+                    max_trunk_depth = d
+            eff_k_pos = max(1, max_trunk_depth)
+        else:
+            eff_k_pos = max_pos
+
+        eff_cand_tokens = cand_tokens[:eff_k_pos]
+        eff_cand_probs = cand_probs[:eff_k_pos]
+        avail_nodes = 1 + sum(len(r) for r in eff_cand_tokens)
+        max_m = min(avail_nodes, int(max_k) + 1)
         if allowed_m_buckets:
             valid_buckets = tuple(sorted(b for b in allowed_m_buckets if 2 <= b <= max_m))
             if not valid_buckets:
@@ -751,25 +782,25 @@ class ExpertTreeBuilder:
 
         full_plan = self.build(
             anchor_token,
-            cand_tokens,
-            cand_probs,
+            eff_cand_tokens,
+            eff_cand_probs,
             target_m=m_cap,
             conv_kernel=conv_kernel,
             expert_sets=expert_sets,
+            prob_gamma=eff_gamma,
         )
         m_built = full_plan.num_nodes
         if m_built < 2:
             return None
 
         # Compute calibrated expected tokens at every tree prefix `1..m_built`:
-        # - Primary trunk edges use `eco_gate.prob_gamma` (matching linear EcoGate prefix calibration).
+        # - Primary trunk edges use `eff_gamma` (`1.0` autoregressive MTP/ZeroMoE-Draft, `0.35` masked DFlash).
         # - Sibling alt branches use raw (un-inflated) probability `raw_p` capped so total child mass <= 1.0!
-        gamma = float(getattr(eco_gate, "prob_gamma", 0.35))
         prob_lut: list[dict[int, float]] = [
             {int(t): float(p) for t, p in zip(rt, rp, strict=True)}
-            for rt, rp in zip(cand_tokens, cand_probs, strict=True)
+            for rt, rp in zip(eff_cand_tokens, eff_cand_probs, strict=True)
         ]
-        prim_toks: list[int] = [int(rt[0]) if rt else -1 for rt in cand_tokens]
+        prim_toks: list[int] = [int(rt[0]) if rt else -1 for rt in eff_cand_tokens]
         node_cal_p: list[float] = [1.0] * m_built
         parent_used_mass: list[float] = [0.0] * m_built
         cum_exp: list[float] = [0.0] * (m_built + 1)
@@ -781,7 +812,7 @@ class ExpertTreeBuilder:
             raw_p = prob_lut[pos].get(tok_i, 0.0) if 0 <= pos < len(prob_lut) else 0.0
             is_prim = 0 <= pos < len(prim_toks) and tok_i == prim_toks[pos]
             if is_prim:
-                step_p = (max(0.0, min(1.0, raw_p)) ** gamma) if raw_p > 0.0 else 0.0
+                step_p = (max(0.0, min(1.0, raw_p)) ** eff_gamma) if raw_p > 0.0 else 0.0
             else:
                 step_p = max(0.0, min(1.0, raw_p))
             rem_mass = max(0.0, 1.0 - parent_used_mass[p_idx])

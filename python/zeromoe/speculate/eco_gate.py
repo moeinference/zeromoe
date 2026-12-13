@@ -69,7 +69,7 @@ class EcoTruncationGate:
 
     regime: str = "hbm_device"
     draft_cost_ratio: float = 0.25  # Drafter CUDAGraph / M=1 verify ratio
-    prob_gamma: float = 0.35  # Calibrates parallel block-diffusion marginal probs to prefix acceptance
+    prob_gamma: float = 1.0  # 1.0 for autoregressive MTP/ZeroMoE-Draft; 0.35 override for 1-step masked DFlash
     min_gain_over_1tok: float = 1.02
     cost_curve: dict[int, float] = field(default_factory=dict)
     _k_star_table: list[tuple[float, int]] = field(default_factory=list, init=False, repr=False)
@@ -209,6 +209,7 @@ class EcoTruncationGate:
         predicted_cold_misses: int = 0,
         max_k: int | None = None,
         allowed_m_buckets: tuple[int, ...] | None = None,
+        prob_gamma: float | None = None,
     ) -> int:
         """Return optimal verification batch size `M = 1 + k*` (`M == 1` means 0 extra draft tokens)."""
         if not draft_probs:
@@ -217,6 +218,7 @@ class EcoTruncationGate:
         if limit <= 0:
             return 1
 
+        eff_gamma = self.prob_gamma if prob_gamma is None else float(prob_gamma)
         miss_unit = 0.35 if self.regime == "nvme_ssd" else (0.12 if self.regime == "pcie_uva" else 0.05)
         total_cold_pen = max(0, int(predicted_cold_misses)) * miss_unit
 
@@ -229,7 +231,8 @@ class EcoTruncationGate:
         expected_tokens = 1.0
         for k in range(1, limit + 1):
             p = max(0.0, min(1.0, float(draft_probs[k - 1])))
-            cum_accept_prob *= p
+            p_cal = (p**eff_gamma) if p > 0.0 else 0.0
+            cum_accept_prob *= p_cal
             expected_tokens += cum_accept_prob
             bar_alpha = (cum_accept_prob ** (1.0 / float(k))) if cum_accept_prob > 0.0 else 0.0
             k_star_cap = self.lookup_k_star(bar_alpha, max_k=limit, allowed_m_buckets=allowed_m_buckets)
@@ -252,6 +255,7 @@ class EcoTruncationGate:
         max_k: int | None = None,
         allowed_m_buckets: tuple[int, ...] | None = None,
         predicted_cold_misses: int = 0,
+        prob_gamma: float | None = None,
     ) -> int:
         """Return optimal number of draft tokens `k* in 0..len(token_probs)` to send to MoE verification."""
         return max(
@@ -261,6 +265,7 @@ class EcoTruncationGate:
                 predicted_cold_misses=predicted_cold_misses,
                 max_k=max_k,
                 allowed_m_buckets=allowed_m_buckets,
+                prob_gamma=prob_gamma,
             )
             - 1,
         )
@@ -268,7 +273,7 @@ class EcoTruncationGate:
 
 def calibrate_bucket_kernels_and_cost_curve(
     model: Any,
-    buckets: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8),
+    buckets: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8, 12),
     *,
     iters: int = 4,
     autotune: bool = False,

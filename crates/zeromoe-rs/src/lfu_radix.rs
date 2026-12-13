@@ -93,6 +93,56 @@ impl OnlineLfuTracker {
         }
     }
 
+    pub fn ingest_histogram_and_pair(
+        &mut self,
+        layer_idx: usize,
+        hist_counts: &[u32],
+        prev_eids: &[i32],
+        cur_eids: &[i32],
+    ) {
+        if layer_idx >= self.num_layers {
+            return;
+        }
+        let base = layer_idx * self.num_experts;
+        let n = hist_counts.len().min(self.num_experts);
+        for (e, &add_c) in hist_counts.iter().take(n).enumerate() {
+            if add_c > 0 {
+                self.counts[base + e] = self.counts[base + e].saturating_add(add_c);
+            }
+        }
+        if self.num_experts <= (u16::MAX as usize) {
+            let mut prev_small: Vec<u16> = Vec::new();
+            for &eid in prev_eids {
+                if eid >= 0 && (eid as usize) < self.num_experts {
+                    let eu16 = eid as u16;
+                    if !prev_small.contains(&eu16) && prev_small.len() < 4 {
+                        prev_small.push(eu16);
+                    }
+                }
+            }
+            let mut cur_small: Vec<u16> = Vec::new();
+            for &eid in cur_eids {
+                if eid >= 0 && (eid as usize) < self.num_experts {
+                    let eu16 = eid as u16;
+                    if !cur_small.contains(&eu16) && cur_small.len() < 4 {
+                        cur_small.push(eu16);
+                    }
+                }
+            }
+            if !prev_small.is_empty() && !cur_small.is_empty() {
+                for &p_e in &prev_small {
+                    let src_slot = base + (p_e as usize);
+                    for &c_e in &cur_small {
+                        self.record_transition(src_slot, c_e);
+                    }
+                }
+            }
+            if !cur_small.is_empty() {
+                self.last_active[layer_idx] = cur_small;
+            }
+        }
+    }
+
     pub fn predict_markov_next(&self, layer_idx: usize, top_m: usize) -> Vec<usize> {
         if layer_idx >= self.num_layers || top_m == 0 {
             return Vec::new();
@@ -465,5 +515,15 @@ mod tests {
         let is_hot = vec![true, true, true, false, false, false, false, false];
         let (_prom, dem) = lfu.rebalance_diff(0, &is_hot, 3, 1);
         assert!(!dem.contains(&2));
+    }
+
+    #[test]
+    fn test_ingest_histogram_and_pair_accumulates_counts_and_markov() {
+        let mut lfu = OnlineLfuTracker::new(1, 8, 64);
+        let hist = vec![1, 2, 0, 0, 9, 0, 0, 0];
+        lfu.ingest_histogram_and_pair(0, &hist, &[1], &[4]);
+        assert_eq!(lfu.layer_counts(0)[4], 9);
+        lfu.record_layer(0, &[1]);
+        assert_eq!(lfu.predict_markov_next(0, 1), vec![4]);
     }
 }

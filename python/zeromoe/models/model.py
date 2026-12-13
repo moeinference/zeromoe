@@ -250,6 +250,28 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._cold_cache_tick: list[list[int]] = []
         self._cold_cache_step: int = 0
         self._cold_cache_win_start: int = 0
+        self._rebalance_interval: int = 256
+        self._mlx_decode_lfu_step: int = 0
+        self._lfu_hist_gpu: Any = None
+        self._lfu_pair_gpu: Any = None
+        self._lfu_ones_gpu: Any = None
+        if (
+            backend == "torch"
+            and HAS_TORCH
+            and self.blocks
+            and 0 < self.pool.hot_cap < self.pool.num_experts
+            and (not self.is_nested_4bit)
+        ):
+            n_layers = len(self.blocks)
+            n_exp = int(self.pool.num_experts)
+            top_k = int(self.blocks[0].moe.router.top_k)
+            self._lfu_hist_gpu = torch.zeros((n_layers, n_exp), device=device, dtype=torch.int32)
+            self._lfu_pair_gpu = torch.full((n_layers, 2, top_k), -1, device=device, dtype=torch.int32)
+            self._lfu_ones_gpu = torch.ones((16 * top_k,), device=device, dtype=torch.int32)
+            for l_i, blk in enumerate(self.blocks):
+                blk.moe.router.lfu_hist_dst = self._lfu_hist_gpu[l_i]
+                blk.moe.router.lfu_pair_dst = self._lfu_pair_gpu[l_i]
+                blk.moe.router.lfu_ones_src = self._lfu_ones_gpu
 
     def attach_mtp_observer(self, runner: Any) -> None:
         """Attach `NativeMTPRunner` so verified `(hidden_p, token_{p+1})` pairs keep MTP KV state synchronized."""
@@ -331,14 +353,20 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         """Return True when `Profile N` (`Nested 2+2 Exact-4bit`) is active on this model."""
         return self.pool.policy == "nested-4bit" and not self.pool.manifest.hi_only and self.pool.warm_cap > 0
 
-    def set_draft_bitplane_hi(self, enabled: bool) -> None:
+    def set_draft_bitplane_hi(
+        self,
+        enabled: bool,
+        *,
+        skip_moe_layers: set[int] | None = None,
+    ) -> None:
         """Toggle O(1) pure-HBM `Hi-2.5b` self-speculation mode (`0` PCIe reads, `0` dropped experts) on `Profile N`."""
         skip = bool(enabled)
-        for blk in self.blocks:
+        for i, blk in enumerate(self.blocks):
             if blk.moe.cuda_bank is not None and blk.moe.cuda_bank.has_nested_lo:
                 blk.moe.cuda_bank.skip_lo_plane = skip
             if blk.moe.metal_bank is not None and blk.moe.metal_bank.has_nested_lo:
                 blk.moe.metal_bank.skip_lo_plane = skip
+            blk.skip_moe_in_draft = bool(skip and skip_moe_layers is not None and i in skip_moe_layers)
 
     def set_dynamic_top_lo_k(self, top_lo_k: int | None) -> None:
         """Configure PagedMoE (`arXiv:2611.03173`) dynamic `lo`-plane loading for top-`J` router-weighted experts."""
@@ -833,6 +861,18 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         elif self._mtp_observer is not None:
             self._advance_mtp_verified(ids_list, out_hidden)
 
+        if (
+            self.backend == "mlx"
+            and s_len <= 16
+            and self._spec_hist_len is None
+            and 0 < self.pool.hot_cap < self.pool.num_experts
+            and (not self.is_nested_4bit)
+        ):
+            self._mlx_decode_lfu_step += 1
+            stride = max(1, int(self._rebalance_interval) // 16)
+            if (self._mlx_decode_lfu_step % stride) == 0:
+                self._harvest_mlx_sampled_lfu(weight=stride)
+
         self.pool.step_lfu_decay()
         return logits, out_hidden
 
@@ -864,11 +904,84 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 total_swaps += len(swapped)
         return total_swaps
 
+    def _flush_torch_lfu_accumulators(self) -> None:
+        """Flush static `CUDAGraph`-safe `_lfu_hist_gpu` & `_lfu_pair_gpu` accumulators into `self.pool.lfu`."""
+        if self._lfu_hist_gpu is None:
+            return
+        hist_np = self._lfu_hist_gpu.detach().cpu().numpy()
+        pair_np = (
+            self._lfu_pair_gpu.detach().cpu().numpy()
+            if self._lfu_pair_gpu is not None
+            else np.full((len(self.blocks), 2, 1), -1, dtype=np.int32)
+        )
+        try:
+            if not np.any(hist_np > 0):
+                return
+            n_l = min(len(self.blocks), int(hist_np.shape[0]))
+            self.pool._lfu_np[:n_l] += hist_np[:n_l].astype(np.uint32)
+            for l_idx in range(n_l):
+                row_h = hist_np[l_idx]
+                if not np.any(row_h > 0):
+                    continue
+                prev_eids = [int(x) for x in pair_np[l_idx, 0] if int(x) >= 0]
+                cur_eids = [int(x) for x in pair_np[l_idx, 1] if int(x) >= 0]
+                self.pool.lfu.ingest_histogram_and_pair(
+                    l_idx,
+                    row_h.astype(np.uint32).tolist(),
+                    prev_eids,
+                    cur_eids,
+                )
+        finally:
+            self._lfu_hist_gpu.zero_()
+            if self._lfu_pair_gpu is not None:
+                self._lfu_pair_gpu.fill_(-1)
+
+    def _harvest_mlx_sampled_lfu(self, weight: int = 1) -> None:
+        """Harvest lazy sampled MLX `topk_ids` once every `max(1, interval // 16)` decode steps (`0` sync on 15/16)."""
+        if not (self.backend == "mlx" and HAS_MLX):
+            return
+        to_eval: list[Any] = []
+        per_layer: list[tuple[int, Any, Any]] = []
+        for l_idx, blk in enumerate(self.blocks):
+            cur_ids = getattr(blk.moe, "_last_mlx_topk_ids", None)
+            prev_ids = getattr(blk.moe, "_prev_mlx_topk_ids", None)
+            blk.moe._last_mlx_topk_ids = None
+            blk.moe._prev_mlx_topk_ids = None
+            if cur_ids is not None:
+                to_eval.append(cur_ids)
+                if prev_ids is not None:
+                    to_eval.append(prev_ids)
+                per_layer.append((l_idx, prev_ids, cur_ids))
+        if not per_layer:
+            return
+        mx.eval(*to_eval)
+        w = max(1, int(weight))
+        n_exp = self.pool.num_experts
+        for l_idx, prev_ids, cur_ids in per_layer:
+            cur_np = np.asarray(cur_ids, dtype=np.int32).reshape(-1)
+            valid = cur_np[(cur_np >= 0) & (cur_np < n_exp)]
+            if valid.size == 0:
+                continue
+            hist = (np.bincount(valid, minlength=n_exp) * w).astype(np.uint32)
+            self.pool._lfu_np[l_idx] += hist
+            prev_list = (
+                np.asarray(prev_ids, dtype=np.int32).reshape(-1).tolist() if prev_ids is not None else []
+            )
+            cur_list = valid[: min(8, valid.size)].tolist()
+            self.pool.lfu.ingest_histogram_and_pair(l_idx, hist.tolist(), prev_list, cur_list)
+
     def rebalance_hot_experts(self, hysteresis: int = 2, max_swaps: int | None = None) -> int:
         """Promote newly hot experts across all layers into `Tier 0 4-bit` by fetching `experts_lo.bin`."""
         if self.backend == "mlx" and HAS_MLX and getattr(self.pool, "use_direct_arena", False):
             mx.synchronize()
         total_swaps = 0
+        synced_cuda = False
+        is_cuda_dev = (
+            self.backend == "torch"
+            and HAS_TORCH
+            and str(self.device).startswith("cuda")
+            and torch.cuda.is_available()
+        )
         for idx, blk in enumerate(self.blocks):
             keep_warm_cpu = not (self.backend == "torch" and bool(getattr(blk.moe, "use_cuda_uva_for_warm", False)))
             deltas = self.pool.rebalance_layer_hot_set_delta(
@@ -878,7 +991,12 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 keep_warm_cpu_copy=keep_warm_cpu,
             )
             if deltas:
-                blk.moe.apply_hot_warm_swaps(deltas)
+                if is_cuda_dev and not synced_cuda:
+                    torch.cuda.current_stream(self.device).synchronize()
+                    if self._cold_prefetch_stream is not None:
+                        self._cold_prefetch_stream.synchronize()
+                    synced_cuda = True
+                blk.moe.apply_hot_warm_swaps(deltas, already_synced=synced_cuda)
                 total_swaps += len(deltas)
         if total_swaps > 0:
             # All device buffers (`hot_*`, `cold_*`, `tier_map`, `cache_map`, `_resident_mask_dev`) are updated
@@ -905,18 +1023,24 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             return 0
         if self.pool.hot_cap <= 0 or self.pool.hot_cap >= self.pool.num_experts:
             return 0
+        self._rebalance_interval = int(interval)
         if self.backend == "torch" and HAS_TORCH:
             try:
                 if bool(torch.cuda.is_current_stream_capturing()):
                     return 0
             except Exception:
                 pass
-            if self._rss_trace_gpu is not None and not any(
-                b.moe.router.record is not None for b in self.blocks
+            self._flush_torch_lfu_accumulators()
+            if (
+                self._lfu_hist_gpu is None
+                and self._rss_trace_gpu is not None
+                and not any(b.moe.router.record is not None for b in self.blocks)
             ):
                 trace_np = self._rss_trace_gpu.detach().cpu().numpy()
                 for l_idx in range(min(len(self.blocks), int(trace_np.shape[0]))):
                     self.pool.lfu.record_layer(l_idx, [int(x) for x in trace_np[l_idx]])
+        elif self.backend == "mlx" and HAS_MLX:
+            self._harvest_mlx_sampled_lfu(weight=max(1, int(interval) // 16))
         return self.rebalance_hot_experts(hysteresis=int(hysteresis), max_swaps=int(max_swaps))
 
     @classmethod

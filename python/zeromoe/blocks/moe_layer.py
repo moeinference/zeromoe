@@ -110,6 +110,8 @@ class TieredMoELayer:
         self.metal_bank: Metal2Plus2LayerBank | None = None
         self.cuda_bank: Cuda2Plus2LayerBank | None = None
         self._resident_mask_dev: Any = None
+        self._prev_mlx_topk_ids: Any = None
+        self._last_mlx_topk_ids: Any = None
         self._direct_arena_mx: Any = direct_arena_mx
         if self._direct_arena_mx is None and backend == "mlx" and HAS_MLX and getattr(pool, "use_direct_arena", False):
             shared_ar = getattr(pool, "_mlx_direct_arena_array", None)
@@ -301,6 +303,8 @@ class TieredMoELayer:
     def apply_hot_warm_swaps(
         self,
         deltas: list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]],
+        *,
+        already_synced: bool = False,
     ) -> None:
         """Patch swapped Hot-4bit / Warm-2bit slots in-place without reallocating VRAM or breaking CUDAGraphs."""
         if not deltas:
@@ -350,6 +354,14 @@ class TieredMoELayer:
             return
         assert self.cuda_bank is not None
         dev = self.device
+        has_uva_cold_write = any(w_slot is not None and ce is not None for _, _, w_slot, ce in deltas) and hasattr(
+            self.cuda_bank.cold_w13, "_zmoe_host"
+        )
+        if has_uva_cold_write and str(dev).startswith("cuda") and torch.cuda.is_available():
+            if not already_synced:
+                torch.cuda.current_stream(dev).synchronize()
+            if self.cuda_runner is not None and self.cuda_runner.cold_stream is not None:
+                self.cuda_runner.cold_stream.synchronize()
         for hot_slot, he, w_slot, ce in deltas:
             self.cuda_bank.hot_w13[hot_slot].copy_(torch.from_numpy(he.w13_q4.view(np.int32)), non_blocking=True)
             self.cuda_bank.hot_s13[hot_slot].copy_(torch.from_numpy(he.w13_scale), non_blocking=True)
@@ -435,9 +447,9 @@ class TieredMoELayer:
                     else topk_ids.detach().cpu().numpy().reshape(-1).tolist()
                 )
                 self.pool.lfu.record_layer(self.layer_idx, eids_list)
-            elif self.backend == "torch" and not str(self.device).startswith("cuda"):
-                for row in topk_ids.detach().numpy():
-                    self.pool.lfu.record_layer(self.layer_idx, row.tolist())
+            elif self.backend == "mlx":
+                self._prev_mlx_topk_ids = self._last_mlx_topk_ids
+                self._last_mlx_topk_ids = topk_ids
         if self.is_mode_a or is_rss_draft:
             if self.backend == "mlx":
                 assert self.metal_bank is not None

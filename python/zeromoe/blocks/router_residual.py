@@ -146,6 +146,9 @@ class MoERouter:
         self.draft_mode: str = "drop"
         self.record: list[Any] | None = None
         self.trace_gpu_dst: Any = None
+        self.lfu_hist_dst: Any = None
+        self.lfu_pair_dst: Any = None
+        self.lfu_ones_src: Any = None
 
         if backend == "mlx":
             self.wt = mx.array(weight.T.astype(np.float16))
@@ -243,6 +246,7 @@ class MoERouter:
                 self.record.append(topk_ids.detach().clone())
             if self.trace_gpu_dst is not None and int(topk_ids.shape[0]) == 1:
                 self.trace_gpu_dst.copy_(topk_ids[0])
+            self._record_gpu_lfu(topk_ids)
             return topk_ids, topk_w
         logits = logits_raw.to(torch.float32)
         probs = torch.softmax(logits, dim=-1) if self.scoring == "softmax" else torch.sigmoid(logits)
@@ -279,6 +283,7 @@ class MoERouter:
             self.record.append(topk_ids.detach().clone())
         if self.trace_gpu_dst is not None and int(topk_ids.shape[0]) == 1:
             self.trace_gpu_dst.copy_(topk_ids[0])
+        self._record_gpu_lfu(topk_ids)
         if self.draft_mask is not None and self.draft_mode == "substitute":
             masked = sel_scores.masked_fill(~self.draft_mask[None, :], -1e9)
             topk_ids = torch.topk(masked, k=self.top_k, dim=-1).indices.to(torch.int32)
@@ -291,6 +296,29 @@ class MoERouter:
         if self.routed_scaling_factor != 1.0:
             topk_w = topk_w * self.routed_scaling_factor
         return topk_ids, topk_w.to(x.dtype)
+
+    def _record_gpu_lfu(self, topk_ids: Any) -> None:
+        """CUDAGraph-safe static-pointer histogram (`scatter_add_`) + `t -> t+1` Markov pair update (`0` D2H syncs)."""
+        if self.lfu_hist_dst is None or self.draft_mask is not None:
+            return
+        m_rows = int(topk_ids.shape[0])
+        if not (1 <= m_rows <= 16):
+            return
+        flat_idx = topk_ids.reshape(-1).clamp(0, self.num_experts - 1).to(torch.int64)
+        n_el = int(flat_idx.numel())
+        ones = (
+            self.lfu_ones_src[:n_el]
+            if (self.lfu_ones_src is not None and int(self.lfu_ones_src.numel()) >= n_el)
+            else torch.ones((n_el,), device=topk_ids.device, dtype=torch.int32)
+        )
+        self.lfu_hist_dst.scatter_add_(0, flat_idx, ones)
+        if self.lfu_pair_dst is not None:
+            if m_rows == 1:
+                self.lfu_pair_dst[0].copy_(self.lfu_pair_dst[1])
+                self.lfu_pair_dst[1].copy_(topk_ids[0])
+            else:
+                self.lfu_pair_dst[0].copy_(topk_ids[0])
+                self.lfu_pair_dst[1].copy_(topk_ids[1])
 
     def predict_top_m(self, x: Any, top_m: int = 6) -> Any:
         """Fast monotonic top-`m` highest-weight expert ID lookahead (`l -> l+1` recall up to `94%+` at `m=12`)."""
