@@ -314,19 +314,60 @@ async def _run_generation_pool(
     return stats
 
 
-def _find_gguf_file(repo_id: str, pattern_substr: str = "Q4_K_M") -> str:
+def _find_gguf_shards(repo_id: str, pattern_substr: str = "Q4_K_M") -> tuple[str, list[str]]:
+    """Find the primary model `.gguf` shard(s) in `repo_id`, skipping `MTP/` and `mmproj`."""
     from huggingface_hub import HfApi
 
     api = HfApi()
     files = api.list_repo_files(repo_id=repo_id, repo_type="model")
-    ggufs = [f for f in files if f.endswith(".gguf")]
-    for pat in (pattern_substr, "Q4_K_XL", "UD-Q4_K_XL", "Q4_K_S", "Q4_0", "Q8_0"):
-        for f in ggufs:
-            if pat.lower() in f.lower():
-                return f
+    ggufs = sorted(
+        f
+        for f in files
+        if f.endswith(".gguf") and not f.startswith("MTP/") and "mmproj" not in f.lower() and "engram" not in f.lower()
+    )
+    for pat in (pattern_substr, "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q4_K_S", "Q4_K_M", "Q8_0"):
+        matches = [f for f in ggufs if pat.lower() in f.lower()]
+        if matches:
+            # Group by parent directory so sharded models download all shards together
+            first_dir = matches[0].rsplit("/", 1)[0] if "/" in matches[0] else ""
+            if first_dir:
+                shards = sorted(f for f in ggufs if f.startswith(first_dir + "/"))
+            else:
+                shards = [matches[0]]
+            return shards[0], shards
     if ggufs:
-        return ggufs[0]
-    raise FileNotFoundError(f"No .gguf file found in {repo_id}")
+        return ggufs[0], [ggufs[0]]
+    raise FileNotFoundError(f"No model .gguf file found in {repo_id}")
+
+
+def _ensure_llama_server(bin_path: Path, release_tag: str = "b13171") -> Path:
+    if bin_path.exists():
+        return bin_path
+    import tarfile
+
+    out_dir = bin_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{release_tag}"
+    for name in (
+        f"cudart-llama-{release_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        f"llama-{release_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    ):
+        url = f"{base}/{name}"
+        tgz = out_dir / name
+        print(f"[CorpusGen] Downloading {url}...", flush=True)
+        urllib.request.urlretrieve(url, tgz)
+        with tarfile.open(tgz, "r:gz") as tf:
+            tf.extractall(out_dir)
+        tgz.unlink(missing_ok=True)
+
+    # Locate extracted llama-server binary (may be inside a subdir)
+    if not bin_path.exists():
+        found = list(out_dir.rglob("llama-server"))
+        if not found:
+            raise FileNotFoundError(f"llama-server binary not found under {out_dir}")
+        bin_path = found[0]
+    os.chmod(bin_path, 0o755)
+    return bin_path
 
 
 def main() -> int:
@@ -336,7 +377,7 @@ def main() -> int:
     p.add_argument("--server-url", default="", help="Existing OpenAI server URL; if empty, launches llama-server")
     p.add_argument("--model-name", default="Qwen4-35B-A3B")
     p.add_argument("--gguf-repo", default="unsloth/Qwen4-35B-A3B-GGUF")
-    p.add_argument("--gguf-quant", default="Q4_K_M")
+    p.add_argument("--gguf-quant", default="UD-Q4_K_M")
     p.add_argument("--llama-server-bin", default="/content/llama_bin/llama-server")
     p.add_argument("--port", type=int, default=8089)
     p.add_argument("--parallel", type=int, default=24)
@@ -356,13 +397,28 @@ def main() -> int:
     try:
         if not base_url:
             os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
-            from huggingface_hub import hf_hub_download
+            from huggingface_hub import snapshot_download
 
-            gguf_name = _find_gguf_file(args.gguf_repo, args.gguf_quant)
-            print(f"[CorpusGen] Downloading GGUF {args.gguf_repo}/{gguf_name}...", flush=True)
-            gguf_path = hf_hub_download(repo_id=args.gguf_repo, filename=gguf_name, repo_type="model")
+            server_bin = _ensure_llama_server(Path(args.llama_server_bin))
+            first_shard, all_shards = _find_gguf_shards(args.gguf_repo, args.gguf_quant)
+            gguf_dir = Path("/content/qwen4_gguf")
+            print(f"[CorpusGen] Downloading {len(all_shards)} GGUF shard(s): {all_shards}", flush=True)
+            snapshot_download(
+                repo_id=args.gguf_repo,
+                repo_type="model",
+                local_dir=str(gguf_dir),
+                allow_patterns=all_shards,
+            )
+            gguf_path = str(gguf_dir / first_shard)
+            env = os.environ.copy()
+            lib_dirs = {str(server_bin.parent), str(Path(args.llama_server_bin).parent)}
+            for p_so in Path(args.llama_server_bin).parent.rglob("*.so*"):
+                lib_dirs.add(str(p_so.parent))
+            env["LD_LIBRARY_PATH"] = ":".join(sorted(lib_dirs)) + (
+                ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
+            )
             cmd = [
-                args.llama_server_bin,
+                str(server_bin),
                 "-m",
                 gguf_path,
                 "--port",
@@ -381,7 +437,7 @@ def main() -> int:
             ]
             print(f"[CorpusGen] Launching llama-server: {' '.join(cmd)}", flush=True)
             log_fh = open("/content/llama_corpus_server.log", "w", encoding="utf-8")
-            server_proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+            server_proc = subprocess.Popen(cmd, env=env, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
             base_url = f"http://127.0.0.1:{args.port}"
             if not _wait_for_server(base_url, timeout_s=300.0):
                 raise RuntimeError(
