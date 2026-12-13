@@ -63,7 +63,7 @@ class RooflineSurvivalPolicy:
 def derive_roofline_survival_policy(model: HybridMoEModel) -> RooflineSurvivalPolicy:
     """Derive physical speculative budget from the model's live 3-tier placement (`HBM` vs `PCIe UVA` vs `NVMe`)."""
     if not model.is_mode_a:
-        # Cold NVMe SSD streaming: W-TinyLFU zero-copy direct_arena + async top-9 lookahead amortizes high-confidence
+        # Cold NVMe SSD streaming: SLRU zero-copy direct_arena + async top-9 lookahead amortizes high-confidence
         # M=3..4 verification while preventing low-confidence draft tokens from triggering cold SSD tail reads.
         return RooflineSurvivalPolicy(
             regime="nvme_ssd",
@@ -166,7 +166,10 @@ class MoESpecEngine:
         expert_budget: int | None = None,
         margin_gate_tau: float = 0.0,
         enable_elb_prefetch: bool | None = None,
+        rss_skip_ratio: float | None = None,
         rss_skip_layer_ratio: float = 0.0,
+        rebalance_interval: int = 256,
+        autotune_kernels: bool = False,
     ) -> None:
         self.model = model
         if expert_budget is not None and int(expert_budget) > 0 and hasattr(model, "set_expert_budget"):
@@ -216,7 +219,7 @@ class MoESpecEngine:
         else:
             self.eco_gate = EcoTruncationGate(regime=eco_regime)
             if self.max_draft_tokens > 0 and getattr(model, "hidden_dim", 0) >= 512:
-                cal_curve = calibrate_bucket_kernels_and_cost_curve(model)
+                cal_curve = calibrate_bucket_kernels_and_cost_curve(model, autotune=bool(autotune_kernels))
                 self.eco_gate.update_cost_curve(cal_curve)
         self.zmoe_draft_runner: ZeroMoEDraftRunner | None = None
         self.dflash_runner: DFlashRunner | ZeroMoEDraftRunner | None = None
@@ -243,7 +246,7 @@ class MoESpecEngine:
         if self.zmoe_draft_runner is not None:
             t_costs = default_tier_costs(self.survival_policy.regime, is_mix_hbm=is_mix_hbm)
             self.sketch_oracle = AllLayerSketchOracle(model, self.zmoe_draft_runner, tier_costs=t_costs)
-        if self.tree_mode in ("expert", "prob") and (self.dflash_runner is not None or self.mtp_runner is not None):
+        if self.tree_mode in ("expert", "prob") and self.max_draft_tokens > 0:
             oracle: Any = (
                 self.sketch_oracle
                 if self.sketch_oracle is not None
@@ -265,9 +268,12 @@ class MoESpecEngine:
         self.routing_memo: RoutingMemoTable | None = (
             RoutingMemoTable(len(model.blocks)) if use_memo and model.blocks else None
         )
-        self.rss_skip_layer_ratio: float = max(0.0, min(0.5, float(rss_skip_layer_ratio)))
+        eff_skip_ratio = float(rss_skip_layer_ratio if rss_skip_ratio is None else rss_skip_ratio)
+        self.rss_skip_ratio: float = max(0.0, min(0.5, eff_skip_ratio))
+        self.rss_skip_layer_ratio: float = self.rss_skip_ratio
+        self.rebalance_interval: int = max(0, int(rebalance_interval))
         use_elb = (
-            (self.survival_policy.regime in ("pcie_uva", "nvme_ssd") or self.rss_skip_layer_ratio > 0.0)
+            (self.survival_policy.regime in ("pcie_uva", "nvme_ssd") or self.rss_skip_ratio > 0.0)
             if enable_elb_prefetch is None
             else bool(enable_elb_prefetch)
         )
@@ -333,8 +339,8 @@ class MoESpecEngine:
 
         self.model.begin_speculative(save_base_state=True)
         skip_layers = (
-            self.elb.select_rss_skip_layers(self.rss_skip_layer_ratio)
-            if (self.elb is not None and self.rss_skip_layer_ratio > 0.0)
+            self.elb.select_rss_skip_layers(self.rss_skip_ratio)
+            if (self.elb is not None and self.rss_skip_ratio > 0.0)
             else None
         )
         self.model.set_draft_resident(self._res_masks, self.rss_draft_mode, skip_moe_layers=skip_layers)
@@ -570,8 +576,8 @@ class MoESpecEngine:
                                 )
                         else:
                             df_toks, df_probs = self.dflash_runner.draft_block(cur_tok, max_k=df_cap_k)
-                        k_opt = self.eco_gate.select_draft_len(
-                            df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets
+                        k_opt = (
+                            self.eco_gate.select_m(df_probs, max_k=df_cap_k, allowed_m_buckets=cg_buckets) - 1
                         )
                         if k_opt > 0:
                             draft_tokens = df_toks[:k_opt]
@@ -616,8 +622,11 @@ class MoESpecEngine:
                                 k_opt = (
                                     len(mtp_toks)
                                     if force_no_gate
-                                    else self.eco_gate.select_draft_len(
-                                        mtp_probs, max_k=len(mtp_toks), allowed_m_buckets=mtp_cg_buckets
+                                    else (
+                                        self.eco_gate.select_m(
+                                            mtp_probs, max_k=len(mtp_toks), allowed_m_buckets=mtp_cg_buckets
+                                        )
+                                        - 1
                                     )
                                 )
                                 if k_opt > 0:
@@ -754,6 +763,14 @@ class MoESpecEngine:
                         commit_path = acc_path[:n_emit]
                         if commit_path:
                             self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
+                            if (
+                                self.rebalance_interval > 0
+                                and self.model.maybe_rebalance_hot_experts_inplace(
+                                    verify_steps, interval=self.rebalance_interval
+                                )
+                                > 0
+                            ):
+                                self._res_masks = None
                             if self.dflash_runner is not None:
                                 caps_now = self.model._dflash_captured_layers
                                 if commit_path != list(range(len(commit_path))):
@@ -804,6 +821,14 @@ class MoESpecEngine:
                     ):
                         tree_rescues += 1
                     self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
+                    if (
+                        self.rebalance_interval > 0
+                        and self.model.maybe_rebalance_hot_experts_inplace(
+                            verify_steps, interval=self.rebalance_interval
+                        )
+                        > 0
+                    ):
+                        self._res_masks = None
                     if self.dflash_runner is not None:
                         pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
                     if draft_src == "sa":
@@ -833,6 +858,11 @@ class MoESpecEngine:
                 pending_df_caps = (self.model._dflash_captured_layers, 1, None)
             if self.model.has_selective_cold_cache:
                 self.model.maybe_warm_selective_cold_cache(verify_steps)
+            if (
+                self.rebalance_interval > 0
+                and self.model.maybe_rebalance_hot_experts_inplace(verify_steps, interval=self.rebalance_interval) > 0
+            ):
+                self._res_masks = None
             next_tok = self._select_token(
                 logits_1[0],
                 temperature=temperature,
@@ -902,11 +932,13 @@ class ResidentSubnetSpecEngine:
         draft_k: int = 5,
         draft_mode: str = "drop",
         enable_ssd_prefetch: bool = True,
+        rss_skip_ratio: float = 0.0,
     ) -> None:
         self.model = model
         self.draft_k = max(1, min(11, int(draft_k)))
         self.draft_mode = draft_mode
         self.enable_ssd_prefetch = enable_ssd_prefetch
+        self.rss_skip_ratio = float(rss_skip_ratio)
         self._engine = MoESpecEngine(
             model,
             max_draft_tokens=self.draft_k,
@@ -920,6 +952,7 @@ class ResidentSubnetSpecEngine:
             rss_draft_mode=self.draft_mode,
             force_rss_only=True,
             enable_ssd_prefetch=self.enable_ssd_prefetch,
+            rss_skip_ratio=self.rss_skip_ratio,
         )
 
     def refresh_resident_masks(self) -> None:

@@ -307,7 +307,46 @@ class TieredMoELayer:
             return
         tmap_np = self.pool.tier_map[self.layer_idx]
         if self.backend == "mlx":
-            self.sync_resident_device_bank()
+            assert self.metal_bank is not None
+            for hot_slot, he, w_slot, ce in deltas:
+                self.metal_bank.hot_w13[hot_slot] = mx.array(he.w13_q4)
+                self.metal_bank.hot_s13[hot_slot] = mx.array(he.w13_scale)
+                self.metal_bank.hot_z13[hot_slot] = mx.array(he.w13_zero)
+                self.metal_bank.hot_w2[hot_slot] = mx.array(he.w2_q4)
+                self.metal_bank.hot_s2[hot_slot] = mx.array(he.w2_scale)
+                self.metal_bank.hot_z2[hot_slot] = mx.array(he.w2_zero)
+                if w_slot is not None and ce is not None:
+                    self.metal_bank.cold_w13[w_slot] = mx.array(ce.w13_q_hi)
+                    self.metal_bank.cold_s13[w_slot] = mx.array(ce.w13_scale)
+                    self.metal_bank.cold_z13[w_slot] = mx.array(ce.w13_zero)
+                    self.metal_bank.cold_w2[w_slot] = mx.array(ce.w2_q_hi)
+                    self.metal_bank.cold_s2[w_slot] = mx.array(ce.w2_scale)
+                    self.metal_bank.cold_z2[w_slot] = mx.array(ce.w2_zero)
+            is_hot_lut = (tmap_np >= 0).astype(np.uint32)
+            slot_lut = np.where(tmap_np >= 0, tmap_np, np.where(tmap_np <= -2, -(tmap_np + 2), 0)).astype(np.uint32)
+            self.metal_bank.is_hot_lut[:] = mx.array(is_hot_lut)
+            self.metal_bank.slot_lut[:] = mx.array(slot_lut)
+            if self._resident_mask_dev is not None:
+                self._resident_mask_dev[:] = mx.array(tmap_np != TIER_SSD_SENTINEL)
+            else:
+                self._resident_mask_dev = mx.array(tmap_np != TIER_SSD_SENTINEL)
+            mx.eval(
+                self.metal_bank.hot_w13,
+                self.metal_bank.hot_s13,
+                self.metal_bank.hot_z13,
+                self.metal_bank.hot_w2,
+                self.metal_bank.hot_s2,
+                self.metal_bank.hot_z2,
+                self.metal_bank.cold_w13,
+                self.metal_bank.cold_s13,
+                self.metal_bank.cold_z13,
+                self.metal_bank.cold_w2,
+                self.metal_bank.cold_s2,
+                self.metal_bank.cold_z2,
+                self.metal_bank.is_hot_lut,
+                self.metal_bank.slot_lut,
+                self._resident_mask_dev,
+            )
             return
         assert self.cuda_bank is not None
         dev = self.device
@@ -386,16 +425,19 @@ class TieredMoELayer:
         if (
             self.is_mode_a
             and (not is_rss_draft)
-            and int(x.shape[0]) > 16
             and self.pool.hot_cap > 0
             and self.pool.warm_cap > 0
         ):
-            eids_list = (
-                np.array(topk_ids, dtype=np.int32).reshape(-1).tolist()
-                if self.backend == "mlx"
-                else topk_ids.detach().cpu().numpy().reshape(-1).tolist()
-            )
-            self.pool.lfu.record_layer(self.layer_idx, eids_list)
+            if int(x.shape[0]) > 16:
+                eids_list = (
+                    np.array(topk_ids, dtype=np.int32).reshape(-1).tolist()
+                    if self.backend == "mlx"
+                    else topk_ids.detach().cpu().numpy().reshape(-1).tolist()
+                )
+                self.pool.lfu.record_layer(self.layer_idx, eids_list)
+            elif self.backend == "torch" and not str(self.device).startswith("cuda"):
+                for row in topk_ids.detach().numpy():
+                    self.pool.lfu.record_layer(self.layer_idx, row.tolist())
         if self.is_mode_a or is_rss_draft:
             if self.backend == "mlx":
                 assert self.metal_bank is not None

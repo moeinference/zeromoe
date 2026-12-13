@@ -735,6 +735,10 @@ class ExpertTreeBuilder:
         """
         if not cand_tokens or max_k <= 0:
             return None
+        root_mass = min(1.0, sum(max(0.0, float(p)) for p in cand_probs[0])) if cand_probs and cand_probs[0] else 0.0
+        if hasattr(eco_gate, "lookup_k_star"):
+            if eco_gate.lookup_k_star(root_mass, max_k=max_k, allowed_m_buckets=allowed_m_buckets) <= 0:
+                return None
         max_m = min(len(cand_tokens) + 1, int(max_k) + 1)
         if allowed_m_buckets:
             valid_buckets = tuple(sorted(b for b in allowed_m_buckets if 2 <= b <= max_m))

@@ -1,5 +1,6 @@
-//! Decaying `OnlineLfuTracker` (with `<0.4 MB` 4-Way Markov `t -> t+1` + Belady Pinning)
-//! and 64-Token Block-Aligned `HybridRadixIndex` (Eviction-Safe).
+//! Frequency-decayed `OnlineLfuTracker` (periodic-halving LFU / SLRU admission tracker with `<0.4 MB`
+//! 4-Way Markov `t -> t+1` transitions + Belady Pinning) and 64-Token Block-Aligned `HybridRadixIndex`
+//! (Eviction-Safe).
 
 use std::collections::HashMap;
 

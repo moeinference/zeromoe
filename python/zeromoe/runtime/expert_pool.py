@@ -390,7 +390,7 @@ class TieredExpertPool:
         return (key in self._direct_protected) or (key in self._direct_probation)
 
     def step_lfu_decay(self) -> bool:
-        """Advance online LFU step counter and decay both Rust and NumPy W-TinyLFU frequency tables in lockstep."""
+        """Advance online LFU step counter and decay Rust + NumPy SLRU / decayed-LFU tables in lockstep."""
         decayed = bool(self.lfu.step_and_maybe_decay())
         if decayed:
             self._lfu_np >>= 1
@@ -431,7 +431,7 @@ class TieredExpertPool:
         if ar_slot is None:
             raise RuntimeError("Direct arena exhausted: num_slots smaller than active + prefetched expert set")
 
-        # W-TinyLFU frequency-guarded admission: multi-hit session experts enter `_direct_protected` directly
+        # SLRU frequency-guarded admission (decayed LFU): multi-hit session experts enter `_direct_protected` directly
         # whenever protected space is available or their LFU frequency >= the oldest protected victim's frequency!
         c_new = int(self._lfu_np[key[0], key[1]])
         if c_new >= 2:
@@ -1265,15 +1265,16 @@ class TieredExpertPool:
             self.invalidate_direct_arena_cache()
         return swapped
 
-    def rebalance_layer_hot_set(self, layer_idx: int, hysteresis: int = 2) -> int:
+    def rebalance_layer_hot_set(self, layer_idx: int, hysteresis: int = 2, max_swaps: int | None = None) -> int:
         """Promote newly hot Cold/Warm experts into `Tier 0 Hot 4-bit` by fetching their `Lo-2bit` plane."""
-        return len(self.rebalance_layer_hot_set_delta(layer_idx, hysteresis=hysteresis))
+        return len(self.rebalance_layer_hot_set_delta(layer_idx, hysteresis=hysteresis, max_swaps=max_swaps))
 
     def rebalance_layer_hot_set_delta(
         self,
         layer_idx: int,
         *,
         hysteresis: int = 2,
+        max_swaps: int | None = None,
         keep_warm_cpu_copy: bool = True,
     ) -> list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]]:
         """In-place hot/warm LFU swap returning `[(hot_slot, new_hot, warm_slot_or_None, demoted_hi_or_None)]`."""
@@ -1284,6 +1285,8 @@ class TieredExpertPool:
         is_hot = [bool(tmap[e] >= 0) for e in range(self.num_experts)]
         promote, demote = self.lfu.rebalance_diff(layer_idx, is_hot, h_cap_l, hysteresis)
         n_swaps = min(len(promote), len(demote))
+        if max_swaps is not None:
+            n_swaps = min(n_swaps, max(0, int(max_swaps)))
         if n_swaps == 0:
             return []
 

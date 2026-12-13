@@ -2831,6 +2831,30 @@ def set_cuda_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
     return prev != val
 
 
+def select_moe_bucket_kernel_deterministic(
+    m_bucket: int,
+    num_experts: int,
+    top_k: int,
+    inter_dim: int,
+    sm_major: int,
+) -> str:
+    """Deterministic architecture-aware CUDA MoE kernel selector (eliminates wall-clock startup timing races)."""
+    m = int(m_bucket)
+    if m <= 1:
+        return "per_slot_gemv"
+    if m > 16:
+        return "grouped_gemm"
+    n_exp = max(1, int(num_experts))
+    tk = max(1, int(top_k))
+    inter = int(inter_dim)
+    sm = int(sm_major)
+    if sm < 8 or inter < 64:
+        return "per_slot_gemv" if m <= 4 else "dedup_tc"
+    if m in (2, 3) and (m * tk) < 16 and n_exp >= 256:
+        return "per_slot_gemv"
+    return "monomoe_tc" if _CUDA_USE_MONOMOE else "dedup_tc"
+
+
 class CudaTwoStreamMoERunner:
     """CUDA-Graph-capturable 2-stream `Hot-4bit Tensor-Core || Cold-2bit 128B-UVA` Zero-Permutation runner."""
 

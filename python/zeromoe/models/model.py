@@ -864,7 +864,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 total_swaps += len(swapped)
         return total_swaps
 
-    def rebalance_hot_experts(self, hysteresis: int = 2) -> int:
+    def rebalance_hot_experts(self, hysteresis: int = 2, max_swaps: int | None = None) -> int:
         """Promote newly hot experts across all layers into `Tier 0 4-bit` by fetching `experts_lo.bin`."""
         if self.backend == "mlx" and HAS_MLX and getattr(self.pool, "use_direct_arena", False):
             mx.synchronize()
@@ -872,7 +872,10 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         for idx, blk in enumerate(self.blocks):
             keep_warm_cpu = not (self.backend == "torch" and bool(getattr(blk.moe, "use_cuda_uva_for_warm", False)))
             deltas = self.pool.rebalance_layer_hot_set_delta(
-                idx, hysteresis=hysteresis, keep_warm_cpu_copy=keep_warm_cpu
+                idx,
+                hysteresis=hysteresis,
+                max_swaps=max_swaps,
+                keep_warm_cpu_copy=keep_warm_cpu,
             )
             if deltas:
                 blk.moe.apply_hot_warm_swaps(deltas)
@@ -882,6 +885,39 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             # strictly in-place at fixed GPU pointers, so captured `CUDAGraph` instances remain 100% valid!
             self.reset_selective_cold_cache()
         return total_swaps
+
+    def maybe_rebalance_hot_experts_inplace(
+        self,
+        step_idx: int,
+        interval: int = 256,
+        max_swaps: int = 2,
+        hysteresis: int = 2,
+    ) -> int:
+        """Periodically swap at most `max_swaps` hot/cold expert rows per layer in-place at decode step boundaries.
+
+        Never runs during active CUDA stream capture, never reallocates device buffers (`data_ptr()` invariant),
+        and never clears `self._cg_graphs`, keeping captured `CUDAGraph` pointers 100% valid while adapting to
+        decayed LFU + Markov `t -> t+1` co-activation traffic.
+        """
+        if int(interval) <= 0 or int(step_idx) <= 0 or (int(step_idx) % int(interval)) != 0:
+            return 0
+        if int(max_swaps) <= 0 or self.is_nested_4bit:
+            return 0
+        if self.pool.hot_cap <= 0 or self.pool.hot_cap >= self.pool.num_experts:
+            return 0
+        if self.backend == "torch" and HAS_TORCH:
+            try:
+                if bool(torch.cuda.is_current_stream_capturing()):
+                    return 0
+            except Exception:
+                pass
+            if self._rss_trace_gpu is not None and not any(
+                b.moe.router.record is not None for b in self.blocks
+            ):
+                trace_np = self._rss_trace_gpu.detach().cpu().numpy()
+                for l_idx in range(min(len(self.blocks), int(trace_np.shape[0]))):
+                    self.pool.lfu.record_layer(l_idx, [int(x) for x in trace_np[l_idx]])
+        return self.rebalance_hot_experts(hysteresis=int(hysteresis), max_swaps=int(max_swaps))
 
     @classmethod
     def from_zmoe(

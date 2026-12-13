@@ -120,6 +120,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         help="Speculative tree verification mode: expert (tier-aware tree) | prob (prob-only tree) | off (linear)",
     )
     p.add_argument(
+        "--rss-skip-ratio",
+        type=float,
+        default=0.0,
+        help="Fraction of lowest-importance interior MoE layers to skip during RSS self-drafting (0.0..0.5)",
+    )
+    p.add_argument(
         "--deterministic",
         action="store_true",
         help="Use deterministic MoE slot-summation instead of atomic_add for strict batch-invariance",
@@ -330,7 +336,14 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     max_draft = 0 if no_spec else None
     tree_mode = str(getattr(args, "tree_mode", "expert") or "expert")
     mg_tau = float(getattr(args, "margin_gate_tau", 0.0) or 0.0)
-    engine = MoESpecEngine(model, max_draft_tokens=max_draft, tree_mode=tree_mode, margin_gate_tau=mg_tau)
+    rss_skip = float(getattr(args, "rss_skip_ratio", 0.0) or 0.0)
+    engine = MoESpecEngine(
+        model,
+        max_draft_tokens=max_draft,
+        tree_mode=tree_mode,
+        margin_gate_tau=mg_tau,
+        rss_skip_ratio=rss_skip,
+    )
     return engine, tok
 
 
@@ -870,6 +883,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ag.set_defaults(func=cmd_bench_agentic)
 
     return parser
+
+
+build_arg_parser = build_parser
 
 
 def main(argv: list[str] | None = None) -> int:

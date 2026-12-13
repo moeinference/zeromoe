@@ -9,6 +9,8 @@ Combines:
    `M = 1` (`8x–10x` higher GPU core parallelism on `W2` vs sequential per-token loops) and prefill `>256`.
 3. `zmoe_gdn_scan_f32`: single-launch register-resident `GatedDeltaNet` recurrent state scan (`1` SIMD group
    per `v_row`, hardware `simd_sum`, optional O(1) speculative ring-buffer snapshot output).
+4. `zmoe_pack_mat8_units` + `zmoe_simdmat_w13_2plus2` + `zmoe_simdmat_w2_2plus2`: Metal `simdgroup_matrix 8x8`
+   (`<metal_simdgroup_matrix>`) hardware multiply-accumulate for `M >= 4` unique-expert groups.
 """
 
 from __future__ import annotations
@@ -33,18 +35,37 @@ _METAL_ALLOW_SIMDMAT: bool = True
 
 
 def set_metal_simdmat_enabled(enabled: bool) -> None:
-    """Global enable/disable switch for Metal `<metal_simdgroup_matrix>` MoE (for A/B ablation benchmarking)."""
+    """Global enable/disable switch for Metal `simdgroup_matrix 8x8` (`<metal_simdgroup_matrix>`) MoE."""
     global _METAL_ALLOW_SIMDMAT
     _METAL_ALLOW_SIMDMAT = bool(enabled)
 
 
 def set_metal_bucket_simdmat(m_tok: int, use_simdmat: bool) -> bool:
-    """Pin `simdgroup_matrix` vs `octa-dedup` Metal 2+2 MoE kernel for speculative/prefill bucket `m_tok`."""
+    """Pin Metal `simdgroup_matrix 8x8` vs `octa-dedup` 2+2 MoE kernel for speculative/prefill bucket `m_tok`."""
     m = int(m_tok)
     val = False if m < 4 else bool(use_simdmat)
     prev = _METAL_BUCKET_SIMDMAT.get(m)
     _METAL_BUCKET_SIMDMAT[m] = val
     return prev != val
+
+
+def select_metal_moe_bucket_kernel_deterministic(
+    m_bucket: int,
+    num_experts: int,
+    top_k: int,
+    inter_dim: int,
+) -> str:
+    """Deterministic Apple Metal MoE kernel selector (`per_slot` | `octa_dedup` | `simdgroup_matrix`)."""
+    m = int(m_bucket)
+    if m <= 1:
+        return "per_slot"
+    if m < 4 or (not _METAL_ALLOW_SIMDMAT) or int(inter_dim) < 32:
+        return "octa_dedup"
+    total_slots = m * max(1, int(top_k))
+    n_exp = max(1, int(num_experts))
+    if m >= 16 or total_slots >= max(32, n_exp // 4):
+        return "simdgroup_matrix"
+    return "octa_dedup"
 
 
 def _get_params(*vals: int) -> Any:
@@ -1846,12 +1867,15 @@ def metal_moe_2plus2_forward(
     if use_simdgroup_matrix is not None:
         eff_simdmat = bool(use_simdgroup_matrix) and (not eff_per_slot) and (num_tok >= 4)
     else:
-        eff_simdmat = (
-            _METAL_ALLOW_SIMDMAT
-            and (not eff_per_slot)
-            and (num_tok >= 4)
-            and _METAL_BUCKET_SIMDMAT.get(num_tok, False)
-        )
+        if num_tok in _METAL_BUCKET_SIMDMAT:
+            want_simdmat = _METAL_BUCKET_SIMDMAT[num_tok]
+        else:
+            n_exp_bank = int(bank.is_hot_lut.shape[0])
+            want_simdmat = (
+                select_metal_moe_bucket_kernel_deterministic(num_tok, n_exp_bank, top_k, inter_dim)
+                == "simdgroup_matrix"
+            )
+        eff_simdmat = _METAL_ALLOW_SIMDMAT and (not eff_per_slot) and (num_tok >= 4) and want_simdmat
 
     if eff_simdmat:
         if num_slots > 1024:
