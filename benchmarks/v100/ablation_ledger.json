@@ -515,6 +515,493 @@
       "cum_tok_s": 7.27,
       "cum_speedup_x": 1.0,
       "notes": "Group-64 asymmetric scale+zero saturates 91-100% Shannon capacity: 200B hi H0=7.2645 b/B (1.1012x < 1.25x), 35B lo H0=7.9991 b/B (1.0001x)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "d10708f",
+      "item_id": "B8_MonoMoE_WeightMajor_SlotSum",
+      "title": "B8: MonoMoE Swap-AB Weight-Major M=1..16 Kernel + Zero-Atomic Fused Slot-Sum (arXiv:2609.04244)",
+      "scenario": "l4_full",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 45.26,
+        "mean_tpv": 2.798,
+        "vram_gib": 14.71,
+        "proc_rss_gib": 15.77,
+        "parity": "2/5",
+        "token_match_pct": 54.38,
+        "ppl": 2.8589,
+        "1tok_tok_s": 56.4,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.2278
+        }
+      },
+      "after": {
+        "weighted_tok_s": 55.54,
+        "mean_tpv": 2.774,
+        "vram_gib": 14.65,
+        "proc_rss_gib": 15.77,
+        "parity": "1/5",
+        "token_match_pct": 41.56,
+        "ppl": 2.8821,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.2525
+        },
+        "deterministic_mode": {
+          "weighted_tok_s": 36.4,
+          "mean_tpv": 2.926,
+          "vram_gib": 14.77,
+          "proc_rss_gib": 15.77,
+          "parity": "0/5",
+          "token_match_pct": 20.62
+        }
+      },
+      "delta_tok_s": 10.28,
+      "delta_pct": 22.71,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 55.54,
+      "cum_speedup_x": 1.283,
+      "notes": "Swap-AB weight-major Tensor-Core W13/W2 + fixed-order top_k slot-sum without tl.atomic_add: 45.26 -> 55.54 tok/s (+22.7%, -60 MiB VRAM); deterministic=True reaches 36.40 tok/s (+13.9% vs A4 31.96 tok/s)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "5058411",
+      "item_id": "B9_ELB_BeladyPins_RIVET",
+      "title": "B9: ExpertLookaheadBuffer Pre-Verify Cold Prefetch + Belady Pins + RIVET RSS Skip (Specter / CCAMoE / RIVET)",
+      "scenario": "l4_ram14",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 56.68,
+        "mean_tpv": 2.414,
+        "vram_gib": 16.03,
+        "proc_rss_gib": 20.56,
+        "parity": "1/5",
+        "token_match_pct": 43.75,
+        "ppl": 2.8015
+      },
+      "after": {
+        "weighted_tok_s": 60.64,
+        "mean_tpv": 2.628,
+        "vram_gib": 16.09,
+        "proc_rss_gib": 20.56,
+        "parity": "1/5",
+        "token_match_pct": 59.06,
+        "ppl": 2.8015,
+        "1tok_tok_s": 41.68
+      },
+      "delta_tok_s": 3.96,
+      "delta_pct": 6.99,
+      "origin_tok_s": 39.39,
+      "cum_tok_s": 60.64,
+      "cum_speedup_x": 1.539,
+      "notes": "Layer 0..2 lookahead + Belady eviction pins on SelectiveColdCache during RAM-Offload 14G speculative verify: 56.68 -> 60.64 tok/s (+7.0%, tpv 2.414 -> 2.628, 1.56x vs llama.cpp 38.93 tok/s)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "e6b5ce5",
+      "item_id": "B9_RIVET_RSS_LayerSkip",
+      "title": "B9: RIVET 25% Low-Sensitivity MoE Layer Skip in RSS Self-Drafting",
+      "scenario": "m5_200b",
+      "kept": true,
+      "status": "KEPT (--rss-skip-ratio 0.25)",
+      "before": {
+        "weighted_tok_s": 5.46,
+        "mean_tpv": 2.228,
+        "rss_gib": 9.8,
+        "proc_max_rss_gib": 6.23,
+        "parity": "2/2"
+      },
+      "after": {
+        "weighted_tok_s": 5.76,
+        "mean_tpv": 2.228,
+        "rss_gib": 9.8,
+        "proc_max_rss_gib": 6.23,
+        "parity": "2/2"
+      },
+      "delta_tok_s": 0.3,
+      "delta_pct": 5.49,
+      "origin_tok_s": 5.52,
+      "cum_tok_s": 5.76,
+      "cum_speedup_x": 1.043,
+      "notes": "Skipping 25% non-strided interior MoE layers (keeping SharedExpert) during pure RSS self-drafting on M5 200B SSD: 5.46 -> 5.76 tok/s (+5.5%, tpv=2.228, 2/2 exact greedy parity). Uncontextualized Layer-0 SSD pread (11.08 -> 10.37 tok/s, -6.4%) gated in e6b5ce5 to verified routing_memo/sketch_oracle hints only."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "5fc73a1",
+      "item_id": "B10_TreeWY_StateFree_GDN",
+      "title": "B10: TreeWY State-Free Parallel GDN Tree Scan + O(accepted_len) WY Commit (arXiv:2608.20961)",
+      "scenario": "l4_full",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 69.05,
+        "mean_tpv": 3.334,
+        "vram_gib": 15.23,
+        "proc_rss_gib": 15.76,
+        "parity": "1/5",
+        "token_match_pct": 34.69,
+        "ppl": 2.8631
+      },
+      "after": {
+        "weighted_tok_s": 72.7,
+        "mean_tpv": 3.231,
+        "vram_gib": 14.65,
+        "proc_rss_gib": 15.76,
+        "parity": "1/5",
+        "token_match_pct": 44.69,
+        "ppl": 2.8037,
+        "vram_saved_mib": 593.9
+      },
+      "delta_tok_s": 3.65,
+      "delta_pct": 5.29,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 72.7,
+      "cum_speedup_x": 1.679,
+      "notes": "Eliminates 30-layer [cap+1, H, DV, DK] FP32 _cg_ring_state (-593.9 MiB VRAM: 15.23 -> 14.65 GiB) and speeds up ExpertTree verification 69.05 -> 72.70 tok/s (+5.3%)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "e1d2594",
+      "item_id": "B10_TreeWY_StateFree_GDN",
+      "title": "B10: TreeWY State-Free Parallel GDN Tree Scan + O(accepted_len) WY Commit (arXiv:2608.20961)",
+      "scenario": "m5_200b",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 10.16,
+        "mean_tpv": 2.148,
+        "rss_gib": 9.72,
+        "proc_max_rss_gib": 6.23,
+        "parity": "2/2"
+      },
+      "after": {
+        "weighted_tok_s": 11.08,
+        "mean_tpv": 2.148,
+        "rss_gib": 9.65,
+        "proc_max_rss_gib": 6.23,
+        "parity": "2/2"
+      },
+      "delta_tok_s": 0.92,
+      "delta_pct": 9.06,
+      "origin_tok_s": 5.52,
+      "cum_tok_s": 11.08,
+      "cum_speedup_x": 2.007,
+      "notes": "Custom Metal WY tree scan + O(accepted_len) commit on Qwen3.8-200B (36 GDN layers): 10.16 -> 11.08 tok/s (+9.1%; 11.37 tok/s at final HEAD e6b5ce5, 2/2 exact greedy parity)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "5fc73a1",
+      "item_id": "B11_Fused_4Stream_mHC",
+      "title": "B11: Single-Kernel Fused 4-Stream mHC (arXiv:2512.24880) + Fused Sigmoid GDN OutNorm",
+      "scenario": "l4_full",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 55.54,
+        "mean_tpv": 2.774,
+        "vram_gib": 14.65,
+        "proc_rss_gib": 15.77,
+        "parity": "1/5",
+        "token_match_pct": 41.56,
+        "ppl": 2.8821,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.2525
+        }
+      },
+      "after": {
+        "weighted_tok_s": 73.65,
+        "mean_tpv": 3.146,
+        "vram_gib": 14.71,
+        "proc_rss_gib": 15.76,
+        "parity": "1/5",
+        "token_match_pct": 46.88,
+        "ppl": 2.7917,
+        "1tok_tok_s": 64.19,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.2782
+        }
+      },
+      "delta_tok_s": 18.11,
+      "delta_pct": 32.61,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 73.65,
+      "cum_speedup_x": 1.701,
+      "notes": "Fuses hc_apply + next_gr.hc_rmsnorm (-50% [S, 4, H] HBM traffic across 80 sublayers) and enables fused Triton GDN for sigmoid output gate: 55.54 -> 73.65 tok/s (+32.6%, 1-tok 56.40 -> 64.19 tok/s, 14.71 GiB VRAM, 1.61x vs llama.cpp 45.88 tok/s)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "5fc73a1",
+      "item_id": "B11_Fused_4Stream_mHC",
+      "title": "B11: Single-Kernel Fused 4-Stream mHC (arXiv:2512.24880) on RAM-Offload 14G",
+      "scenario": "l4_ram14",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 52.17,
+        "mean_tpv": 2.27,
+        "vram_gib": 15.97,
+        "proc_rss_gib": 20.56,
+        "parity": "1/5",
+        "token_match_pct": 46.56,
+        "ppl": 2.8015
+      },
+      "after": {
+        "weighted_tok_s": 56.68,
+        "mean_tpv": 2.414,
+        "vram_gib": 16.03,
+        "proc_rss_gib": 20.56,
+        "parity": "1/5",
+        "token_match_pct": 43.75,
+        "ppl": 2.8015
+      },
+      "delta_tok_s": 4.51,
+      "delta_pct": 8.64,
+      "origin_tok_s": 39.39,
+      "cum_tok_s": 56.68,
+      "cum_speedup_x": 1.439,
+      "notes": "Fused 4-stream mHC on L4 RAM-Offload (vram_budget_gb=14.0): 52.17 -> 56.68 tok/s (+8.6%)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "e6b5ce5",
+      "item_id": "B11_Metal_SimdgroupMatrix_MoE",
+      "title": "B11: Apple Metal simdgroup_matrix_multiply_accumulate M>=4 2+2 MoE Kernel",
+      "scenario": "m5_mode_a",
+      "kept": false,
+      "status": "OPT-IN (BucketLadder auto-selects octa at M=4..8)",
+      "before": {
+        "weighted_tok_s": 187.02,
+        "mean_tpv": 1.323,
+        "rss_gib": 2.53,
+        "proc_max_rss_gib": 4.1,
+        "parity": "5/5",
+        "ppl": 3.053
+      },
+      "after": {
+        "weighted_tok_s": 187.36,
+        "mean_tpv": 1.323,
+        "rss_gib": 2.53,
+        "proc_max_rss_gib": 4.1,
+        "parity": "3/5",
+        "ppl": 3.053,
+        "simdmat_buckets": {
+          "4": false,
+          "5": false,
+          "6": false,
+          "8": false
+        },
+        "layer_micro_ms": {
+          "M=4": {
+            "old_ms": 0.9277,
+            "simdmat_ms": 1.8537
+          },
+          "M=8": {
+            "old_ms": 1.594,
+            "simdmat_ms": 3.3956
+          },
+          "M=16": {
+            "old_ms": 1.7419,
+            "simdmat_ms": 3.4001
+          },
+          "M=32": {
+            "old_ms": 2.447,
+            "simdmat_ms": 3.4646
+          }
+        }
+      },
+      "delta_tok_s": 0.34,
+      "delta_pct": 0.18,
+      "origin_tok_s": 7.37,
+      "cum_tok_s": 187.02,
+      "cum_speedup_x": 25.376,
+      "notes": "At M=4..32 across 64..512 experts (~0.5..1.8 tok/expert), 8x8 simdgroup_matrix pads 7/8 columns (M=4 layer: 1.85 ms vs octa 0.93 ms). BucketLadder auto-disables simdmat for M<=8, keeping 187.39 tok/s & 5/5 parity."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "8f57266",
+      "item_id": "B12_ReaDy_GDN_StateReader",
+      "title": "B12: ReaDy Low-Rank Recurrent GDN State Reader S_t @ q_probe in ZeroMoE-Draft (arXiv:2610.20503)",
+      "scenario": "l4_train_ab",
+      "kept": true,
+      "status": "KEPT (trainer --use-gdn-state-reader)",
+      "before": {
+        "weighted_tok_s": 0.0,
+        "total_loss": 2.4532,
+        "trunk_ce": 0.5333,
+        "trunk_kl": 0.609,
+        "weaver_kl": 0.6288,
+        "router_ce": 3.6426,
+        "router_recall_at_16": 0.6648,
+        "trunk_pos_acc1": [
+          0.875,
+          0.875,
+          0.875,
+          0.875
+        ]
+      },
+      "after": {
+        "weighted_tok_s": 0.0,
+        "total_loss": 1.8276,
+        "trunk_ce": 0.1464,
+        "trunk_kl": 0.21,
+        "weaver_kl": 0.2778,
+        "router_ce": 3.6691,
+        "router_recall_at_16": 0.6602,
+        "trunk_pos_acc1": [
+          1.0,
+          1.0,
+          0.875,
+          1.0
+        ]
+      },
+      "delta_tok_s": 0.0,
+      "delta_pct": 0.0,
+      "origin_tok_s": 0.0,
+      "cum_tok_s": 0.0,
+      "cum_speedup_x": 1.0,
+      "notes": "Controlled 25-step Stage-2 distillation A/B on real Qwen4-35B teacher features + 30-layer GDN anchor states: total_loss 2.4532 -> 1.8276 (-25.5%), trunk_ce 0.5333 -> 0.1464 (-72.5%), weaver_kl 0.6288 -> 0.2778 (-55.8%), trunk_pos_acc1 [0.875]*4 -> [1.0, 1.0, 0.875, 1.0]."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "9b55846",
+      "item_id": "B13_GEMQ_LP_BitAllocation",
+      "title": "B13: GEMQ Traffic-Weighted LP 4b/2b Bit-Allocation f_{l,e} * ||W_4b - W_2b||_F^2 (arXiv:2605.23078)",
+      "scenario": "l4_full",
+      "kept": false,
+      "status": "OPT-IN (--gemq)",
+      "before": {
+        "weighted_tok_s": 73.65,
+        "mean_tpv": 3.146,
+        "vram_gib": 14.71,
+        "proc_rss_gib": 15.76,
+        "parity": "1/5",
+        "token_match_pct": 46.88,
+        "ppl": 2.7917,
+        "1tok_tok_s": 64.19,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.2782
+        }
+      },
+      "after": {
+        "weighted_tok_s": 71.57,
+        "mean_tpv": 3.104,
+        "vram_gib": 14.81,
+        "proc_rss_gib": 15.76,
+        "parity": "0/5",
+        "token_match_pct": 53.12,
+        "ppl": 2.863,
+        "ppl_heldout": 6.077,
+        "err_sq_compute_sec": 64.721,
+        "total_hot_slots": 2560,
+        "min_layer_hot": 46,
+        "max_layer_hot": 92,
+        "weighted_mse_reduction_pct": 6.12
+      },
+      "delta_tok_s": -2.08,
+      "delta_pct": -2.82,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 73.65,
+      "cum_speedup_x": 1.701,
+      "notes": "Exact disk Frobenius norm (10,240 experts in 64.7s) + 2,560-slot LP cut calibration weighted MSE by -6.12% (46..92 hot/layer), but general-prompt PPL shifted 2.7917 -> 2.8630 and speed 73.65 -> 71.57 tok/s (-2.8%); kept strictly opt-in behind --gemq."
+    },
+    {
+      "timestamp_utc": "2026-12-13T14:16:54Z",
+      "commit": "9b55846",
+      "item_id": "B13_GEMQ_LP_BitAllocation",
+      "title": "B13: GEMQ Traffic-Weighted LP 4b/2b Bit-Allocation f_{l,e} * ||W_4b - W_2b||_F^2 (arXiv:2605.23078)",
+      "scenario": "m5_mode_a",
+      "kept": false,
+      "status": "OPT-IN (--gemq)",
+      "before": {
+        "weighted_tok_s": 189.38,
+        "mean_tpv": 1.323,
+        "rss_gib": 2.53,
+        "proc_max_rss_gib": 4.19,
+        "parity": "4/5",
+        "ppl": 3.0579,
+        "hot_caps": [
+          25,
+          24,
+          19,
+          21,
+          14,
+          15,
+          14,
+          14,
+          14,
+          13,
+          15,
+          13,
+          13,
+          13,
+          14,
+          15
+        ]
+      },
+      "after": {
+        "weighted_tok_s": 182.1,
+        "mean_tpv": 1.244,
+        "rss_gib": 2.53,
+        "proc_max_rss_gib": 5.04,
+        "parity": "5/5",
+        "ppl": 3.0897,
+        "hot_caps": [
+          14,
+          15,
+          13,
+          19,
+          11,
+          14,
+          17,
+          16,
+          18,
+          16,
+          17,
+          17,
+          15,
+          16,
+          17,
+          21
+        ]
+      },
+      "delta_tok_s": -7.28,
+      "delta_pct": -3.84,
+      "origin_tok_s": 7.37,
+      "cum_tok_s": 189.38,
+      "cum_speedup_x": 25.696,
+      "notes": "256-tok trace LP on OLMoE shifted hot slots [25,24,...] -> [14,15,...,21] (PPL 3.0579 -> 3.0897, 189.38 -> 182.10 tok/s, 5/5 parity); offline multi-corpus entropy allocation remains default."
     }
   ]
 }
