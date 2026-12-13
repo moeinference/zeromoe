@@ -310,6 +310,49 @@ class _DFlashLayer:
         h = h + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
         return h
 
+    def forward_block_mlx_fused_kv(self, h: Any, ctx_h: Any, cos_all: Any, sin_all: Any) -> Any:
+        """SpecMoE fused `x_kv = concat([ctx_h, x])` on MLX: runs `k_proj`/`v_proj` + RoPE ONCE per layer."""
+        s_len = int(ctx_h.shape[0])
+        b_len = int(h.shape[0])
+        x = self.in_norm(h)
+        q = self.q_norm(self.q_proj(x).reshape(b_len, self.n_q, self.hd))
+        q = _apply_rope(q, cos_all[s_len:], sin_all[s_len:], backend="mlx")
+
+        x_kv = mx.concatenate([ctx_h, x], axis=0)
+        k_new = self.k_norm(self.k_proj(x_kv).reshape(s_len + b_len, self.n_kv, self.hd))
+        k_new = _apply_rope(k_new, cos_all, sin_all, backend="mlx")
+        v_new = self.v_proj(x_kv).reshape(s_len + b_len, self.n_kv, self.hd)
+
+        k_c = k_new[:s_len]
+        v_c = v_new[:s_len]
+        if self._k_ctx is None:
+            self._k_ctx = k_c
+            self._v_ctx = v_c
+        else:
+            self._k_ctx = mx.concatenate([self._k_ctx, k_c], axis=0)
+            self._v_ctx = mx.concatenate([self._v_ctx, v_c], axis=0)
+        self._ctx_len = int(self._k_ctx.shape[0])
+
+        k_hist = self._k_ctx
+        v_hist = self._v_ctx
+        if self.sliding_window > 0 and self._ctx_len > self.sliding_window:
+            k_hist = k_hist[-self.sliding_window :]
+            v_hist = v_hist[-self.sliding_window :]
+        k_all = mx.concatenate([k_hist, k_new[s_len:]], axis=0)
+        v_all = mx.concatenate([v_hist, v_new[s_len:]], axis=0)
+
+        scale = self.hd**-0.5
+        q_m = mx.transpose(q, (1, 0, 2))[None, :, :, :]
+        k_m = mx.transpose(k_all, (1, 0, 2))[None, :, :, :]
+        v_m = mx.transpose(v_all, (1, 0, 2))[None, :, :, :]
+        attn_out = mx.fast.scaled_dot_product_attention(q_m, k_m, v_m, scale=scale)[0]
+        attn_out = mx.transpose(attn_out, (1, 0, 2)).reshape(b_len, self.n_q * self.hd)
+        h = h + self.o_proj(attn_out)
+        h2 = self.post_norm(h)
+        g = self.gate_proj(h2)
+        u = self.up_proj(h2)
+        return h + self.down_proj((g * mx.sigmoid(g)) * u)
+
     def forward_block(self, h: Any, cos_blk: Any, sin_blk: Any) -> Any:
         b_len = int(h.shape[0])
         x = self.in_norm(h)
@@ -706,6 +749,54 @@ class DFlashRunner:
             probs_2d = [[float(p) for p in row] for row in p_list]
             return toks_2d, probs_2d
 
+        if self.backend == "mlx" and captured_layers and eff_n > 0:
+            max_cg_k = self.cfg.block_size - 1
+            k_want = min(max_cg_k, int(max_k)) if max_k is not None else max_cg_k
+            if k_want <= 0:
+                self.ingest_target_features(captured_layers, n_valid=eff_n)
+                return [], []
+            if path_indices is not None and path_indices != list(range(eff_n)):
+                idx_m = mx.array(path_indices, dtype=mx.int32)
+                sel_caps = [t[idx_m] for t in captured_layers]
+                cat = mx.concatenate(sel_caps, axis=-1)[:eff_n]
+            else:
+                cat = mx.concatenate(captured_layers, axis=-1)[:eff_n]
+            s_len = int(cat.shape[0])
+            ctx_h = self.hidden_norm(self.fc(cat))
+            b_len = k_want + 1
+            blk_ids = [int(anchor_token)] + [self.cfg.mask_token_id] * k_want
+            lookup_fn = getattr(self.model, "lookup_token_embeddings", self.model.embed_tokens)
+            h = lookup_fn(blk_ids)
+            cos_all, sin_all = _rope_cos_sin(
+                self._ctx_pos,
+                s_len + b_len,
+                self.cfg.head_dim,
+                self.cfg.rope_theta,
+                backend="mlx",
+                device=self.device,
+            )
+            for layer in self.layers:
+                h = layer.forward_block_mlx_fused_kv(h, ctx_h, cos_all, sin_all)
+            self._ctx_pos += s_len
+            h_out = self.norm(h[1:])
+            logits = self.model.project_logits(h_out, subset_wt=self.fr_head._subset_wt, already_normed=True)
+            lf = logits.astype(mx.float32)
+            lse = mx.logsumexp(lf, axis=-1, keepdims=True)
+            probs_all = mx.exp(lf - lse)
+            mx.eval(probs_all)
+            p_np = np.asarray(probs_all, dtype=np.float32)
+            id_lut = self.fr_head._active_ids_np
+            b_eff = min(b_use, p_np.shape[-1])
+            part = np.argpartition(-p_np, b_eff - 1, axis=-1)[:, :b_eff]
+            row_idx = np.arange(p_np.shape[0])[:, None]
+            order = np.argsort(-p_np[row_idx, part], axis=-1)
+            top_ids = part[row_idx, order]
+            top_ps = p_np[row_idx, top_ids]
+            return (
+                [[int(id_lut[i]) for i in row] for row in top_ids.tolist()],
+                [[float(p) for p in row] for row in top_ps.tolist()],
+            )
+
         if path_indices is not None and captured_layers and path_indices != list(range(eff_n)):
             if self.backend == "mlx":
                 idx_m = mx.array(path_indices, dtype=mx.int32)
@@ -824,7 +915,8 @@ class DFlashRunner:
 
         b_len = k_want + 1
         blk_ids = [int(anchor_token)] + [self.cfg.mask_token_id] * k_want
-        h = self.model.embed_tokens(blk_ids)
+        lookup_fn = getattr(self.model, "lookup_token_embeddings", self.model.embed_tokens)
+        h = lookup_fn(blk_ids)
         cos_b, sin_b = _rope_cos_sin(
             self._ctx_pos, b_len, self.cfg.head_dim, self.cfg.rope_theta, backend=self.backend, device=self.device
         )

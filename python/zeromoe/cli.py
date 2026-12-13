@@ -121,10 +121,25 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
     hw = probe_hardware()
     strict = bool(args.strict_int4 or (args.profile and normalize_checkpoint_profile(args.profile) == "L"))
+    eff_mix_ratio = getattr(args, "mix_hbm_ratio", None)
     if args.slab and Path(args.slab).exists() and (Path(args.slab) / "manifest.json").exists():
         m = ZMoeManifest.load(Path(args.slab))
+        eff_prof = normalize_checkpoint_profile(args.profile or m.profile, hi_only=m.hi_only)
+        full_4b_bytes = m.num_layers * m.num_experts * m.layout["hot_4bit_expert_bytes"]
+        if (
+            eff_mix_ratio is None
+            and eff_prof == "M"
+            and (not strict)
+            and (not m.hi_only)
+            and args.memory_budget_gb is None
+            and args.vram_budget_gb is None
+            and full_4b_bytes >= (2 << 30)
+        ):
+            eff_mix_ratio = 0.25
         dense_b = (Path(args.slab) / "dense.safetensors").stat().st_size
         plan = plan_tier_allocation(
             hw,
@@ -139,9 +154,19 @@ def cmd_plan(args: argparse.Namespace) -> int:
             strict_int4=strict or (m.profile == "L" and args.profile is None),
             hi_only=m.hi_only,
         )
+        n_exp = m.num_experts
         title = m.model_id
     else:
         lay = ExpertRecordLayout.from_dims(2048, 768)
+        eff_prof = normalize_checkpoint_profile(args.profile or "M")
+        if (
+            eff_mix_ratio is None
+            and eff_prof == "M"
+            and (not strict)
+            and args.memory_budget_gb is None
+            and args.vram_budget_gb is None
+        ):
+            eff_mix_ratio = 0.25
         plan = plan_tier_allocation(
             hw,
             num_layers=48,
@@ -154,9 +179,33 @@ def cmd_plan(args: argparse.Namespace) -> int:
             vram_budget_gb=args.vram_budget_gb,
             strict_int4=strict,
         )
+        n_exp = 512
         title = args.slab or "Qwen/Qwen3.8-Flash-Next-FP8 (48L x 512E)"
 
-    print(json.dumps({"target": title, "hardware": asdict(hw), "tier_plan": asdict(plan)}, indent=2))
+    if (
+        eff_mix_ratio is not None
+        and 0.0 < float(eff_mix_ratio) < 1.0
+        and plan.tier2_ssd_experts_per_layer == 0
+        and plan.hot_4bit_slots_per_layer == n_exp
+    ):
+        want_hot = max(0, min(n_exp, int(round(n_exp * float(eff_mix_ratio)))))
+        plan = replace(
+            plan,
+            hot_4bit_slots_per_layer=want_hot,
+            warm_2bit_slots_per_layer=n_exp - want_hot,
+        )
+
+    print(
+        json.dumps(
+            {
+                "target": title,
+                "mix_hbm_hot_ratio": eff_mix_ratio,
+                "hardware": asdict(hw),
+                "tier_plan": asdict(plan),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 

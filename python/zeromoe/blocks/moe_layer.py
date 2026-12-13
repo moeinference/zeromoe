@@ -285,7 +285,11 @@ class TieredMoELayer:
             self.cuda_bank.cold_s2[w_slot].copy_(torch.from_numpy(ce.w2_scale))
             self.cuda_bank.cold_z2[w_slot].copy_(torch.from_numpy(ce.w2_zero))
         self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
-        self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+        new_mask = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+        if self._resident_mask_dev is not None and self._resident_mask_dev.shape == new_mask.shape:
+            self._resident_mask_dev.copy_(new_mask)
+        else:
+            self._resident_mask_dev = new_mask
 
     def apply_hot_warm_swaps(
         self,
@@ -323,7 +327,11 @@ class TieredMoELayer:
         self.cuda_bank.tier_map.copy_(torch.as_tensor(tmap_np, device=dev, dtype=torch.int32))
         if self.cuda_bank.cache_map is not None:
             self.cuda_bank.cache_map.fill_(-1)
-        self._resident_mask_dev = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+        new_mask = torch.as_tensor(tmap_np != TIER_SSD_SENTINEL, device=dev, dtype=torch.bool)
+        if self._resident_mask_dev is not None and self._resident_mask_dev.shape == new_mask.shape:
+            self._resident_mask_dev.copy_(new_mask)
+        else:
+            self._resident_mask_dev = new_mask
 
     def predict_expert_ids(self, normed_x: Any) -> list[int]:
         """Lightweight router lookahead used by `HybridMoEModel` (`l -> l+1` async NVMe `F_RDADVISE`)."""

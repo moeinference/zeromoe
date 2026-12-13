@@ -28,6 +28,7 @@ from zeromoe.checkpoints import (
     PrepackedInt4Weight,
     ZMoeManifest,
     load_dense_trunk,
+    normalize_checkpoint_profile,
     profile_to_runtime_policy,
 )
 from zeromoe.hw_profile import _detect_darwin_reclaimable_bytes, plan_tier_allocation, probe_hardware
@@ -62,6 +63,7 @@ def load_hybrid_moe_from_zmoe(
     """Load dense trunk, plan 3-tier allocation (`L`/`M`/`S` profile), and construct `HybridMoEModel`."""
     sdir = Path(slab_dir)
     manifest = ZMoeManifest.load(sdir)
+    eff_prof = normalize_checkpoint_profile(profile or manifest.profile, hi_only=manifest.hi_only)
     eff_policy = (
         profile_to_runtime_policy(profile, fallback_manifest_profile=manifest.profile)
         if (policy == "auto" and profile is not None)
@@ -101,6 +103,23 @@ def load_hybrid_moe_from_zmoe(
     )
     default_kv_gb = 0.35 if is_hybrid_recurrent else 1.25
     kv_res = default_kv_gb if memory_budget_gb is None else min(default_kv_gb, max(0.0, memory_budget_gb * 0.08))
+    # Profile M (`Mixed 4/2-bit Zipf`, default `zmoe run`): activate MixMoE 25/75 (`25% Hot-4b + 75% Cold-2b`, 2.50 b/w)
+    # automatically whenever full 4-bit weights exceed 2 GiB and no explicit budget/ratio override was supplied, so
+    # `Profile M` never silently degrades into full 4-bit `Profile L` on 24 GB GPUs or Unified Memory Macs.
+    full_4b_bytes = manifest.num_layers * manifest.num_experts * manifest.layout["hot_4bit_expert_bytes"]
+    eff_mix_ratio = mix_hbm_hot_ratio
+    if (
+        eff_mix_ratio is None
+        and eff_prof == "M"
+        and eff_policy == "auto"
+        and not manifest.hi_only
+        and memory_budget_gb is None
+        and vram_budget_gb is None
+        and not cold_ssd
+        and full_4b_bytes >= 2 * (1024**3)
+    ):
+        eff_mix_ratio = 0.25
+
     budget_plan = plan_tier_allocation(
         hw,
         num_layers=manifest.num_layers,
@@ -116,7 +135,7 @@ def load_hybrid_moe_from_zmoe(
         nested_4bit=(eff_policy == "nested-4bit") and not manifest.hi_only,
         hi_only=manifest.hi_only,
         reclaimable_bytes=pre_load_reclaim,
-        mix_hbm_hot_ratio=mix_hbm_hot_ratio,
+        mix_hbm_hot_ratio=eff_mix_ratio,
     )
 
     # Auto-enable CUDA pinned UVA whenever discrete-GPU Mode A spills warm/nested-lo slots out of VRAM
@@ -127,7 +146,7 @@ def load_hybrid_moe_from_zmoe(
         and budget_plan.warm_2bit_slots_per_layer > 0
     )
     eff_uva = is_nested_cuda or (
-        (mix_hbm_hot_ratio is None)
+        (eff_mix_ratio is None)
         and (
             use_cuda_uva_for_warm
             or (

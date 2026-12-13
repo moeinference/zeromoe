@@ -1,0 +1,178 @@
+"""Regression tests verifying 100% unification of MixMoE, ExpertFlow, and SpecMoE without silent fallbacks."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from tests.test_blocks_and_models import _build_synthetic_qwen4_slab
+from zeromoe.cli import cmd_plan
+from zeromoe.kernels import cuda_dense_int4
+from zeromoe.models.model import HybridMoEModel
+from zeromoe.roofline import compute_roofline_prefetch_cap
+from zeromoe.speculate.dflash_runner import HAS_MLX, DFlashConfig, _DFlashLayer, _rope_cos_sin
+from zeromoe.speculate.engine import MoESpecEngine
+
+
+def test_cmd_plan_profile_m_enables_mixmoe_25_75_by_default(capsys: pytest.CaptureFixture[str]) -> None:
+    args = argparse.Namespace(
+        slab=None,
+        profile="M",
+        strict_int4=False,
+        memory_budget_gb=None,
+        vram_budget_gb=None,
+        mix_hbm_ratio=None,
+    )
+    rc = cmd_plan(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mix_hbm_hot_ratio"] == pytest.approx(0.25)
+
+
+def test_set_deterministic_propagates_to_dense_int4(tmp_path: Path) -> None:
+    slab = tmp_path / "det_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu")
+    try:
+        model.set_deterministic(True)
+        assert cuda_dense_int4._DENSE_DETERMINISTIC_FP32 is True
+        # M=1 sequential vs M=4 batch parity
+        model.reset_cache()
+        lg_m4 = model.forward([1, 2, 3, 4])
+        model.reset_cache()
+        lg_seq = [model.forward([t])[0] for t in [1, 2, 3, 4]]
+        for step_i in range(4):
+            diff = float((lg_m4[step_i] - lg_seq[step_i]).abs().max().item())
+            assert diff < 2e-3
+            assert int(lg_m4[step_i].argmax().item()) == int(lg_seq[step_i].argmax().item())
+    finally:
+        model.set_deterministic(False)
+        assert cuda_dense_int4._DENSE_DETERMINISTIC_FP32 is False
+
+
+def test_roofline_prefetch_cap_bounds_multitoken_pcie(tmp_path: Path) -> None:
+    slab = tmp_path / "rf_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu", mix_hbm_hot_ratio=0.25)
+    cap_m1 = compute_roofline_prefetch_cap(model, 1, max_stage_cap=48, device_mem_gb_s=300.0, pcie_gb_s=12.5)
+    cap_m8 = compute_roofline_prefetch_cap(model, 8, max_stage_cap=48, device_mem_gb_s=300.0, pcie_gb_s=12.5)
+    assert 4 <= cap_m1 <= 48
+    assert 6 <= cap_m8 <= 48
+
+
+def test_rebalance_hot_experts_preserves_cg_graphs(tmp_path: Path) -> None:
+    slab = tmp_path / "reb_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu", mix_hbm_hot_ratio=0.5)
+    sentinel_graph = ("fake_graph", None, None, None)
+    model._cg_graphs[(1, False, 0)] = sentinel_graph
+    # Force high LFU hits on warm experts so a real hot/warm swap executes
+    for l_idx in range(len(model.blocks)):
+        tmap = model.pool.tier_map[l_idx]
+        warm_eids = [e for e in range(model.pool.num_experts) if tmap[e] <= -2]
+        for _ in range(12):
+            model.pool.lfu.record_layer(l_idx, warm_eids)
+    n_swaps = model.rebalance_hot_experts(hysteresis=1)
+    assert n_swaps > 0
+    assert model._cg_graphs.get((1, False, 0)) is sentinel_graph
+
+
+def test_ecogate_gates_low_prob_native_mtp_drafts(tmp_path: Path) -> None:
+    slab = tmp_path / "mtp_eco.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu")
+    eng = MoESpecEngine(model, max_draft_tokens=4, max_mtp_draft_tokens=4, tree_mode="off")
+
+    class _LowProbMTPStub:
+        class _Gate:
+            @staticmethod
+            def accepts(prob: float, depth: int) -> bool:
+                _ = (prob, depth)
+                return True
+
+        gate = _Gate()
+
+        def prepare_prompt(self, prompt_tokens: list[int]) -> None:
+            _ = prompt_tokens
+
+        def reset_state(self) -> None:
+            pass
+
+        def export_state(self) -> Any:
+            return None
+
+        def import_state(self, state: Any) -> None:
+            _ = state
+
+        def draft_topk(
+            self, prev_hidden: Any, cur_token: int, *, max_k: int = 3, top_b: int = 4
+        ) -> tuple[list[list[int]], list[list[float]]]:
+            _ = (prev_hidden, cur_token, top_b)
+            # Extremely low probability (0.01) -> EcoTruncationGate must truncate to 0 draft tokens!
+            return [[3] for _ in range(max_k)], [[0.01] for _ in range(max_k)]
+
+    eng.mtp_runner = _LowProbMTPStub()  # type: ignore[assignment]
+    res = eng.generate([1, 2, 3], max_new_tokens=4, use_radix_cache=False)
+    assert len(res.output_tokens) == 4
+    assert res.mtp_drafted == 0
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX required")
+def test_mlx_dflash_fused_kv_matches_sequential_and_keeps_token_history(tmp_path: Path) -> None:
+    import mlx.core as mx
+
+    slab = tmp_path / "df_mlx.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    model = HybridMoEModel.from_zmoe(slab, backend="mlx")
+    _ = model.forward([1, 2, 3])
+    hist_before = list(model._token_history)
+    _ = model.lookup_token_embeddings([4, 99, 99])
+    assert list(model._token_history) == hist_before
+
+    rng = np.random.default_rng(42)
+    cfg = DFlashConfig(
+        num_hidden_layers=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        block_size=4,
+        mask_token_id=7,
+        target_layer_ids=(0, 1),
+        sliding_window=0,
+        layer_types=("full_attention",),
+    )
+    w: dict[str, np.ndarray] = {
+        "layers.0.input_layernorm.weight": np.ones((32,), dtype=np.float32),
+        "layers.0.post_attention_layernorm.weight": np.ones((32,), dtype=np.float32),
+        "layers.0.self_attn.q_norm.weight": np.ones((8,), dtype=np.float32),
+        "layers.0.self_attn.k_norm.weight": np.ones((8,), dtype=np.float32),
+        "layers.0.self_attn.q_proj.weight": rng.standard_normal((32, 32)).astype(np.float32) * 0.05,
+        "layers.0.self_attn.k_proj.weight": rng.standard_normal((16, 32)).astype(np.float32) * 0.05,
+        "layers.0.self_attn.v_proj.weight": rng.standard_normal((16, 32)).astype(np.float32) * 0.05,
+        "layers.0.self_attn.o_proj.weight": rng.standard_normal((32, 32)).astype(np.float32) * 0.05,
+        "layers.0.mlp.gate_proj.weight": rng.standard_normal((64, 32)).astype(np.float32) * 0.05,
+        "layers.0.mlp.up_proj.weight": rng.standard_normal((64, 32)).astype(np.float32) * 0.05,
+        "layers.0.mlp.down_proj.weight": rng.standard_normal((32, 64)).astype(np.float32) * 0.05,
+    }
+    l_seq = _DFlashLayer(0, w, cfg, backend="mlx", device=None)
+    l_fus = _DFlashLayer(0, w, cfg, backend="mlx", device=None)
+
+    ctx_h = mx.array(rng.standard_normal((3, 32)).astype(np.float16))
+    blk_h = mx.array(rng.standard_normal((4, 32)).astype(np.float16))
+    cos_all, sin_all = _rope_cos_sin(0, 7, 8, 10000.0, backend="mlx", device=None)
+
+    l_seq.append_context_kv(ctx_h, cos_all[:3], sin_all[:3])
+    out_seq = l_seq.forward_block(blk_h, cos_all[3:], sin_all[3:])
+    out_fus = l_fus.forward_block_mlx_fused_kv(blk_h, ctx_h, cos_all, sin_all)
+    mx.eval(out_seq, out_fus)
+    diff = float(np.max(np.abs(np.asarray(out_seq, dtype=np.float32) - np.asarray(out_fus, dtype=np.float32))))
+    assert diff < 2e-3

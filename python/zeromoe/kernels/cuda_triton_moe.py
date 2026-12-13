@@ -1192,31 +1192,23 @@ if HAS_TRITON:
                 mask=tok_active[:, None],
                 other=0.0,
             ).to(COMPUTE_DT)
-
-            qg_all = tl.reshape(
-                ((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float32), (BLOCK_N, GSTEP * 64)
-            )
-            qu_all = tl.reshape(
-                ((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float32), (BLOCK_N, GSTEP * 64)
-            )
-
-            sg_b = tl.broadcast_to((4.0 * sg_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            su_b = tl.broadcast_to((4.0 * su_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            zg_b = tl.broadcast_to((zg_raw + 1.5 * sg_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            zu_b = tl.broadcast_to((zu_raw + 1.5 * su_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            wg_deq_t = tl.trans(
-                (qg_all * tl.reshape(sg_b, (BLOCK_N, GSTEP * 64)) + tl.reshape(zg_b, (BLOCK_N, GSTEP * 64))).to(
-                    COMPUTE_DT
-                )
-            )
-            wu_deq_t = tl.trans(
-                (qu_all * tl.reshape(su_b, (BLOCK_N, GSTEP * 64)) + tl.reshape(zu_b, (BLOCK_N, GSTEP * 64))).to(
-                    COMPUTE_DT
-                )
-            )
-
-            acc_g += tl.dot(x_step, wg_deq_t)
-            acc_u += tl.dot(x_step, wu_deq_t)
+            x_f32 = tl.reshape(x_step.to(tl.float32), (16, GSTEP, 64))
+            qg_3d = tl.reshape(((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP, 64))
+            qu_3d = tl.reshape(((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP, 64))
+            for gs in tl.static_range(GSTEP):
+                g_mask = tl.arange(0, GSTEP) == gs
+                x_sub = tl.reshape(tl.sum(x_f32 * g_mask[None, :, None].to(tl.float32), axis=1), (16, 64))
+                x_sum = tl.sum(x_sub, axis=1)
+                qg_t = tl.trans(tl.reshape(tl.sum(qg_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
+                qu_t = tl.trans(tl.reshape(tl.sum(qu_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
+                dg = tl.dot(x_sub.to(COMPUTE_DT), qg_t)
+                du = tl.dot(x_sub.to(COMPUTE_DT), qu_t)
+                sg_g = tl.sum(sg_raw * g_mask[None, :].to(tl.float32), axis=1)
+                zg_g = tl.sum(zg_raw * g_mask[None, :].to(tl.float32), axis=1)
+                su_g = tl.sum(su_raw * g_mask[None, :].to(tl.float32), axis=1)
+                zu_g = tl.sum(zu_raw * g_mask[None, :].to(tl.float32), axis=1)
+                acc_g += dg * (4.0 * sg_g)[None, :] + x_sum[:, None] * (zg_g + 1.5 * sg_g)[None, :]
+                acc_u += du * (4.0 * su_g)[None, :] + x_sum[:, None] * (zu_g + 1.5 * su_g)[None, :]
 
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
         if USE_BF16:
@@ -1336,17 +1328,19 @@ if HAS_TRITON:
                 mask=tok_active[:, None],
                 other=0.0,
             ).to(COMPUTE_DT)
-
-            q_all = tl.reshape(
-                ((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(tl.float32), (BLOCK_N, GSTEP * 64)
+            a_f32 = tl.reshape(a_step.to(tl.float32), (16, GSTEP, 64))
+            q_3d = tl.reshape(
+                ((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, GSTEP, 64)
             )
-            s_b = tl.broadcast_to((4.0 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            z_b = tl.broadcast_to((z_raw + 1.5 * s_raw)[:, :, None], (BLOCK_N, GSTEP, 64))
-            w_deq_t = tl.trans(
-                (q_all * tl.reshape(s_b, (BLOCK_N, GSTEP * 64)) + tl.reshape(z_b, (BLOCK_N, GSTEP * 64))).to(COMPUTE_DT)
-            )
-
-            acc += tl.dot(a_step, w_deq_t)
+            for gs in tl.static_range(GSTEP):
+                g_mask = tl.arange(0, GSTEP) == gs
+                a_sub = tl.reshape(tl.sum(a_f32 * g_mask[None, :, None].to(tl.float32), axis=1), (16, 64))
+                a_sum = tl.sum(a_sub, axis=1)
+                q_t = tl.trans(tl.reshape(tl.sum(q_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
+                dg = tl.dot(a_sub.to(COMPUTE_DT), q_t)
+                s_g = tl.sum(s_raw * g_mask[None, :].to(tl.float32), axis=1)
+                z_g = tl.sum(z_raw * g_mask[None, :].to(tl.float32), axis=1)
+                acc += dg * (4.0 * s_g)[None, :] + a_sum[:, None] * (z_g + 1.5 * s_g)[None, :]
 
         weighted = acc * sc_m[:, None]
         if DETERMINISTIC:
@@ -2290,7 +2284,13 @@ if HAS_TRITON:
         earlier = offs[None, :] < offs[:, None]
         has_prev = tl.max(tl.where(same & earlier, 1, 0), axis=1) != 0
         is_first = is_miss & (~has_prev)
-        rank = tl.cumsum(is_first.to(tl.int32), axis=0) - 1
+        # Prioritize cold misses demanded by multiple draft tokens first, tie-breaking by earlier router rank
+        freq = tl.sum(same.to(tl.int32), axis=1)
+        prio = tl.where(is_first, freq * (MAX_SLOTS + 1) + (MAX_SLOTS - offs), -1)
+        higher = (prio[None, :] > prio[:, None]) | (
+            (prio[None, :] == prio[:, None]) & (offs[None, :] < offs[:, None])
+        )
+        rank = tl.sum((higher & is_first[None, :]).to(tl.int32), axis=1)
         total_u = tl.sum(is_first.to(tl.int32), axis=0)
 
         tl.store(out_ids_ptr + rank, eids, mask=is_first & (rank < out_cap))
@@ -2373,14 +2373,22 @@ class CudaPingPongColdPrefetcher:
             torch.empty((top_m, hidden_dim, inter_dim // 64), device=self.device, dtype=scale_dtype) for _ in range(2)
         ]
 
-    def prefetch_batch(self, pred_ids_2d: Any, bank: Cuda2Plus2LayerBank, parity: int) -> None:
+    def prefetch_batch(
+        self,
+        pred_ids_2d: Any,
+        bank: Cuda2Plus2LayerBank,
+        parity: int,
+        *,
+        max_copy: int | None = None,
+    ) -> None:
         """Multi-token `ExpertFlow` `l -> l+1` deduplicated cold-miss prefetch (`M=1..12`, `0` CPU sync)."""
         if not (HAS_TRITON and bank.has_cold and bank.cold_w13 is not None):
             return
+        eff_cap = self.top_m if max_copy is None else max(1, min(self.top_m, int(max_copy)))
         flat = pred_ids_2d.reshape(-1)
         n_slots = int(flat.shape[0])
-        if n_slots <= self.top_m and pred_ids_2d.ndim == 1:
-            self.prefetch(flat, bank, parity)
+        if n_slots <= eff_cap and pred_ids_2d.ndim == 1:
+            self.prefetch(flat[:eff_cap], bank, parity)
             return
         p = parity & 1
         num_e = int(bank.tier_map.shape[0])
@@ -2399,7 +2407,7 @@ class CudaPingPongColdPrefetcher:
                 self.dedup_ids[p],
                 n_slots,
                 num_e,
-                self.top_m,
+                eff_cap,
                 MAX_SLOTS=max_pow2,
                 HAS_CACHE=has_c,
                 num_warps=4,
@@ -2422,7 +2430,7 @@ class CudaPingPongColdPrefetcher:
             for src_t, dst_t, w_map in pairs:
                 elems = int(src_t[0].numel())
                 blk = 1024
-                _prefetch_cold2_tensor_kernel[(self.top_m, triton.cdiv(elems, blk))](
+                _prefetch_cold2_tensor_kernel[(eff_cap, triton.cdiv(elems, blk))](
                     self.dedup_ids[p],
                     bank.tier_map,
                     cm_p,
@@ -2799,7 +2807,7 @@ class CudaTwoStreamMoERunner:
                 top_k,
                 MAX_SLOTS=max_pow2,
             )
-            if m_tok <= 12 and (k_dim // 64) >= 4 and (inter // 64) >= 4:
+            if (m_tok <= 8 or deterministic) and (k_dim // 64) >= 4 and (inter // 64) >= 4:
                 mix_mcap = 4 if m_tok <= 4 else (8 if m_tok <= 8 else 16)
                 mix_gs13 = _select_hot_gstep(k_dim // 64)
                 mix_gs2 = _select_hot_gstep(inter // 64)
@@ -3127,7 +3135,7 @@ class CudaTwoStreamMoERunner:
                 SELECT_HOT=True,
                 MAX_SLOTS=max_pow2,
             )
-            if m_tok <= 12 and (k_dim // 64) >= 4 and (inter // 64) >= 4:
+            if (m_tok <= 8 or deterministic) and (k_dim // 64) >= 4 and (inter // 64) >= 4:
                 h_mcap = 4 if m_tok <= 4 else (8 if m_tok <= 8 else 16)
                 h_gs13 = _select_hot_gstep(k_dim // 64)
                 h_gs2 = _select_hot_gstep(inter // 64)

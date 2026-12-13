@@ -1,0 +1,86 @@
+{
+  "llama_cpp": {
+    "full_gpu_rc": 0,
+    "full_gpu_out": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 22563 MiB):\n  Device 0: NVIDIA L4, compute capability 8.9, VMM: yes, VRAM: 22563 MiB\nload_backend: loaded CUDA backend from /content/llama_bin/llama-b13171/libggml-cuda.so\nload_backend: loaded RPC backend from /content/llama_bin/llama-b13171/libggml-rpc.so\nload_backend: loaded CPU backend from /content/llama_bin/llama-b13171/libggml-cpu-cascadelake.so\n| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |   1 |           pp256 |        175.51 \u00b1 3.44 |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |   1 |           tg128 |         45.88 \u00b1 0.09 |\n\nbuild: 88405c1af (13171)\n",
+    "ram_offload_ncmoe16_rc": 0,
+    "ram_offload_ncmoe16_out": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 22563 MiB):\n  Device 0: NVIDIA L4, compute capability 8.9, VMM: yes, VRAM: 22563 MiB\nload_backend: loaded CUDA backend from /content/llama_bin/llama-b13171/libggml-cuda.so\nload_backend: loaded RPC backend from /content/llama_bin/llama-b13171/libggml-rpc.so\nload_backend: loaded CPU backend from /content/llama_bin/llama-b13171/libggml-cpu-cascadelake.so\n| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | -------------------: |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |         16 |   1 |           pp256 |        250.81 \u00b1 4.18 |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |         16 |   1 |           tg128 |         38.93 \u00b1 1.05 |\n\nbuild: 88405c1af (13171)\n",
+    "ram_offload_ncmoe20_rc": 0,
+    "ram_offload_ncmoe20_out": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 22563 MiB):\n  Device 0: NVIDIA L4, compute capability 8.9, VMM: yes, VRAM: 22563 MiB\nload_backend: loaded CUDA backend from /content/llama_bin/llama-b13171/libggml-cuda.so\nload_backend: loaded RPC backend from /content/llama_bin/llama-b13171/libggml-rpc.so\nload_backend: loaded CPU backend from /content/llama_bin/llama-b13171/libggml-cpu-cascadelake.so\n| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | -------------------: |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |         20 |   1 |           pp256 |        222.56 \u00b1 4.39 |\n| qwen4exp 35B.A3B Q4_K - Medium |  32.76 GiB |    56.38 B | CUDA       |  99 |         20 |   1 |           tg128 |         35.31 \u00b1 1.46 |\n\nbuild: 88405c1af (13171)\n"
+  },
+  "zeromoe": {
+    "mix25_profile_ms": {
+      "M=1": 17.18,
+      "M=2": 24.77,
+      "M=3": 28.34,
+      "M=4": 29.6,
+      "M=6": 33.93
+    },
+    "mix25": {
+      "1tok": {
+        "weighted_tok_s": 51.52,
+        "mean_tpv": 1.0,
+        "vram_gib": 14.64,
+        "exact_parity": "0/5"
+      },
+      "k2_lin": {
+        "weighted_tok_s": 61.67,
+        "mean_tpv": 2.38,
+        "vram_gib": 14.74,
+        "exact_parity": "0/5"
+      },
+      "k3_lin": {
+        "weighted_tok_s": 68.71,
+        "mean_tpv": 2.712,
+        "vram_gib": 14.78,
+        "exact_parity": "0/5"
+      },
+      "k4_lin": {
+        "weighted_tok_s": 65.59,
+        "mean_tpv": 2.925,
+        "vram_gib": 14.82,
+        "exact_parity": "1/5"
+      }
+    },
+    "parity_diag_det_true": {
+      "max_abs_logit_diff": [
+        5.9140625,
+        3.7734375,
+        3.25,
+        1.6328125
+      ],
+      "argmax_eq": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "ramoff_profile_ms": {
+      "M=1": 38.58,
+      "M=2": 46.98,
+      "M=3": 53.6,
+      "M=4": 57.6,
+      "M=6": 66.42
+    },
+    "ram_offload_14g": {
+      "1tok": {
+        "weighted_tok_s": 26.06,
+        "mean_tpv": 1.0,
+        "vram_gib": 15.35,
+        "exact_parity": "0/5"
+      },
+      "k2_lin": {
+        "weighted_tok_s": 35.81,
+        "mean_tpv": 2.289,
+        "vram_gib": 15.41,
+        "exact_parity": "0/5"
+      },
+      "k3_lin": {
+        "weighted_tok_s": 39.39,
+        "mean_tpv": 2.543,
+        "vram_gib": 15.41,
+        "exact_parity": "0/5"
+      }
+    }
+  }
+}

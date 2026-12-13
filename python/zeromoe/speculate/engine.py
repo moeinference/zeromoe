@@ -341,15 +341,20 @@ class MoESpecEngine:
         eos_token_ids: set[int] | None,
         allowed_token_ids: list[int] | None,
     ) -> list[int]:
-        """Nested `2+2` (`Profile N`) Self-Speculation: draft on HBM `Hi-2.5b` (`0` PCIe, `0` dropped experts)."""
+        """Nested `2+2` (`Profile N`) Self-Speculation: draft on HBM `Hi-2.5b` + async `Lo-2b` cold DMA prefetch."""
         self.model.begin_speculative(save_base_state=True)
         self.model.set_draft_bitplane_hi(True)
+        use_cold_dma = self.model.has_selective_cold_cache
+        if use_cold_dma:
+            self.model.begin_cold_prefetch_window()
         draft_tokens: list[int] = []
         d_tok = cur_tok
         try:
             for _ in range(k_budget):
                 lgd, _ = self.model.forward_with_hidden([d_tok], enable_nvme_lookahead=False)
                 d_tok = self._select_token(lgd[0], temperature=0.0, allowed_token_ids=allowed_token_ids)
+                if use_cold_dma:
+                    self.model.prefetch_predicted_cold_from_trace()
                 draft_tokens.append(d_tok)
                 if eos_token_ids and d_tok in eos_token_ids:
                     break
@@ -488,7 +493,7 @@ class MoESpecEngine:
                 elif not draft_tokens and self.dflash_runner is not None:
                     df_cap_k = min(k_budget, 11) if self._use_mix_curve else min(k_budget, 7)
                     cg_buckets = (
-                        ((4, 6, 8, 12) if self._use_mix_curve else (4, 6, 8))
+                        ((4, 5, 6, 8, 12) if self._use_mix_curve else (4, 5, 6, 8))
                         if getattr(self.model, "_cg_enabled", False)
                         else None
                     )
@@ -540,20 +545,49 @@ class MoESpecEngine:
                     raw_mtp_k = min(k_budget, self.max_mtp_draft_tokens)
                     mtp_k = max(1, int(round(raw_mtp_k * neural_scale))) if raw_mtp_k > 0 else 0
                     if mtp_k > 0:
+                        mtp_cg_buckets = (
+                            (2, 3, 4, 5, 6, 8, 12) if getattr(self.model, "_cg_enabled", False) else None
+                        )
+                        force_no_gate = float(getattr(self.mtp_runner.gate, "base_threshold", 0.1)) <= 0.0
                         if self.tree_builder is not None and temperature <= 1e-6:
                             mtp_t2, mtp_p2 = self.mtp_runner.draft_topk(cur_hidden, cur_tok, max_k=mtp_k, top_b=4)
                             if mtp_t2 and (
-                                self.mtp_runner.gate.accepts(mtp_p2[0][0], 0) or sum(mtp_p2[0][:3]) >= 0.65
+                                force_no_gate
+                                or self.mtp_runner.gate.accepts(mtp_p2[0][0], 0)
+                                or sum(mtp_p2[0][:3]) >= 0.65
                             ):
-                                active_tree = self.tree_builder.build(
-                                    cur_tok, mtp_t2, mtp_p2, target_m=min(k_budget + 1, mtp_k + 2)
-                                )
-                                draft_src = "mtp"
-                                mtp_drafted += max(0, active_tree.num_nodes - 1)
+                                if force_no_gate:
+                                    active_tree = self.tree_builder.build(
+                                        cur_tok, mtp_t2, mtp_p2, target_m=min(k_budget + 1, mtp_k + 2)
+                                    )
+                                else:
+                                    active_tree = self.tree_builder.build_optimal_for_buckets(
+                                        cur_tok,
+                                        mtp_t2,
+                                        mtp_p2,
+                                        eco_gate=self.eco_gate,
+                                        max_k=mtp_k,
+                                        allowed_m_buckets=mtp_cg_buckets,
+                                    )
+                                if active_tree is not None:
+                                    draft_src = "mtp"
+                                    mtp_drafted += max(0, active_tree.num_nodes - 1)
                         else:
-                            draft_tokens = self.mtp_runner.draft(cur_hidden, cur_tok, max_k=mtp_k)
-                            draft_src = "mtp"
-                            mtp_drafted += len(draft_tokens)
+                            mtp_t2, mtp_p2 = self.mtp_runner.draft_topk(cur_hidden, cur_tok, max_k=mtp_k, top_b=1)
+                            if mtp_t2:
+                                mtp_toks = [r[0] for r in mtp_t2]
+                                mtp_probs = [r[0] for r in mtp_p2]
+                                k_opt = (
+                                    len(mtp_toks)
+                                    if force_no_gate
+                                    else self.eco_gate.select_draft_len(
+                                        mtp_probs, max_k=len(mtp_toks), allowed_m_buckets=mtp_cg_buckets
+                                    )
+                                )
+                                if k_opt > 0:
+                                    draft_tokens = mtp_toks[:k_opt]
+                                    draft_src = "mtp"
+                                    mtp_drafted += len(draft_tokens)
                 # Stage 3: Nested `2+2` BitPlane-Hi Self-Speculation (`Profile N`) or Resident-Subnet (`RSS`)
                 elif (
                     not draft_tokens

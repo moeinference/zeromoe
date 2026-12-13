@@ -102,20 +102,25 @@ class HybridMoEBlock:
         *,
         next_pred_ids_dev: Any | None = None,
         next_layer_idx: int | None = None,
+        precomputed_shared_out: Any | None = None,
+        precomputed_read: tuple[Any, Any] | None = None,
     ) -> Any:
         if self.mlp_gr is not None:
-            mixed, inj = self.mlp_gr.read(h_mid)
+            mixed, inj = precomputed_read if precomputed_read is not None else self.mlp_gr.read(h_mid)
             moe_out = self.moe.forward(
                 mixed,
                 next_pred_ids_dev=next_pred_ids_dev,
                 next_layer_idx=next_layer_idx,
+                precomputed_shared_out=precomputed_shared_out,
             )
             return self.mlp_gr.apply(h_mid, moe_out, inj)
         assert self.post_attn_norm is not None
+        moe_in = precomputed_read[0] if precomputed_read is not None else self.post_attn_norm(h_mid)
         moe_out = self.moe.forward(
-            self.post_attn_norm(h_mid),
+            moe_in,
             next_pred_ids_dev=next_pred_ids_dev,
             next_layer_idx=next_layer_idx,
+            precomputed_shared_out=precomputed_shared_out,
         )
         return self.moe_res.apply(h_mid, moe_out)
 
@@ -241,9 +246,16 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self._reset_cuda_graphs()
 
     def set_deterministic(self, enabled: bool = True) -> None:
-        """Enable/disable deterministic MoE slot-summation (replaces `atomic_add` for strict batch-invariance)."""
+        """Enable/disable deterministic MoE + FP32 Dense GEMV (replaces `atomic_add` for strict batch-invariance)."""
         det = bool(enabled)
         changed = False
+        try:
+            from zeromoe.kernels.cuda_dense_int4 import set_dense_deterministic
+
+            if set_dense_deterministic(det):
+                changed = True
+        except ImportError:
+            pass
         for blk in self.blocks:
             runner = getattr(blk.moe, "cuda_runner", None)
             if runner is not None and bool(getattr(runner, "deterministic", False)) != det:
@@ -646,16 +658,39 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 h_mid = blk.forward_mixer_stage(h)
                 next_pred_dev = None
                 next_l = None
+                pre_shared = None
+                pre_read = None
                 if use_lookahead and (idx + 1) < n_layers:
                     nxt = self.blocks[idx + 1]
-                    rin_nxt = nxt.prepare_moe_router_input(h_mid)
+                    # ExpertFlow `+ y_shared` lookahead boost (zero duplicate SharedExpert compute!)
+                    if blk.moe.shared_expert is not None:
+                        if blk.mlp_gr is not None:
+                            m_in, m_inj = blk.mlp_gr.read(h_mid)
+                            pre_read = (m_in, m_inj)
+                            pre_shared = blk.moe.shared_expert(m_in)
+                            h_pred = blk.mlp_gr.apply(h_mid, pre_shared, m_inj)
+                        else:
+                            assert blk.post_attn_norm is not None
+                            m_in = blk.post_attn_norm(h_mid)
+                            pre_read = (m_in, None)
+                            pre_shared = blk.moe.shared_expert(m_in)
+                            h_pred = blk.moe_res.apply(h_mid, pre_shared)
+                    else:
+                        h_pred = h_mid
+                    rin_nxt = nxt.prepare_moe_router_input(h_pred)
                     if use_direct_pf:
-                        # Prefetch top-9 highest-weight uncached SSD misses across all M tokens behind Layer l GPU MoE
-                        next_pred_dev = nxt.moe.router.predict_top_m(rin_nxt, top_m=9)
+                        # Prefetch top-12 highest-weight uncached SSD misses across all M tokens behind Layer l GPU MoE
+                        next_pred_dev = nxt.moe.router.predict_top_m(rin_nxt, top_m=12)
                     else:
                         next_pred_dev, _ = nxt.moe.router(rin_nxt)
                     next_l = idx + 1
-                h = blk.forward_moe_stage(h_mid, next_pred_ids_dev=next_pred_dev, next_layer_idx=next_l)
+                h = blk.forward_moe_stage(
+                    h_mid,
+                    next_pred_ids_dev=next_pred_dev,
+                    next_layer_idx=next_l,
+                    precomputed_shared_out=pre_shared,
+                    precomputed_read=pre_read,
+                )
                 if cap_set is not None and idx in cap_set:
                     if self.final_gr is not None:
                         cap_map[idx] = mx.mean(h, axis=1) if self.backend == "mlx" else h.mean(dim=1)
@@ -729,10 +764,9 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                 blk.moe.apply_hot_warm_swaps(deltas)
                 total_swaps += len(deltas)
         if total_swaps > 0:
+            # All device buffers (`hot_*`, `cold_*`, `tier_map`, `cache_map`, `_resident_mask_dev`) are updated
+            # strictly in-place at fixed GPU pointers, so captured `CUDAGraph` instances remain 100% valid!
             self.reset_selective_cold_cache()
-            self._cg_graphs.clear()
-            if self._cg_enabled and HAS_TORCH:
-                self._cg_pool = torch.cuda.graphs.graph_pool_handle()
         return total_swaps
 
     @classmethod

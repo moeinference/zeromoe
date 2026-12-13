@@ -111,6 +111,7 @@ class CUDAGraphDecodeMixin:
             and any(bool(getattr(b.moe, "use_cuda_uva_for_warm", False)) for b in self.blocks)
         )
         pingpong_pf = None
+        eff_roofline_cap: int | None = None
         if use_pingpong_pf:
             pingpong_pf = getattr(self, "_cg_pingpong_pf", None)
             if pingpong_pf is None:
@@ -124,7 +125,7 @@ class CUDAGraphDecodeMixin:
                         for b in self.blocks
                         if b.moe.cuda_bank is not None and b.moe.cuda_bank.cold_w13 is not None
                     )
-                    stage_cap = min(max_cold, max(32, b0.router.top_k))
+                    stage_cap = min(max_cold, max(48, b0.router.top_k * 3))
                     pingpong_pf = CudaPingPongColdPrefetcher(
                         self.device,
                         top_m=stage_cap,
@@ -134,6 +135,12 @@ class CUDAGraphDecodeMixin:
                         scale_dtype=bank0.cold_s13.dtype,
                     )
                     self._cg_pingpong_pf = pingpong_pf
+            if pingpong_pf is not None:
+                from zeromoe.roofline import compute_roofline_prefetch_cap
+
+                eff_roofline_cap = compute_roofline_prefetch_cap(
+                    self, m_tok, max_stage_cap=pingpong_pf.top_m
+                )
 
         cap_ids = tuple(getattr(self, "_dflash_capture_ids", ()))
         cap_idx_pos = {lid: p for p, lid in enumerate(cap_ids)}
@@ -201,13 +208,13 @@ class CUDAGraphDecodeMixin:
                                 h_pred = h_mid
                             rin_nxt = nxt_blk.prepare_moe_router_input(h_pred)
                             k_pred = (
-                                min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
+                                min(nxt_blk.moe.num_experts, max(24, nxt_blk.moe.router.top_k * 3))
                                 if m_tok == 1
-                                else nxt_blk.moe.router.top_k
+                                else min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
                             )
                             pred_nxt = nxt_blk.moe.router.predict_top_m(rin_nxt, top_m=k_pred)
                             nxt_p = (idx + 1) & 1
-                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p)
+                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p, max_copy=eff_roofline_cap)
                             pf_armed[nxt_p] = True
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
@@ -251,13 +258,13 @@ class CUDAGraphDecodeMixin:
                                 h_pred = h_mid
                             rin_nxt = nxt_blk.prepare_moe_router_input(h_pred)
                             k_pred = (
-                                min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
+                                min(nxt_blk.moe.num_experts, max(24, nxt_blk.moe.router.top_k * 3))
                                 if m_tok == 1
-                                else nxt_blk.moe.router.top_k
+                                else min(nxt_blk.moe.num_experts, nxt_blk.moe.router.top_k + 4)
                             )
                             pred_nxt = nxt_blk.moe.router.predict_top_m(rin_nxt, top_m=k_pred)
                             nxt_p = (idx + 1) & 1
-                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p)
+                            pingpong_pf.prefetch_batch(pred_nxt, nxt_bank, nxt_p, max_copy=eff_roofline_cap)
                             pf_armed[nxt_p] = True
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
@@ -366,7 +373,7 @@ class CUDAGraphDecodeMixin:
         draft_kind = 1 if is_rss else (2 if is_bp_hi else 0)
         if is_spec and draft_kind == 0 and m_tok > 1:
             m_bucket = next(
-                (b for b in (2, 3, 4, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
+                (b for b in (2, 3, 4, 5, 6, 8, 12) if b >= m_tok and b <= self._cg_max_spec_m),
                 m_tok,
             )
             if (cur_seq + m_bucket) > eff_max_seq:

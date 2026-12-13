@@ -308,3 +308,48 @@ def model_roofline(
     """One-call roofline for a loaded `HybridMoEModel`."""
     bw = bandwidth or measure_bus_bandwidth(model.backend, device=model.device, nvme_probe_dir=nvme_probe_dir)
     return build_roofline(bw, estimate_token_traffic(model, tier_mass, context_tokens=context_tokens))
+
+
+def compute_roofline_prefetch_cap(
+    model: Any,
+    m_tok: int,
+    *,
+    max_stage_cap: int,
+    device_mem_gb_s: float = 300.0,
+    pcie_gb_s: float = 12.5,
+) -> int:
+    """ExpertFlow Roofline Prefetch Filter: cap multi-token `l -> l+1` PCIe DMA to misses fitting layer `l`'s window.
+
+    Prevents large speculative batches (`M >= 6`) from flooding PCIe with low-priority tail misses and stalling
+    `wait_and_get` or starving layer `l`'s on-demand 2-stream UVA reads.
+    """
+    n_layers = max(1, len(getattr(model, "blocks", ())))
+    if not getattr(model, "blocks", None):
+        return max(1, min(int(max_stage_cap), 8))
+    b0 = model.blocks[0].moe
+    top_k = max(1, int(b0.router.top_k))
+    num_e = max(1, int(b0.num_experts))
+    pool = model.pool
+    lay = pool.layout
+    hot_b = float(lay.hot_4bit_expert_bytes)
+    use_nested = bool(
+        getattr(b0.cuda_bank, "has_nested_lo", False) and not getattr(b0.cuda_bank, "skip_lo_plane", False)
+    )
+    cold_b = max(1.0, float(lay.lo_record_bytes if use_nested else lay.hi_record_bytes))
+
+    dense_per_layer = float(getattr(model.manifest, "dense_bytes", 0) or 0) / float(n_layers)
+    if dense_per_layer <= 0.0:
+        h_dim = float(model.hidden_dim)
+        dense_per_layer = 6.0 * h_dim * h_dim * 0.5625  # ~INT4 g64 dense mixer + shared expert
+
+    m_eff = max(1, int(m_tok))
+    hot_frac = min(1.0, float(pool.hot_cap) / float(num_e))
+    # Expected unique experts touched across `m_eff` tokens under Zipf concentration
+    uniq_est = float(num_e) * (1.0 - ((1.0 - float(top_k) / float(num_e)) ** m_eff))
+    hot_uniq = max(1.0, uniq_est * max(0.25, hot_frac))
+    hbm_layer_bytes = dense_per_layer + hot_uniq * hot_b
+    # Include minimum per-layer kernel execution floor (~180 us on L4/A100) plus HBM transfer time
+    t_window_s = max(1.8e-4, hbm_layer_bytes / max(50e9, float(device_mem_gb_s) * 1e9)) * 1.35
+    budget_experts = int((t_window_s * max(4e9, float(pcie_gb_s) * 1e9)) // cold_b)
+    min_cap = 4 if m_eff == 1 else min(int(max_stage_cap), 6)
+    return max(min_cap, min(int(max_stage_cap), budget_experts))
