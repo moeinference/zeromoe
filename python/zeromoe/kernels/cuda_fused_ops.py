@@ -798,6 +798,112 @@ if HAS_FUSED_TRITON:
         tl.store(norm_c_out_ptr + sc_base + offs, gf_cast * ncw, mask=mask)
 
     @triton.jit
+    def _hc_stream_rmsnorm_kernel(
+        hyper_ptr,  # [S, C, H]
+        w_ptr,  # [C, H]
+        norm_out_ptr,  # [S, C, H]
+        eps,
+        C: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        DTYPE_MODE: tl.constexpr,
+    ) -> None:
+        s = tl.program_id(0)
+        ci = tl.program_id(1)
+        out_dt: tl.constexpr = tl.float32 if DTYPE_MODE == 2 else (tl.bfloat16 if DTYPE_MODE == 1 else tl.float16)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        sc_off = (s * C + ci) * H + offs
+        hv = tl.load(hyper_ptr + sc_off, mask=mask, other=0.0).to(tl.float32)
+        wv = tl.load(w_ptr + ci * H + offs, mask=mask, other=0.0).to(out_dt)
+        inv_r = tl.rsqrt(tl.sum(hv * hv, axis=0) / H + eps)
+        norm_dt = (hv * inv_r).to(out_dt) * wv
+        tl.store(norm_out_ptr + sc_off, norm_dt, mask=mask)
+
+    @triton.jit
+    def _hc_down_silu_inj_kernel(
+        norm_ptr,  # [S, K_TOT]
+        down_nk_ptr,  # [OUT_ROWS, K_TOT]
+        low_out_ptr,  # [S, R]
+        inj_out_ptr,  # [S, C]
+        K_TOT: tl.constexpr,
+        R: tl.constexpr,
+        C: tl.constexpr,
+        OUT_ROWS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_INJ: tl.constexpr,
+        DTYPE_MODE: tl.constexpr,
+    ) -> None:
+        """Multi-CTA batch-invariant HC down-projection + SiLU + post-inj gate (`0.0` M=1 vs M=16 diff)."""
+        s = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        out_dt: tl.constexpr = tl.float32 if DTYPE_MODE == 2 else (tl.bfloat16 if DTYPE_MODE == 1 else tl.float16)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < OUT_ROWS
+        offs_k = tl.arange(0, BLOCK_K)
+
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        x_base = s * K_TOT
+        for k0 in range(0, K_TOT, BLOCK_K):
+            cols = k0 + offs_k
+            mk = cols < K_TOT
+            xk = tl.load(norm_ptr + x_base + cols, mask=mk, other=0.0).to(tl.float32)
+            wk = tl.load(
+                down_nk_ptr + offs_m[:, None] * K_TOT + cols[None, :],
+                mask=mask_m[:, None] & mk[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(wk * xk[None, :], axis=1)
+
+        acc_q = acc.to(out_dt).to(tl.float32)
+        is_r = offs_m < R
+        low_v = (acc_q * tl.sigmoid(acc_q)).to(out_dt)
+        tl.store(low_out_ptr + s * R + offs_m, low_v, mask=is_r & mask_m)
+        if HAS_INJ:
+            is_c = (offs_m >= R) & mask_m
+            inj_v = (2.0 * tl.sigmoid(acc_q)).to(out_dt)
+            tl.store(inj_out_ptr + s * C + (offs_m - R), inj_v, mask=is_c)
+
+    @triton.jit
+    def _hc_up_mix_mean_kernel(
+        norm_ptr,  # [S, C, H]
+        low_in_ptr,  # [S, R]
+        up_nk_ptr,  # [C * H, R]
+        mixed_out_ptr,  # [S, H]
+        C: tl.constexpr,
+        H: tl.constexpr,
+        R: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        DTYPE_MODE: tl.constexpr,
+    ) -> None:
+        """Multi-CTA batch-invariant HC up-projection + sigmoid gate + stream mean (`0.0` M=1 vs M=16 diff)."""
+        s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        out_dt: tl.constexpr = tl.float32 if DTYPE_MODE == 2 else (tl.bfloat16 if DTYPE_MODE == 1 else tl.float16)
+        offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_r = offs_r < R
+
+        low_q = tl.load(low_in_ptr + s * R + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+        acc_h = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for ci in tl.static_range(C):
+            norm_f = tl.load(norm_ptr + (s * C + ci) * H + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+            ck = ci * H + offs_h
+            up_tile = tl.load(
+                up_nk_ptr + ck[:, None] * R + offs_r[None, :],
+                mask=mask_h[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            mix_f = tl.sum(up_tile * low_q[None, :], axis=1)
+            mix_q = mix_f.to(out_dt).to(tl.float32)
+            acc_h += tl.sigmoid(mix_q) * norm_f
+        mixed_f = acc_h * (1.0 / C)
+        tl.store(mixed_out_ptr + s * H + offs_h, mixed_f.to(out_dt), mask=mask_h)
+
+    @triton.jit
     def _hc_norm_read_fused_kernel(
         hyper_ptr,  # [S, C, H]
         w_ptr,  # [C, H]
@@ -1515,25 +1621,55 @@ def triton_hc_norm_read_fused(
 
     mixed_out = torch.empty((s_len, h), device=hyper.device, dtype=hyper.dtype)
     inj_out = torch.empty((s_len, c), device=hyper.device, dtype=hyper.dtype) if has_inj else mixed_out
-    block_r = max(16, triton.next_power_of_2(r_dim))
-    block_k = 64 if block_r <= 64 else 32
+    low_buf = torch.empty((s_len, r_dim), device=hyper.device, dtype=hyper.dtype)
     dtype_mode = 2 if hyper.dtype == torch.float32 else (1 if hyper.dtype == torch.bfloat16 else 0)
-    _hc_norm_read_fused_kernel[(s_len,)](
-        hyper.contiguous(),
-        hc_norm_w.contiguous(),
+    h_contig = hyper.contiguous()
+    if already_normed:
+        norm_buf = h_contig
+    else:
+        norm_buf = torch.empty_like(h_contig)
+        block_h_n = triton.next_power_of_2(h)
+        _hc_stream_rmsnorm_kernel[(s_len, c)](
+            h_contig,
+            hc_norm_w.contiguous(),
+            norm_buf,
+            float(eps),
+            C=c,
+            H=h,
+            BLOCK_H=block_h_n,
+            DTYPE_MODE=dtype_mode,
+            num_warps=4 if block_h_n <= 2048 else 8,
+        )
+
+    out_rows = (r_dim + c) if has_inj else r_dim
+    block_m = 8
+    _hc_down_silu_inj_kernel[(s_len, triton.cdiv(out_rows, block_m))](
+        norm_buf,
         down_nk.contiguous(),
-        up_nk.contiguous(),
-        mixed_out,
+        low_buf,
         inj_out,
-        float(eps),
-        C=c,
-        H=h,
         K_TOT=c * h,
         R=r_dim,
-        BLOCK_K=block_k,
-        BLOCK_R=block_r,
+        C=c,
+        OUT_ROWS=out_rows,
+        BLOCK_M=block_m,
+        BLOCK_K=256,
         HAS_INJ=has_inj,
-        ALREADY_NORMED=already_normed,
+        DTYPE_MODE=dtype_mode,
+        num_warps=4,
+    )
+    block_h_u = 32
+    block_r_u = max(16, triton.next_power_of_2(r_dim))
+    _hc_up_mix_mean_kernel[(s_len, triton.cdiv(h, block_h_u))](
+        norm_buf,
+        low_buf,
+        up_nk.contiguous(),
+        mixed_out,
+        C=c,
+        H=h,
+        R=r_dim,
+        BLOCK_H=block_h_u,
+        BLOCK_R=block_r_u,
         DTYPE_MODE=dtype_mode,
         num_warps=4,
     )

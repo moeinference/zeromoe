@@ -998,7 +998,12 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     )
                 if cap_set is not None and idx in cap_set:
                     if self.final_gr is not None:
-                        cap_map[idx] = mx.mean(h, axis=1) if self.backend == "mlx" else h.mean(dim=1)
+                        if next_attn_read is not None:
+                            cap_map[idx] = next_attn_read[0]
+                        elif (idx + 1) < n_layers and self.blocks[idx + 1].attn_gr is not None:
+                            cap_map[idx] = self.blocks[idx + 1].attn_gr.read(h)[0]
+                        else:
+                            cap_map[idx] = mx.mean(h, axis=1) if self.backend == "mlx" else h.mean(dim=1)
                     else:
                         cap_map[idx] = h
         finally:
@@ -1135,7 +1140,13 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     h_chunks[c_idx] = h_c
                     if cap_set is not None and idx in cap_set:
                         if self.final_gr is not None:
-                            cap_chunks[idx].append(mx.mean(h_c, axis=1) if self.backend == "mlx" else h_c.mean(dim=1))
+                            if next_attn_reads[c_idx] is not None:
+                                cap_chunks[idx].append(next_attn_reads[c_idx][0])
+                            elif (idx + 1) < n_layers and self.blocks[idx + 1].attn_gr is not None:
+                                cap_chunks[idx].append(self.blocks[idx + 1].attn_gr.read(h_c)[0])
+                            else:
+                                mean_c = mx.mean(h_c, axis=1) if self.backend == "mlx" else h_c.mean(dim=1)
+                                cap_chunks[idx].append(mean_c)
                         else:
                             cap_chunks[idx].append(h_c)
 

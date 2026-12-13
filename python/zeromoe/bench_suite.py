@@ -153,12 +153,7 @@ def _normalize_bench_profile_tag(tag: str) -> str:
 
 
 def _to_checkpoint_profile(profile_tag: str) -> str:
-    ptag = _normalize_bench_profile_tag(profile_tag)
-    if ptag == "N-FAST":
-        return "N"
-    if ptag == "M3":
-        return "M"
-    return ptag
+    return _normalize_bench_profile_tag(profile_tag)
 
 
 def compute_effective_bpw(model: HybridMoEModel, profile_tag: str) -> float:
@@ -178,7 +173,7 @@ def compute_effective_bpw(model: HybridMoEModel, profile_tag: str) -> float:
     if ptag == "S" or bool(model.manifest.hi_only) or int(model.pool.hot_cap) == 0:
         return 2.5
     hot_frac = min(1.0, max(0.0, float(model.pool.hot_cap) / float(n_e)))
-    cold_bpw = 3.5 if (ptag == "M3" or str(model.manifest.format_version) == "2") else 2.5
+    cold_bpw = 3.5 if ptag == "M3" else 2.5
     return round(hot_frac * 4.5 + (1.0 - hot_frac) * cold_bpw, 2)
 
 
@@ -218,7 +213,7 @@ def _load_model_for_profile(
     policy = profile_to_runtime_policy(base_prof, fallback_manifest_profile=manifest.profile)
 
     eff_mix = mix_hbm_ratio
-    if eff_mix is None:
+    if eff_mix is None and vram_budget_gb is None:
         if ptag == "S":
             eff_mix = 0.0
         elif ptag in ("M", "M3") and not cold_ssd:
@@ -519,11 +514,21 @@ def run_standardized_benchmark(
         if getattr(model, "_cg_enabled", False):
             model.reset_cache()
             model.forward(warm_ids)
-            for m_b in (1, 2, 4, 6, 8, 12):
-                if m_b <= getattr(model, "_cg_max_spec_m", 12):
+            use_q1_w = bool(getattr(engine, "use_q1_shadow", False) and getattr(model, "use_q1_shadow", True))
+            max_m_cg = getattr(model, "_cg_max_spec_m", 12)
+            for m_b in (1, 2, 3, 4, 5, 6, 8, 12):
+                if m_b <= max_m_cg:
                     model.begin_speculative()
-                    model.forward([warm_ids[-1]] * m_b)
+                    model.forward_with_hidden([warm_ids[-1]] * m_b, greedy_only=use_q1_w)
                     model.commit_speculative(0, m_b)
+            # Pre-capture GDN TreeWY commit CUDAGraphs for accepted lengths 1..min(8, max_m_cg) outside timers
+            if not no_spec:
+                for n_acc_w in range(1, min(9, max_m_cg + 1)):
+                    model.reset_cache()
+                    model.forward(warm_ids[:8])
+                    model.begin_speculative()
+                    model.forward_with_hidden([warm_ids[7]] * n_acc_w, greedy_only=use_q1_w)
+                    model.commit_speculative_tree(list(range(n_acc_w)), n_acc_w)
         engine.generate(
             warm_ids,
             max_new_tokens=min(8, max_new),

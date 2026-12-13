@@ -286,7 +286,10 @@ fn read_gguf_meta_value<R: Read + Seek>(r: &mut R, key: &str, vtype: u32) -> Res
         9 => {
             let elem_t = read_u32(r)?;
             let arr_len = read_u64(r)? as usize;
-            let keep_str_arr = elem_t == 8 && (arr_len <= 1024 || key == "tokenizer.ggml.tokens");
+            let keep_str_arr = elem_t == 8
+                && (arr_len <= 1024
+                    || key == "tokenizer.ggml.tokens"
+                    || key == "tokenizer.ggml.merges");
             if keep_str_arr {
                 let mut items = Vec::with_capacity(arr_len);
                 for _ in 0..arr_len {

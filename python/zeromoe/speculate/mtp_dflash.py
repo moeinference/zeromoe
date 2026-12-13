@@ -54,19 +54,32 @@ class FRVocabHead:
         self.base_k = min(self.full_vocab, int(max_subset_vocab))
         self.subset_ids = np.arange(self.base_k, dtype=np.int32)
         self._active_ids_np: np.ndarray = self.subset_ids
+        self._active_ids_dev_i64: Any = None
+        self._active_ids_dev_i32: Any = None
         self._subset_wt: Any = None
         self.refresh_with_prompt([])
 
     def refresh_with_prompt(self, prompt_tokens: list[int]) -> None:
         if self.base_k >= self.full_vocab:
+            same = self._subset_wt is self.model.lm_head_wt and self._active_ids_np is self.subset_ids
             self._active_ids_np = self.subset_ids
             self._subset_wt = self.model.lm_head_wt
+            if not same and self.model.backend != "mlx":
+                self._active_ids_dev_i64 = torch.as_tensor(
+                    self._active_ids_np, device=self.model.device, dtype=torch.int64
+                )
+                self._active_ids_dev_i32 = self._active_ids_dev_i64.to(torch.int32)
             return
         extra = sorted({int(t) for t in prompt_tokens if self.base_k <= int(t) < self.full_vocab})
         if extra:
-            self._active_ids_np = np.concatenate([self.subset_ids, np.array(extra, dtype=np.int32)])
+            new_ids = np.concatenate([self.subset_ids, np.array(extra, dtype=np.int32)])
         else:
-            self._active_ids_np = self.subset_ids
+            new_ids = self.subset_ids
+        if self._subset_wt is not None and new_ids.shape == self._active_ids_np.shape and np.array_equal(
+            new_ids, self._active_ids_np
+        ):
+            return
+        self._active_ids_np = new_ids
 
         if self.model.backend == "mlx":
             if hasattr(self.model.lm_head_wt, "take_rows"):
@@ -76,6 +89,8 @@ class FRVocabHead:
                 mx.eval(self._subset_wt)
         else:
             idx = torch.as_tensor(self._active_ids_np, device=self.model.device, dtype=torch.int64)
+            self._active_ids_dev_i64 = idx
+            self._active_ids_dev_i32 = idx.to(torch.int32)
             self._subset_wt = None
             if hasattr(self.model.lm_head_wt, "take_rows"):
                 self._subset_wt = self.model.lm_head_wt.take_rows(idx)

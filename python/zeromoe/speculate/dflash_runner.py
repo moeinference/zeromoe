@@ -345,8 +345,9 @@ class DFlash2CandidateSelector:
         anchor_token: int,
         top_b: int = 4,
         active_ids: np.ndarray | None = None,
+        active_ids_dev: Any | None = None,
     ) -> tuple[Any, Any]:
-        """GPU-native PyTorch Viterbi selector returning `(cand_toks [K, B], cand_probs [K, B])` with 0 CPU syncs."""
+        """GPU-native PyTorch forward walk (`DFlash 2`) returning `(cand_toks [K, B], cand_probs [K, B])`."""
         k_pos = int(unary_logits.shape[0])
         v_sub = int(unary_logits.shape[1])
         dev = unary_logits.device
@@ -366,49 +367,37 @@ class DFlash2CandidateSelector:
         g = self.hidden_proj(h_in).to(torch.float32)  # [K, R]
         lf = unary_logits.to(torch.float32)
         top_v, part_idx = torch.topk(lf, k=pool_k, dim=-1)
-        if active_ids is None:
+        if active_ids_dev is not None:
+            pool_toks_t = active_ids_dev[part_idx]
+        elif active_ids is None:
             pool_toks_t = part_idx.to(torch.int64)
         else:
             lut_t = torch.as_tensor(active_ids, device=dev, dtype=torch.int64)
             pool_toks_t = lut_t[part_idx]
 
         clamped_toks = pool_toks_t.clamp(0, self.cb_vocab - 1)
-        p_anc = self._gather_cb(
-            self.pred_cb, self.pred_scale, torch.tensor([safe_anchor], device=dev, dtype=torch.int64)
-        )[0]
+        p_anc = self.pred_cb[safe_anchor].to(torch.float32)
+        if self.pred_scale is not None:
+            p_anc = p_anc * self.pred_scale[safe_anchor].to(torch.float32)
         p_vecs = self._gather_cb(self.pred_cb, self.pred_scale, clamped_toks)
         s_vecs = self._gather_cb(self.succ_cb, self.succ_scale, clamped_toks)
 
-        step0_pair = torch.mv(s_vecs[0], g[0] * p_anc)
-        dp_cur = top_v[0] + step0_pair
-        bp_list: list[Any] = []
-        trans_mats: Any = None
+        # Exact SGLang DFlash2 forward greedy conditional walk (prevents global Viterbi from
+        # sacrificing position 0 to inflate unnormalized downstream scores).
+        row0 = top_v[0] + torch.mv(s_vecs[0], g[0] * p_anc)
+        cur_s = torch.argmax(row0)
+        row_scores_list = [row0]
         if k_pos > 1:
             gated_p = g[1:].unsqueeze(1) * p_vecs[:-1]
             trans_mats = torch.bmm(gated_p, s_vecs[1:].transpose(1, 2))
             for t in range(1, k_pos):
-                cand_scores = dp_cur.unsqueeze(1) + trans_mats[t - 1] + top_v[t].unsqueeze(0)
-                dp_cur, best_prev = torch.max(cand_scores, dim=0)
-                bp_list.append(best_prev)
+                row_t = top_v[t] + trans_mats[t - 1, cur_s]
+                row_scores_list.append(row_t)
+                cur_s = torch.argmax(row_t)
 
-        best_path: list[Any] = [None] * k_pos
-        cur_s = torch.argmax(dp_cur)
-        for t in range(k_pos - 1, -1, -1):
-            best_path[t] = cur_s
-            if t > 0:
-                cur_s = bp_list[t - 1][cur_s]
-
-        row_scores_list = [top_v[0] + step0_pair]
-        if trans_mats is not None:
-            for t in range(1, k_pos):
-                row_scores_list.append(top_v[t] + trans_mats[t - 1, best_path[t - 1]])
         row_scores = torch.stack(row_scores_list, dim=0)
         probs_all = torch.softmax(row_scores, dim=-1)
-
-        best_path_t = torch.stack(best_path, dim=0)
-        sort_key = row_scores.clone()
-        sort_key[torch.arange(k_pos, device=dev, dtype=torch.int64), best_path_t] = 1.0e9
-        order = torch.topk(sort_key, k=b_use, dim=-1).indices
+        order = torch.topk(row_scores, k=b_use, dim=-1).indices
         chosen_toks = torch.gather(pool_toks_t, 1, order).to(torch.int32)
         chosen_probs = torch.gather(probs_all, 1, order)
         return chosen_toks, chosen_probs
@@ -475,37 +464,20 @@ class DFlash2CandidateSelector:
         toks_np = np.asarray(pool_toks_m, dtype=np.int64)
         step0_np = np.asarray(step0_pair, dtype=np.float32)
 
-        # Exact Viterbi DP over the top-`pool_k` candidate lattice [K, P]
-        dp = np.empty((k_pos, pool_k), dtype=np.float32)
-        bp = np.zeros((k_pos, pool_k), dtype=np.int32)
-        dp[0] = unary_np[0] + step0_np
-        for t in range(1, k_pos):
-            cand_scores = dp[t - 1, :, None] + trans_np[t - 1] + unary_np[t, None, :]
-            best_prev = np.argmax(cand_scores, axis=0)
-            bp[t] = best_prev
-            dp[t] = cand_scores[best_prev, np.arange(pool_k)]
-
-        best_path = [0] * k_pos
-        cur_s = int(np.argmax(dp[-1]))
-        for t in range(k_pos - 1, -1, -1):
-            best_path[t] = cur_s
-            cur_s = int(bp[t, cur_s])
-
+        # Exact SGLang DFlash2 forward greedy conditional walk over the top-`pool_k` candidate lattice [K, P]
         out_toks: list[list[int]] = []
         out_probs: list[list[float]] = []
+        cur_s = 0
         for t in range(k_pos):
-            win_j = best_path[t]
             if t == 0:
                 row_scores = unary_np[0] + step0_np
             else:
-                row_scores = unary_np[t] + trans_np[t - 1, best_path[t - 1]]
+                row_scores = unary_np[t] + trans_np[t - 1, cur_s]
+            cur_s = int(np.argmax(row_scores))
             s_shift = row_scores - float(np.max(row_scores))
             exp_s = np.exp(np.clip(s_shift, -30.0, 0.0))
             probs_row = exp_s / max(1e-12, float(np.sum(exp_s)))
-
             order = np.argsort(-row_scores).tolist()
-            if order[0] != win_j:
-                order = [win_j, *[idx for idx in order if idx != win_j]]
             chosen = order[:b_use]
             out_toks.append([int(toks_np[t, j]) for j in chosen])
             out_probs.append([float(probs_row[j]) for j in chosen])
@@ -675,13 +647,19 @@ class _DFlashLayer:
         self._ctx_len = min(cap, p0 + t_len)
 
     def append_context_kv(
-        self, target_hidden: Any, cos: Any, sin: Any, *, pos_start: int | None = None
+        self,
+        target_hidden: Any,
+        cos: Any,
+        sin: Any,
+        *,
+        pos_start: int | None = None,
+        use_static: bool = True,
     ) -> None:
         t_len = int(target_hidden.shape[0])
         if t_len == 0:
             return
         k_c = self.k_norm(self.k_proj(target_hidden).reshape(t_len, self.n_kv, self.hd))
-        if self.backend == "mlx" and self._static_k is not None:
+        if use_static and self.backend == "mlx" and self._static_k is not None:
             p0 = self._ctx_len if pos_start is None else int(pos_start)
             k_m = mx.fast.rope(
                 mx.transpose(k_c, (1, 0, 2))[None, :, :, :],
@@ -698,7 +676,7 @@ class _DFlashLayer:
 
         k_c = _apply_rope(k_c, cos, sin, backend=self.backend)
         v_c = self.v_proj(target_hidden).reshape(t_len, self.n_kv, self.hd)
-        if self._static_k is not None:
+        if use_static and self._static_k is not None:
             cap = self._static_max_ctx
             p0 = self._ctx_len if pos_start is None else int(pos_start)
             end_pos = p0 + t_len
@@ -1224,8 +1202,11 @@ class DFlashRunner:
         self._mlx_ing_buf: Any = None
 
         eff_max_ctx = max(16, int(static_max_ctx)) if int(static_max_ctx) > 0 else 0
+        if eff_max_ctx > 0 and self.cfg.sliding_window > 0:
+            eff_max_ctx = min(eff_max_ctx, int(self.cfg.sliding_window))
         if self.backend == "torch" and HAS_TORCH and str(self.device).startswith("cuda") and torch.cuda.is_available():
-            self._init_cuda_static_graph(max_ctx=eff_max_ctx or 4096)
+            default_ctx = int(self.cfg.sliding_window) if self.cfg.sliding_window > 0 else 4096
+            self._init_cuda_static_graph(max_ctx=eff_max_ctx or default_ctx)
         elif self.backend == "mlx" and HAS_MLX and eff_max_ctx > 0:
             self._init_mlx_static_ring(max_ctx=eff_max_ctx)
 
@@ -1514,12 +1495,17 @@ class DFlashRunner:
                 anchor_token=anchor_token,
                 top_b=top_b,
                 active_ids=id_lut,
+                active_ids_dev=self.fr_head._active_ids_dev_i64,
             )
         lf = logits.to(torch.float32)
         p_all = torch.softmax(lf, dim=-1)
         b_eff = min(top_b, int(p_all.shape[-1]))
         probs, idx = torch.topk(p_all, k=b_eff, dim=-1)
-        lut_t = torch.as_tensor(id_lut, device=idx.device, dtype=torch.int32)
+        lut_t = (
+            self.fr_head._active_ids_dev_i32
+            if self.fr_head._active_ids_dev_i32 is not None
+            else torch.as_tensor(id_lut, device=idx.device, dtype=torch.int32)
+        )
         return lut_t[idx], probs
 
     def _select_from_logits(
@@ -1624,8 +1610,13 @@ class DFlashRunner:
                     anchor_token=anchor_token,
                     top_b=b_use,
                     active_ids=self.fr_head._active_ids_np,
+                    active_ids_dev=self.fr_head._active_ids_dev_i64,
                 )
-            lut_t = torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            lut_t = (
+                self.fr_head._active_ids_dev_i32
+                if self.fr_head._active_ids_dev_i32 is not None
+                else torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            )
             return (
                 lut_t[self._cg_step_out_idx[:k_want, :b_use]],
                 self._cg_step_out_probs[:k_want, :b_use],
@@ -1826,7 +1817,7 @@ class DFlashRunner:
                 self._ctx_pos, t_len, self.cfg.head_dim, self.cfg.rope_theta, backend=self.backend, device=self.device
             )
         for layer in self.layers:
-            layer.append_context_kv(ctx_h, cos, sin, pos_start=self._ctx_pos)
+            layer.append_context_kv(ctx_h, cos, sin, pos_start=self._ctx_pos, use_static=self._cg_enabled)
         self._ctx_pos += t_len
         self._update_static_mask()
 
@@ -1865,8 +1856,13 @@ class DFlashRunner:
                     anchor_token=anchor_token,
                     top_b=b_use,
                     active_ids=self.fr_head._active_ids_np,
+                    active_ids_dev=self.fr_head._active_ids_dev_i64,
                 )
-            lut_t = torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            lut_t = (
+                self.fr_head._active_ids_dev_i32
+                if self.fr_head._active_ids_dev_i32 is not None
+                else torch.as_tensor(self.fr_head._active_ids_np, device=self.device, dtype=torch.int32)
+            )
             return lut_t[self._cg_out_idx[:k_want, :b_use]], self._cg_out_probs[:k_want, :b_use]
 
         b_len = k_want + 1

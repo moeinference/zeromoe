@@ -262,7 +262,7 @@ def main() -> int:
             ctx_lengths=[512, 4096],
             max_new_tokens=64,
             verify_parity=True,
-            tree_mode="kflash" if hw.backend == "cuda" else "expert",
+            tree_mode="off",
         )
         if hw.backend == "cuda":
             print("[bench] Running ZeroMoE v1.0.0 12 GB RAM-Offload suite on Qwen4-35B-A3B (.zmoe v2)...", flush=True)
@@ -274,7 +274,7 @@ def main() -> int:
                 max_new_tokens=64,
                 verify_parity=True,
                 vram_budget_gb=12.0,
-                tree_mode="kflash",
+                tree_mode="off",
             )
 
     if args.llama_bench and args.llama_bench.exists():

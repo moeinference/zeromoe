@@ -865,6 +865,89 @@ def _pack_dense_tensor_bounded(canon: str, arr_f32: np.ndarray, *, kld_dense: bo
     return np.ascontiguousarray(arr_f32, dtype=np.float16)
 
 
+def _write_tokenizer_from_gguf_meta(meta: dict[str, Any], odir: Path) -> None:
+    """Reconstruct HuggingFace `tokenizer.json` and `tokenizer_config.json` from GGUF metadata when present."""
+    tokens = meta.get("tokenizer.ggml.tokens")
+    if not isinstance(tokens, list) or not tokens:
+        return
+    merges_raw = meta.get("tokenizer.ggml.merges")
+    merges: list[str] = [str(m) for m in merges_raw] if isinstance(merges_raw, list) else []
+    tok_model = str(meta.get("tokenizer.ggml.model", "gpt2")).lower()
+    vocab = {str(tok): idx for idx, tok in enumerate(tokens)}
+
+    eos_id = meta.get("tokenizer.ggml.eos_token_id")
+    bos_id = meta.get("tokenizer.ggml.bos_token_id")
+    pad_id = meta.get("tokenizer.ggml.padding_token_id")
+    unk_id = meta.get("tokenizer.ggml.unknown_token_id")
+    eos_tok = str(tokens[int(eos_id)]) if isinstance(eos_id, int) and 0 <= eos_id < len(tokens) else None
+    bos_tok = str(tokens[int(bos_id)]) if isinstance(bos_id, int) and 0 <= bos_id < len(tokens) else None
+    unk_tok = str(tokens[int(unk_id)]) if isinstance(unk_id, int) and 0 <= unk_id < len(tokens) else None
+
+    added_tokens: list[dict[str, Any]] = []
+    seen_special: set[int] = set()
+    for tid in (bos_id, eos_id, pad_id, unk_id):
+        if isinstance(tid, int) and 0 <= tid < len(tokens) and tid not in seen_special:
+            seen_special.add(tid)
+            added_tokens.append(
+                {
+                    "id": tid,
+                    "content": str(tokens[tid]),
+                    "single_word": False,
+                    "lstrip": False,
+                    "rstrip": False,
+                    "normalized": False,
+                    "special": True,
+                }
+            )
+
+    if tok_model in ("gpt2", "bpe") or merges:
+        is_byte_level = tok_model == "gpt2" or any("Ġ" in t for t in tokens[:2048])
+        pre_tok = (
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+            if is_byte_level
+            else {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": True}
+        )
+        decoder = (
+            {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True}
+            if is_byte_level
+            else {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": True}
+        )
+        tok_json: dict[str, Any] = {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": added_tokens,
+            "normalizer": None,
+            "pre_tokenizer": pre_tok,
+            "post_processor": None,
+            "decoder": decoder,
+            "model": {
+                "type": "BPE",
+                "dropout": None,
+                "unk_token": unk_tok,
+                "continuing_subword_prefix": None,
+                "end_of_word_suffix": None,
+                "fuse_unk": False,
+                "byte_fallback": not is_byte_level,
+                "ignore_merges": False,
+                "vocab": vocab,
+                "merges": merges,
+            },
+        }
+        (odir / "tokenizer.json").write_text(json.dumps(tok_json, ensure_ascii=False), encoding="utf-8")
+
+    tcfg: dict[str, Any] = {}
+    if eos_tok is not None:
+        tcfg["eos_token"] = eos_tok
+    if bos_tok is not None:
+        tcfg["bos_token"] = bos_tok
+    chat_tmpl = meta.get("tokenizer.chat_template")
+    if isinstance(chat_tmpl, str) and chat_tmpl.strip():
+        tcfg["chat_template"] = chat_tmpl
+    if tcfg:
+        (odir / "tokenizer_config.json").write_text(json.dumps(tcfg, indent=2) + "\n", encoding="utf-8")
+
+
 def convert_gguf_to_zmoe(
     gguf_paths: str | Path | list[str | Path],
     out_dir: str | Path,
@@ -935,7 +1018,10 @@ def convert_gguf_to_zmoe(
     }
     if f"{arch}.attention.key_length" in meta:
         cfg_dict["head_dim"] = int(meta[f"{arch}.attention.key_length"])
+    if mtype == "olmoe":
+        cfg_dict["norm_topk_prob"] = False
     (odir / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+    _write_tokenizer_from_gguf_meta(meta, odir)
 
     layout = ExpertRecordLayout.from_dims(hidden_dim, moe_inter_dim)
     info_map = {str(it["name"]): it for it in ingester.tensor_infos()}

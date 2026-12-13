@@ -175,7 +175,7 @@ class MoESpecEngine:
         defer_cold_tail: int = 0,
     ) -> None:
         self.model = model
-        self.use_q1_shadow: bool = True if use_q1_shadow is None else bool(use_q1_shadow)
+        self.use_q1_shadow: bool = (model.backend == "mlx") if use_q1_shadow is None else bool(use_q1_shadow)
         if expert_budget is not None and int(expert_budget) > 0 and hasattr(model, "set_expert_budget"):
             model.set_expert_budget(int(expert_budget))
         self.margin_gate_tau: float = max(0.0, float(margin_gate_tau))

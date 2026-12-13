@@ -862,14 +862,24 @@ if HAS_TRITON:
         cold_w_ptr,
         cold_s_ptr,
         cold_z_ptr,
+        cold_mid_ptr,
+        hot_out_idx_ptr,
+        hot_out_w_ptr,
+        cold_out_idx_ptr,
+        cold_out_w_ptr,
         inter_out_ptr,
         M_actual,
         INTER: tl.constexpr,
         K: tl.constexpr,
         BLOCK_N: tl.constexpr,
         USE_BF16: tl.constexpr,
+        HAS_COLD_MID: tl.constexpr,
+        USE_GAUSSIAN_LUT: tl.constexpr,
+        HAS_HOT_OUT: tl.constexpr,
+        HAS_COLD_OUT: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
-        """Single-launch MixMoE Tensor-Core (`tl.dot`) W13+SwiGLU over unified Hot-4b + Cold-2b HBM bank."""
+        """Single-launch MixMoE Tensor-Core (`tl.dot`) W13+SwiGLU over unified Hot-4b + Cold-2b/3b HBM bank."""
         COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -930,13 +940,31 @@ if HAS_TRITON:
 
                 acc_g += dg * sg[None, :] + x_sum[:, None] * zg[None, :]
                 acc_u += du * su[None, :] + x_sum[:, None] * zu[None, :]
+
+            if HAS_HOT_OUT:
+                for ko in tl.static_range(K_OUT):
+                    col_j = tl.load(hot_out_idx_ptr + local_slot * K_OUT + ko)
+                    if (col_j >= 0) and (col_j < K):
+                        xk = tl.load(x_ptr + offs_m * K + col_j, mask=active_m, other=0.0).to(tl.float32)
+                        wg_k = tl.load(
+                            hot_out_w_ptr + local_slot * (n2 * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        wu_k = tl.load(
+                            hot_out_w_ptr + local_slot * (n2 * K_OUT) + offs_u * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        acc_g += xk[:, None] * wg_k[None, :]
+                        acc_u += xk[:, None] * wu_k[None, :]
         else:
             local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
+            k_words1: tl.constexpr = K // 32
             w_base = local_slot * (n2 * k_words2)
+            w1_base = local_slot * (n2 * k_words1)
             s_base = local_slot * (n2 * n_groups)
             offs_w2 = tl.arange(0, 4)
             shifts2 = tl.arange(0, 16) * 2
+            offs_w1 = tl.arange(0, 2)
+            shifts1 = tl.arange(0, 32)
 
             for g in range(0, n_groups):
                 x_tile = tl.load(
@@ -949,24 +977,71 @@ if HAS_TRITON:
                 col_w = (g * 4 + offs_w2)[None, :]
                 pg = tl.load(cold_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0)
                 pu = tl.load(cold_w_ptr + w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0)
-
-                qg_t = tl.trans(
-                    tl.reshape(((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
-                )
-                qu_t = tl.trans(
-                    tl.reshape(((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
-                )
-
-                dg = tl.dot(x_tile, qg_t)
-                du = tl.dot(x_tile, qu_t)
-
                 sg_r = tl.load(cold_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 zg_r = tl.load(cold_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 su_r = tl.load(cold_s_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 zu_r = tl.load(cold_z_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
 
-                acc_g += dg * (4.0 * sg_r)[None, :] + x_sum[:, None] * (zg_r + 1.5 * sg_r)[None, :]
-                acc_u += du * (4.0 * su_r)[None, :] + x_sum[:, None] * (zu_r + 1.5 * su_r)[None, :]
+                if HAS_COLD_MID:
+                    col_w1 = (g * 2 + offs_w1)[None, :]
+                    mg = tl.load(
+                        cold_mid_ptr + w1_base + offs_n[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    mu = tl.load(
+                        cold_mid_ptr + w1_base + offs_u[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    qhg = tl.reshape((pg[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    qhu = tl.reshape((pu[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    qmg = tl.reshape((mg[:, :, None] >> shifts1[None, None, :]) & 0x1, (BLOCK_N, 64))
+                    qmu = tl.reshape((mu[:, :, None] >> shifts1[None, None, :]) & 0x1, (BLOCK_N, 64))
+                    qg_t = tl.trans(((qhg << 1) | qmg).to(COMPUTE_DT))
+                    qu_t = tl.trans(((qhu << 1) | qmu).to(COMPUTE_DT))
+                    dg = tl.dot(x_tile, qg_t)
+                    du = tl.dot(x_tile, qu_t)
+                    acc_g += dg * (2.0 * sg_r)[None, :] + x_sum[:, None] * (zg_r + 0.5 * sg_r)[None, :]
+                    acc_u += du * (2.0 * su_r)[None, :] + x_sum[:, None] * (zu_r + 0.5 * su_r)[None, :]
+                elif USE_GAUSSIAN_LUT:
+                    qhg = tl.reshape((pg[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    qhu = tl.reshape((pu[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    qg_t = tl.trans(
+                        tl.where(qhg == 0, 2.45, tl.where(qhg == 1, 5.85, tl.where(qhg == 2, 9.15, 12.55))).to(
+                            COMPUTE_DT
+                        )
+                    )
+                    qu_t = tl.trans(
+                        tl.where(qhu == 0, 2.45, tl.where(qhu == 1, 5.85, tl.where(qhu == 2, 9.15, 12.55))).to(
+                            COMPUTE_DT
+                        )
+                    )
+                    dg = tl.dot(x_tile, qg_t)
+                    du = tl.dot(x_tile, qu_t)
+                    acc_g += dg * sg_r[None, :] + x_sum[:, None] * zg_r[None, :]
+                    acc_u += du * su_r[None, :] + x_sum[:, None] * zu_r[None, :]
+                else:
+                    qg_t = tl.trans(
+                        tl.reshape(((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+                    )
+                    qu_t = tl.trans(
+                        tl.reshape(((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+                    )
+                    dg = tl.dot(x_tile, qg_t)
+                    du = tl.dot(x_tile, qu_t)
+                    acc_g += dg * (4.0 * sg_r)[None, :] + x_sum[:, None] * (zg_r + 1.5 * sg_r)[None, :]
+                    acc_u += du * (4.0 * su_r)[None, :] + x_sum[:, None] * (zu_r + 1.5 * su_r)[None, :]
+
+            if HAS_COLD_OUT:
+                for ko in tl.static_range(K_OUT):
+                    col_j = tl.load(cold_out_idx_ptr + local_slot * K_OUT + ko)
+                    if (col_j >= 0) and (col_j < K):
+                        xk = tl.load(x_ptr + offs_m * K + col_j, mask=active_m, other=0.0).to(tl.float32)
+                        wg_k = tl.load(
+                            cold_out_w_ptr + local_slot * (n2 * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        wu_k = tl.load(
+                            cold_out_w_ptr + local_slot * (n2 * K_OUT) + offs_u * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        acc_g += xk[:, None] * wg_k[None, :]
+                        acc_u += xk[:, None] * wu_k[None, :]
 
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
         if USE_BF16:
@@ -993,6 +1068,11 @@ if HAS_TRITON:
         cold_w_ptr,
         cold_s_ptr,
         cold_z_ptr,
+        cold_mid_ptr,
+        hot_out_idx_ptr,
+        hot_out_w_ptr,
+        cold_out_idx_ptr,
+        cold_out_w_ptr,
         out_ptr,
         M_actual,
         N: tl.constexpr,
@@ -1000,8 +1080,13 @@ if HAS_TRITON:
         BLOCK_N: tl.constexpr,
         DETERMINISTIC: tl.constexpr,
         USE_BF16: tl.constexpr,
+        HAS_COLD_MID: tl.constexpr,
+        USE_GAUSSIAN_LUT: tl.constexpr,
+        HAS_HOT_OUT: tl.constexpr,
+        HAS_COLD_OUT: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
-        """Single-launch MixMoE Tensor-Core (`tl.dot`) W2 + weighted scatter-add over unified Hot-4b + Cold-2b HBM."""
+        """Single-launch MixMoE Tensor-Core W2 + scatter-add over Hot-4b + Cold-2b/3b HBM."""
         COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         u_idx = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -1050,13 +1135,27 @@ if HAS_TRITON:
                 sc = tl.load(hot_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 zp = tl.load(hot_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 acc += dot_q * sc[None, :] + a_sum[:, None] * zp[None, :]
+
+            if HAS_HOT_OUT:
+                for ko in tl.static_range(K_OUT):
+                    col_j = tl.load(hot_out_idx_ptr + local_slot * K_OUT + ko)
+                    if (col_j >= 0) and (col_j < K):
+                        ak = tl.load(act_ptr + slots_m * K + col_j, mask=active_m, other=0.0).to(tl.float32)
+                        wk = tl.load(
+                            hot_out_w_ptr + local_slot * (N * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        acc += ak[:, None] * wk[None, :]
         else:
             local_slot = (-(t_code + 2)).to(tl.int64)
             k_words2: tl.constexpr = K // 16
+            k_words1: tl.constexpr = K // 32
             w_base = local_slot * (N * k_words2)
+            w1_base = local_slot * (N * k_words1)
             s_base = local_slot * (N * n_groups)
             offs_w2 = tl.arange(0, 4)
             shifts2 = tl.arange(0, 16) * 2
+            offs_w1 = tl.arange(0, 2)
+            shifts1 = tl.arange(0, 32)
 
             for g in range(0, n_groups):
                 a_tile = tl.load(
@@ -1070,14 +1169,42 @@ if HAS_TRITON:
                 packed = tl.load(
                     cold_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                 )
-                q_t = tl.trans(
-                    tl.reshape(((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
-                )
-                dot_q = tl.dot(a_tile, q_t)
-
                 sc_r = tl.load(cold_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
                 zp_r = tl.load(cold_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
-                acc += dot_q * (4.0 * sc_r)[None, :] + a_sum[:, None] * (zp_r + 1.5 * sc_r)[None, :]
+
+                if HAS_COLD_MID:
+                    col_w1 = (g * 2 + offs_w1)[None, :]
+                    mp = tl.load(
+                        cold_mid_ptr + w1_base + offs_n[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    qh = tl.reshape((packed[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    qm = tl.reshape((mp[:, :, None] >> shifts1[None, None, :]) & 0x1, (BLOCK_N, 64))
+                    q_t = tl.trans(((qh << 1) | qm).to(COMPUTE_DT))
+                    dot_q = tl.dot(a_tile, q_t)
+                    acc += dot_q * (2.0 * sc_r)[None, :] + a_sum[:, None] * (zp_r + 0.5 * sc_r)[None, :]
+                elif USE_GAUSSIAN_LUT:
+                    qh = tl.reshape((packed[:, :, None] >> shifts2[None, None, :]) & 0x3, (BLOCK_N, 64))
+                    q_t = tl.trans(
+                        tl.where(qh == 0, 2.45, tl.where(qh == 1, 5.85, tl.where(qh == 2, 9.15, 12.55))).to(COMPUTE_DT)
+                    )
+                    dot_q = tl.dot(a_tile, q_t)
+                    acc += dot_q * sc_r[None, :] + a_sum[:, None] * zp_r[None, :]
+                else:
+                    q_t = tl.trans(
+                        tl.reshape(((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+                    )
+                    dot_q = tl.dot(a_tile, q_t)
+                    acc += dot_q * (4.0 * sc_r)[None, :] + a_sum[:, None] * (zp_r + 1.5 * sc_r)[None, :]
+
+            if HAS_COLD_OUT:
+                for ko in tl.static_range(K_OUT):
+                    col_j = tl.load(cold_out_idx_ptr + local_slot * K_OUT + ko)
+                    if (col_j >= 0) and (col_j < K):
+                        ak = tl.load(act_ptr + slots_m * K + col_j, mask=active_m, other=0.0).to(tl.float32)
+                        wk = tl.load(
+                            cold_out_w_ptr + local_slot * (N * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                        ).to(tl.float32)
+                        acc += ak[:, None] * wk[None, :]
 
         weighted = acc * scores_m[:, None]
         if DETERMINISTIC:
@@ -2410,6 +2537,8 @@ if HAS_TRITON:
         hot_w_ptr,
         hot_s_ptr,
         hot_z_ptr,
+        hot_out_idx_ptr,
+        hot_out_w_ptr,
         inter_out_ptr,
         num_e,
         INTER: tl.constexpr,
@@ -2418,6 +2547,8 @@ if HAS_TRITON:
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         USE_BF16: tl.constexpr,
+        HAS_OUTLIERS: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
         """Zero-padding 128B warp-coalesced per-slot Hot-4bit MoE W13+SwiGLU kernel (no bitmask CTA, 0 atomics)."""
         slot_i = tl.program_id(0)
@@ -2428,7 +2559,7 @@ if HAS_TRITON:
         sc_v = tl.load(scores_ptr + slot_i).to(tl.float32)
         if ((eid < 0) or (eid >= num_e)) or (sc_v == 0.0):
             return
-        local_slot = tl.load(tier_map_ptr + eid)
+        local_slot = tl.load(tier_map_ptr + eid).to(tl.int64)
         if local_slot < 0:
             return
 
@@ -2486,6 +2617,20 @@ if HAS_TRITON:
             acc_g += tl.sum(dg * sg + zg * x_sum[None, :], axis=1)
             acc_u += tl.sum(du * su + zu * x_sum[None, :], axis=1)
 
+        if HAS_OUTLIERS:
+            for ko in tl.static_range(K_OUT):
+                col_j = tl.load(hot_out_idx_ptr + local_slot * K_OUT + ko)
+                if (col_j >= 0) and (col_j < K):
+                    xk = tl.load(x_ptr + x_base + col_j).to(tl.float32)
+                    wg_k = tl.load(
+                        hot_out_w_ptr + local_slot * (n2 * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    wu_k = tl.load(
+                        hot_out_w_ptr + local_slot * (n2 * K_OUT) + offs_u * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    acc_g += wg_k * xk
+                    acc_u += wu_k * xk
+
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
         if USE_BF16:
             act_out = act_f32.to(tl.bfloat16)
@@ -2502,6 +2647,8 @@ if HAS_TRITON:
         hot_w_ptr,
         hot_s_ptr,
         hot_z_ptr,
+        hot_out_idx_ptr,
+        hot_out_w_ptr,
         slot_out_ptr,
         num_e,
         N: tl.constexpr,
@@ -2509,6 +2656,8 @@ if HAS_TRITON:
         BLOCK_N: tl.constexpr,
         GSTEP: tl.constexpr,
         ZERO_UNMAPPED: tl.constexpr,
+        HAS_OUTLIERS: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -2521,9 +2670,9 @@ if HAS_TRITON:
             if ZERO_UNMAPPED:
                 tl.store(slot_out_ptr + slot_i * N + offs_n, 0.0, mask=mask_n)
             return
-        local_slot = tl.load(tier_map_ptr + eid)
+        local_slot = tl.load(tier_map_ptr + eid).to(tl.int64)
         if local_slot < 0:
-            if ZERO_UNMAPPED and local_slot == -1:
+            if ZERO_UNMAPPED and (local_slot == -1):
                 tl.store(slot_out_ptr + slot_i * N + offs_n, 0.0, mask=mask_n)
             return
 
@@ -2567,6 +2716,16 @@ if HAS_TRITON:
             )
             acc += tl.sum(dot_g * sc + zp * a_sum[None, :], axis=1)
 
+        if HAS_OUTLIERS:
+            for ko in tl.static_range(K_OUT):
+                col_j = tl.load(hot_out_idx_ptr + local_slot * K_OUT + ko)
+                if (col_j >= 0) and (col_j < K):
+                    ak = tl.load(act_ptr + act_base + col_j).to(tl.float32)
+                    wk = tl.load(
+                        hot_out_w_ptr + local_slot * (N * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    acc += wk * ak
+
         tl.store(slot_out_ptr + slot_i * N + offs_n, acc * sc_v, mask=mask_n)
 
     @triton.jit
@@ -2589,6 +2748,9 @@ if HAS_TRITON:
         cold_lo_ptr,
         cache_lo_ptr,
         stage_lo_ptr,
+        cold_mid_ptr,
+        cold_out_idx_ptr,
+        cold_out_w_ptr,
         inter_out_ptr,
         num_e,
         top_lo_k,
@@ -2601,8 +2763,12 @@ if HAS_TRITON:
         HAS_CACHE: tl.constexpr,
         HAS_STAGE: tl.constexpr,
         HAS_LO: tl.constexpr,
+        HAS_COLD_MID: tl.constexpr,
+        USE_GAUSSIAN_LUT: tl.constexpr,
+        HAS_OUTLIERS: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
-        """128B PCIe-TLP-coalesced per-slot Cold Hi-2bit / PagedMoE `top_lo_k` Nested `2+2` W13+SwiGLU GEMV."""
+        """128B PCIe-TLP-coalesced per-slot Cold Hi-2bit / M3 3-bit / Nested `2+2` W13+SwiGLU GEMV."""
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
         x_base = (slot_i // TOP_K) * K
@@ -2615,7 +2781,7 @@ if HAS_TRITON:
         t_code = tl.load(tier_map_ptr + eid)
         if t_code > -2:
             return
-        local_slot = -(t_code + 2)
+        local_slot = (-(t_code + 2)).to(tl.int64)
 
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_n = offs_n < INTER
@@ -2623,6 +2789,7 @@ if HAS_TRITON:
         n2: tl.constexpr = INTER * 2
         n_groups: tl.constexpr = K // 64
         k_words2: tl.constexpr = K // 16
+        k_words1: tl.constexpr = K // 32
         words_step: tl.constexpr = GSTEP * 4
         n_steps: tl.constexpr = n_groups // GSTEP
 
@@ -2630,10 +2797,11 @@ if HAS_TRITON:
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
         use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
-        eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
+        eff_slot = c_slot.to(tl.int64) if use_cache else (s_slot.to(tl.int64) if use_stage else local_slot)
         w_base = eff_slot * (n2 * k_words2)
         s_base = eff_slot * (n2 * n_groups)
         hi_w_base = local_slot * (n2 * k_words2)
+        hi_w1_base = local_slot * (n2 * k_words1)
         hi_s_base = local_slot * (n2 * n_groups)
         offs_w = tl.arange(0, words_step)
         offs_gs = tl.arange(0, GSTEP)
@@ -2650,6 +2818,8 @@ if HAS_TRITON:
 
             col_w = (g0 * 4 + offs_w)[None, :]
             col_g = (g0 + offs_gs)[None, :]
+            col_w1 = ((g0 * 4 + offs_w) >> 1)[None, :]
+            mid_half = (((g0 * 4 + offs_w) & 1) * 16)[None, :]
             if slot_uses_lo:
                 pg = tl.load(
                     cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
@@ -2690,6 +2860,8 @@ if HAS_TRITON:
                     lu = tl.load(
                         cold_lo_ptr + w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
+                mg = tl.zeros_like(pg)
+                mu = tl.zeros_like(pu)
             else:
                 if HAS_LO:
                     pg = tl.load(
@@ -2767,10 +2939,31 @@ if HAS_TRITON:
                     zu_r = tl.load(
                         cold_z_ptr + s_base + offs_u[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
                     ).to(tl.float32)
-                sg = 4.0 * sg_r
-                zg = zg_r + 1.5 * sg_r
-                su = 4.0 * su_r
-                zu = zu_r + 1.5 * su_r
+                if HAS_COLD_MID:
+                    mg = tl.load(
+                        cold_mid_ptr + hi_w1_base + offs_n[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    mu = tl.load(
+                        cold_mid_ptr + hi_w1_base + offs_u[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    sg = 2.0 * sg_r
+                    zg = zg_r + 0.5 * sg_r
+                    su = 2.0 * su_r
+                    zu = zu_r + 0.5 * su_r
+                elif USE_GAUSSIAN_LUT:
+                    mg = tl.zeros_like(pg)
+                    mu = tl.zeros_like(pu)
+                    sg = sg_r
+                    zg = zg_r
+                    su = su_r
+                    zu = zu_r
+                else:
+                    mg = tl.zeros_like(pg)
+                    mu = tl.zeros_like(pu)
+                    sg = 4.0 * sg_r
+                    zg = zg_r + 1.5 * sg_r
+                    su = 4.0 * su_r
+                    zu = zu_r + 1.5 * su_r
                 lg = tl.zeros_like(pg)
                 lu = tl.zeros_like(pu)
 
@@ -2781,6 +2974,18 @@ if HAS_TRITON:
                 if slot_uses_lo:
                     qg = ((((pg >> (j * 2)) & 0x3) << 2) | ((lg >> (j * 2)) & 0x3)).to(tl.float32)
                     qu = ((((pu >> (j * 2)) & 0x3) << 2) | ((lu >> (j * 2)) & 0x3)).to(tl.float32)
+                elif HAS_COLD_MID:
+                    qhg = (pg >> (j * 2)) & 0x3
+                    qhu = (pu >> (j * 2)) & 0x3
+                    qmg = (mg >> (mid_half + j)) & 0x1
+                    qmu = (mu >> (mid_half + j)) & 0x1
+                    qg = ((qhg << 1) | qmg).to(tl.float32)
+                    qu = ((qhu << 1) | qmu).to(tl.float32)
+                elif USE_GAUSSIAN_LUT:
+                    qhg = (pg >> (j * 2)) & 0x3
+                    qhu = (pu >> (j * 2)) & 0x3
+                    qg = tl.where(qhg == 0, 2.45, tl.where(qhg == 1, 5.85, tl.where(qhg == 2, 9.15, 12.55)))
+                    qu = tl.where(qhu == 0, 2.45, tl.where(qhu == 1, 5.85, tl.where(qhu == 2, 9.15, 12.55)))
                 else:
                     qg = ((pg >> (j * 2)) & 0x3).to(tl.float32)
                     qu = ((pu >> (j * 2)) & 0x3).to(tl.float32)
@@ -2791,6 +2996,20 @@ if HAS_TRITON:
 
             acc_g += tl.sum(dg * sg + zg * x_sum[None, :], axis=1)
             acc_u += tl.sum(du * su + zu * x_sum[None, :], axis=1)
+
+        if HAS_OUTLIERS:
+            for ko in tl.static_range(K_OUT):
+                col_j = tl.load(cold_out_idx_ptr + local_slot * K_OUT + ko)
+                if (col_j >= 0) and (col_j < K):
+                    xk = tl.load(x_ptr + x_base + col_j).to(tl.float32)
+                    wg_k = tl.load(
+                        cold_out_w_ptr + local_slot * (n2 * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    wu_k = tl.load(
+                        cold_out_w_ptr + local_slot * (n2 * K_OUT) + offs_u * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    acc_g += wg_k * xk
+                    acc_u += wu_k * xk
 
         act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
         if USE_BF16:
@@ -2819,6 +3038,9 @@ if HAS_TRITON:
         cold_lo_ptr,
         cache_lo_ptr,
         stage_lo_ptr,
+        cold_mid_ptr,
+        cold_out_idx_ptr,
+        cold_out_w_ptr,
         slot_out_ptr,
         num_e,
         top_lo_k,
@@ -2831,6 +3053,10 @@ if HAS_TRITON:
         HAS_CACHE: tl.constexpr,
         HAS_STAGE: tl.constexpr,
         HAS_LO: tl.constexpr,
+        HAS_COLD_MID: tl.constexpr,
+        USE_GAUSSIAN_LUT: tl.constexpr,
+        HAS_OUTLIERS: tl.constexpr,
+        K_OUT: tl.constexpr,
     ) -> None:
         slot_i = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -2846,13 +3072,14 @@ if HAS_TRITON:
             return
         t_code = tl.load(tier_map_ptr + eid)
         if t_code > -2:
-            if ZERO_UNMAPPED and t_code == -1:
+            if ZERO_UNMAPPED and (t_code == -1):
                 tl.store(slot_out_ptr + slot_i * N + offs_n, 0.0, mask=mask_n)
             return
-        local_slot = -(t_code + 2)
+        local_slot = (-(t_code + 2)).to(tl.int64)
 
         n_groups: tl.constexpr = K // 64
         k_words2: tl.constexpr = K // 16
+        k_words1: tl.constexpr = K // 32
         words_step: tl.constexpr = GSTEP * 4
         n_steps: tl.constexpr = n_groups // GSTEP
 
@@ -2860,10 +3087,11 @@ if HAS_TRITON:
         use_cache = HAS_CACHE and (c_slot >= 0)
         s_slot = tl.load(stage_map_ptr + local_slot) if (HAS_STAGE and (not use_cache)) else -1
         use_stage = (HAS_STAGE and (not use_cache)) and (s_slot >= 0)
-        eff_slot = c_slot if use_cache else (s_slot if use_stage else local_slot)
+        eff_slot = c_slot.to(tl.int64) if use_cache else (s_slot.to(tl.int64) if use_stage else local_slot)
         w_base = eff_slot * (N * k_words2)
         s_base = eff_slot * (N * n_groups)
         hi_w_base = local_slot * (N * k_words2)
+        hi_w1_base = local_slot * (N * k_words1)
         hi_s_base = local_slot * (N * n_groups)
         offs_w = tl.arange(0, words_step)
         offs_gs = tl.arange(0, GSTEP)
@@ -2880,6 +3108,8 @@ if HAS_TRITON:
 
             col_w = (g0 * 4 + offs_w)[None, :]
             col_g = (g0 + offs_gs)[None, :]
+            col_w1 = ((g0 * 4 + offs_w) >> 1)[None, :]
+            mid_half = (((g0 * 4 + offs_w) & 1) * 16)[None, :]
             if slot_uses_lo:
                 packed = tl.load(
                     cold_w_ptr + hi_w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
@@ -2902,6 +3132,7 @@ if HAS_TRITON:
                     lo_p = tl.load(
                         cold_lo_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
                     )
+                mp = tl.zeros_like(packed)
             else:
                 if HAS_LO:
                     packed = tl.load(
@@ -2943,8 +3174,20 @@ if HAS_TRITON:
                     zp_r = tl.load(
                         cold_z_ptr + s_base + offs_n[:, None] * n_groups + col_g, mask=mask_n[:, None], other=0.0
                     ).to(tl.float32)
-                sc = 4.0 * sc_r
-                zp = zp_r + 1.5 * sc_r
+                if HAS_COLD_MID:
+                    mp = tl.load(
+                        cold_mid_ptr + hi_w1_base + offs_n[:, None] * k_words1 + col_w1, mask=mask_n[:, None], other=0
+                    )
+                    sc = 2.0 * sc_r
+                    zp = zp_r + 0.5 * sc_r
+                elif USE_GAUSSIAN_LUT:
+                    mp = tl.zeros_like(packed)
+                    sc = sc_r
+                    zp = zp_r
+                else:
+                    mp = tl.zeros_like(packed)
+                    sc = 4.0 * sc_r
+                    zp = zp_r + 1.5 * sc_r
                 lo_p = tl.zeros_like(packed)
 
             dot_w = tl.zeros((BLOCK_N, words_step), dtype=tl.float32)
@@ -2952,12 +3195,29 @@ if HAS_TRITON:
                 a_j = tl.sum(a_w * (tl.arange(0, 16)[None, :] == j).to(tl.float32), axis=1)
                 if slot_uses_lo:
                     qw = ((((packed >> (j * 2)) & 0x3) << 2) | ((lo_p >> (j * 2)) & 0x3)).to(tl.float32)
+                elif HAS_COLD_MID:
+                    qh = (packed >> (j * 2)) & 0x3
+                    qm = (mp >> (mid_half + j)) & 0x1
+                    qw = ((qh << 1) | qm).to(tl.float32)
+                elif USE_GAUSSIAN_LUT:
+                    qh = (packed >> (j * 2)) & 0x3
+                    qw = tl.where(qh == 0, 2.45, tl.where(qh == 1, 5.85, tl.where(qh == 2, 9.15, 12.55)))
                 else:
                     qw = ((packed >> (j * 2)) & 0x3).to(tl.float32)
                 dot_w += qw * a_j[None, :]
             dot_g = tl.sum(tl.reshape(dot_w, (BLOCK_N, GSTEP, 4)), axis=2)
 
             acc += tl.sum(dot_g * sc + zp * a_sum[None, :], axis=1)
+
+        if HAS_OUTLIERS:
+            for ko in tl.static_range(K_OUT):
+                col_j = tl.load(cold_out_idx_ptr + local_slot * K_OUT + ko)
+                if (col_j >= 0) and (col_j < K):
+                    ak = tl.load(act_ptr + act_base + col_j).to(tl.float32)
+                    wk = tl.load(
+                        cold_out_w_ptr + local_slot * (N * K_OUT) + offs_n * K_OUT + ko, mask=mask_n, other=0.0
+                    ).to(tl.float32)
+                    acc += wk * ak
 
         tl.store(slot_out_ptr + slot_i * N + offs_n, acc * sc_v, mask=mask_n)
 
@@ -3250,7 +3510,7 @@ _CUDA_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
 
 
 _CUDA_USE_MONOMOE: bool = True
-_CUDA_USE_SMEM_MONOMOE: bool = True
+_CUDA_USE_SMEM_MONOMOE: bool = False
 _MOE_DETERMINISTIC_FP32: bool = False
 
 
@@ -3373,8 +3633,8 @@ class CudaTwoStreamMoERunner:
         )
         m_tok, k_dim = x.shape
         if m_tok > 16:
-            # Prefill: expert-grouped GEMM reads each expert once per chunk (instead of once per 16 tokens).
-            if (not is_v2_bank) and (not bool(torch.any(bank.tier_map == -999).item())):
+            # Prefill: expert-grouped GEMM reads each expert once per chunk (supports both v1 and v2 2+1+1+outliers).
+            if not bool(torch.any(bank.tier_map == -999).item()):
                 from zeromoe.kernels.cuda_grouped_moe import grouped_moe_prefill
 
                 staged = self.stager.get(bank) if self.stager is not None else None
@@ -3460,9 +3720,52 @@ class CudaTwoStreamMoERunner:
         )
         is_mix_hbm = run_hot and run_cold and is_hbm_resident
         has_v2_features = is_v2_bank
+        v2_has_cold_mid = bool(
+            getattr(bank, "has_cold_mid", False)
+            and getattr(bank, "cold_mid_w13", None) is not None
+            and getattr(bank, "cold_mid_w2", None) is not None
+        )
+        v2_use_gaussian_lut = bool(getattr(bank, "use_gaussian_lut", False)) and (not v2_has_cold_mid)
+        v2_has_outliers = bool(getattr(bank, "has_outliers", False)) and int(getattr(bank, "max_outliers", 0)) > 0
+        v2_k_out = max(1, int(getattr(bank, "max_outliers", 0))) if v2_has_outliers else 1
+        v2_has_hot_out13 = v2_has_outliers and (
+            getattr(bank, "hot_w13_out_idx", None) is not None and getattr(bank, "hot_w13_out_w", None) is not None
+        )
+        v2_has_cold_out13 = v2_has_outliers and (
+            getattr(bank, "cold_w13_out_idx", None) is not None and getattr(bank, "cold_w13_out_w", None) is not None
+        )
+        v2_has_hot_out2 = v2_has_outliers and (
+            getattr(bank, "hot_w2_out_idx", None) is not None and getattr(bank, "hot_w2_out_w", None) is not None
+        )
+        v2_has_cold_out2 = v2_has_outliers and (
+            getattr(bank, "cold_w2_out_idx", None) is not None and getattr(bank, "cold_w2_out_w", None) is not None
+        )
+
+        v2_hw13 = bank.hot_w13 if bank.hot_w13 is not None else bank.cold_w13
+        v2_hs13 = bank.hot_s13 if bank.hot_s13 is not None else bank.cold_s13
+        v2_hz13 = bank.hot_z13 if bank.hot_z13 is not None else bank.cold_z13
+        v2_hw2 = bank.hot_w2 if bank.hot_w2 is not None else bank.cold_w2
+        v2_hs2 = bank.hot_s2 if bank.hot_s2 is not None else bank.cold_s2
+        v2_hz2 = bank.hot_z2 if bank.hot_z2 is not None else bank.cold_z2
+        v2_cw13 = bank.cold_w13 if bank.cold_w13 is not None else v2_hw13
+        v2_cs13 = bank.cold_s13 if bank.cold_s13 is not None else v2_hs13
+        v2_cz13 = bank.cold_z13 if bank.cold_z13 is not None else v2_hz13
+        v2_cw2 = bank.cold_w2 if bank.cold_w2 is not None else v2_hw2
+        v2_cs2 = bank.cold_s2 if bank.cold_s2 is not None else v2_hs2
+        v2_cz2 = bank.cold_z2 if bank.cold_z2 is not None else v2_hz2
+        v2_cmid13 = bank.cold_mid_w13 if v2_has_cold_mid else v2_cw13
+        v2_cmid2 = bank.cold_mid_w2 if v2_has_cold_mid else v2_cw2
+        v2_hw13_oi = bank.hot_w13_out_idx if v2_has_hot_out13 else v2_hw13
+        v2_hw13_ow = bank.hot_w13_out_w if v2_has_hot_out13 else v2_hs13
+        v2_hw2_oi = bank.hot_w2_out_idx if v2_has_hot_out2 else v2_hw2
+        v2_hw2_ow = bank.hot_w2_out_w if v2_has_hot_out2 else v2_hs2
+        v2_cw13_oi = bank.cold_w13_out_idx if v2_has_cold_out13 else v2_hw13_oi
+        v2_cw13_ow = bank.cold_w13_out_w if v2_has_cold_out13 else v2_hw13_ow
+        v2_cw2_oi = bank.cold_w2_out_idx if v2_has_cold_out2 else v2_hw2_oi
+        v2_cw2_ow = bank.cold_w2_out_w if v2_has_cold_out2 else v2_hw2_ow
+
         smem_dims_ok = (
             _CUDA_USE_MONOMOE
-            and _CUDA_USE_SMEM_MONOMOE
             and (run_hot or run_cold)
             and (not use_nested)
             and 1 <= m_tok <= 16
@@ -3471,17 +3774,18 @@ class CudaTwoStreamMoERunner:
             and k_dim >= 64
             and (k_dim % 64) == 0
         )
-        can_smem_monomoe = smem_dims_ok and (
-            has_v2_features or (is_hbm_resident and (not deterministic))
-        )
-        use_smem_monomoe = can_smem_monomoe and (
+        # Persistent single-CTA SMEM MonoMoE is opt-in (`force_smem=True` or `set_cuda_smem_monomoe_enabled(True)`);
+        # default decode routes to high-occupancy per-slot GEMV (`M=1`/det/UVA) and `_mix_hbm_tc` (`M>=2`).
+        use_smem_monomoe = smem_dims_ok and (
             bool(force_smem)
-            or has_v2_features
-            or (force_smem is None and force_per_slot is not True)
+            or (
+                _CUDA_USE_SMEM_MONOMOE
+                and is_hbm_resident
+                and (not deterministic)
+                and (force_smem is None)
+                and (force_per_slot is not True)
+            )
         )
-        if has_v2_features and (not use_smem_monomoe):
-            self.last_kernel_kind = "v2_pytorch_ref"
-            return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
         if use_smem_monomoe:
             write_slots = bool(return_slots or deterministic)
             if write_slots:
@@ -3625,12 +3929,12 @@ class CudaTwoStreamMoERunner:
                 return smem_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
             return smem_out.to(x.dtype)
 
-        can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and inter >= 64 and k_dim >= 64
+        can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and (not has_v2_features) and inter >= 64 and k_dim >= 64
 
-        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, deterministic `M=1..16`, or partial `top_lo_k`):
+        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, deterministic `M=1..16`, v2 UVA offload, or `top_lo_k`):
         if deterministic and force_per_slot is None:
             use_per_slot = True
-        elif m_tok == 1 or (use_nested and eff_top_lo < top_k):
+        elif m_tok == 1 or (use_nested and eff_top_lo < top_k) or (has_v2_features and (not is_hbm_resident)):
             use_per_slot = True
         elif force_per_slot is not None:
             use_per_slot = bool(force_per_slot)
@@ -3718,6 +4022,9 @@ class CudaTwoStreamMoERunner:
                     clo13_m1,
                     c_lo13_m1,
                     s_lo13_m1,
+                    v2_cmid13,
+                    v2_cw13_oi,
+                    v2_cw13_ow,
                     inter_buf,
                     num_e,
                     eff_top_lo,
@@ -3730,6 +4037,10 @@ class CudaTwoStreamMoERunner:
                     HAS_CACHE=has_cache_m1,
                     HAS_STAGE=has_stage_m1,
                     HAS_LO=use_nested,
+                    HAS_COLD_MID=v2_has_cold_mid,
+                    USE_GAUSSIAN_LUT=v2_use_gaussian_lut,
+                    HAS_OUTLIERS=v2_has_cold_out13,
+                    K_OUT=v2_k_out,
                 )
                 _cold2_m1_gemv_w2_kernel[(num_slots, triton.cdiv(k_dim, m1_bn_w2))](
                     inter_buf,
@@ -3750,6 +4061,9 @@ class CudaTwoStreamMoERunner:
                     clo2_m1,
                     c_lo2_m1,
                     s_lo2_m1,
+                    v2_cmid2,
+                    v2_cw2_oi,
+                    v2_cw2_ow,
                     m1_slot_out,
                     num_e,
                     eff_top_lo,
@@ -3762,6 +4076,10 @@ class CudaTwoStreamMoERunner:
                     HAS_CACHE=has_cache_m1,
                     HAS_STAGE=has_stage_m1,
                     HAS_LO=use_nested,
+                    HAS_COLD_MID=v2_has_cold_mid,
+                    USE_GAUSSIAN_LUT=v2_use_gaussian_lut,
+                    HAS_OUTLIERS=v2_has_cold_out2,
+                    K_OUT=v2_k_out,
                 )
 
             if run_cold:
@@ -3783,6 +4101,8 @@ class CudaTwoStreamMoERunner:
                     bank.hot_w13,
                     bank.hot_s13,
                     bank.hot_z13,
+                    v2_hw13_oi,
+                    v2_hw13_ow,
                     inter_buf,
                     num_e,
                     INTER=inter,
@@ -3791,6 +4111,8 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=m1_bn,
                     GSTEP=hot_gs13,
                     USE_BF16=use_bf16,
+                    HAS_OUTLIERS=v2_has_hot_out13,
+                    K_OUT=v2_k_out,
                 )
                 _hot4_m1_gemv_w2_kernel[(num_slots, triton.cdiv(k_dim, m1_bn_w2))](
                     inter_buf,
@@ -3800,6 +4122,8 @@ class CudaTwoStreamMoERunner:
                     bank.hot_w2,
                     bank.hot_s2,
                     bank.hot_z2,
+                    v2_hw2_oi,
+                    v2_hw2_ow,
                     m1_slot_out,
                     num_e,
                     N=k_dim,
@@ -3807,6 +4131,8 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=m1_bn_w2,
                     GSTEP=hot_gs2,
                     ZERO_UNMAPPED=True,
+                    HAS_OUTLIERS=v2_has_hot_out2,
+                    K_OUT=v2_k_out,
                 )
 
             if use_2s_m1:
@@ -3820,7 +4146,7 @@ class CudaTwoStreamMoERunner:
             )
             return out_m1
 
-        if is_mix_hbm:
+        if is_mix_hbm or (has_v2_features and is_hbm_resident):
             if (
                 self._scratch_slot_out is None
                 or self._scratch_slot_out.shape[0] < num_slots
@@ -3846,6 +4172,8 @@ class CudaTwoStreamMoERunner:
                 u_max,
                 top_k,
                 MAX_SLOTS=max_pow2,
+                ALLOW_HOT=run_hot,
+                ALLOW_COLD=run_cold,
             )
             if can_monomoe:
                 wm_bn13 = 64 if inter >= 64 else 32
@@ -3899,18 +4227,28 @@ class CudaTwoStreamMoERunner:
                     self.hot_u_slot,
                     self.hot_tmask,
                     self.hot_uslots,
-                    bank.hot_w13,
-                    bank.hot_s13,
-                    bank.hot_z13,
-                    bank.cold_w13,
-                    bank.cold_s13,
-                    bank.cold_z13,
+                    v2_hw13,
+                    v2_hs13,
+                    v2_hz13,
+                    v2_cw13,
+                    v2_cs13,
+                    v2_cz13,
+                    v2_cmid13,
+                    v2_hw13_oi,
+                    v2_hw13_ow,
+                    v2_cw13_oi,
+                    v2_cw13_ow,
                     inter_buf,
                     m_tok,
                     INTER=inter,
                     K=k_dim,
                     BLOCK_N=mix_bn13,
                     USE_BF16=use_bf16,
+                    HAS_COLD_MID=v2_has_cold_mid,
+                    USE_GAUSSIAN_LUT=v2_use_gaussian_lut,
+                    HAS_HOT_OUT=v2_has_hot_out13,
+                    HAS_COLD_OUT=v2_has_cold_out13,
+                    K_OUT=v2_k_out,
                     num_warps=4,
                     num_stages=2,
                 )
@@ -3920,12 +4258,17 @@ class CudaTwoStreamMoERunner:
                     self.hot_tmask,
                     self.hot_uslots,
                     self.hot_uscores,
-                    bank.hot_w2,
-                    bank.hot_s2,
-                    bank.hot_z2,
-                    bank.cold_w2,
-                    bank.cold_s2,
-                    bank.cold_z2,
+                    v2_hw2,
+                    v2_hs2,
+                    v2_hz2,
+                    v2_cw2,
+                    v2_cs2,
+                    v2_cz2,
+                    v2_cmid2,
+                    v2_hw2_oi,
+                    v2_hw2_ow,
+                    v2_cw2_oi,
+                    v2_cw2_ow,
                     mix_slot_out,
                     m_tok,
                     N=k_dim,
@@ -3933,6 +4276,11 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=mix_bn2,
                     DETERMINISTIC=True,
                     USE_BF16=use_bf16,
+                    HAS_COLD_MID=v2_has_cold_mid,
+                    USE_GAUSSIAN_LUT=v2_use_gaussian_lut,
+                    HAS_HOT_OUT=v2_has_hot_out2,
+                    HAS_COLD_OUT=v2_has_cold_out2,
+                    K_OUT=v2_k_out,
                     num_warps=4,
                 )
             self.last_kernel_kind = "monomoe_wm" if can_monomoe else "dedup_tc"

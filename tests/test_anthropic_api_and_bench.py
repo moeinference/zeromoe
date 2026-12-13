@@ -694,7 +694,7 @@ def test_zmoe_bench_run_emits_verified_schema(tmp_path: Path) -> None:
 def test_bench_run_maps_nfast_and_m3_before_ensure_model_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Task 20 fix: `N-FAST`/`M3` map to `N`/`M` before calling `ensure_model_ready`."""
+    """Task 20 + v2 fix: preserve `M3`/`N-FAST` through `ensure_model_ready` and `from_zmoe`."""
     from zeromoe import bench_suite
     from zeromoe.checkpoints import normalize_checkpoint_profile
 
@@ -726,6 +726,6 @@ def test_bench_run_maps_nfast_and_m3_before_ensure_model_ready(
         ctx_lengths=[16],
         max_new_tokens=4,
     )
-    assert seen_profiles == ["M", "N"]
+    assert seen_profiles == ["M3", "N-FAST"]
     assert rep_m3["model"]["profile"] == "M3"
     assert rep_nf["model"]["profile"] == "N-FAST"

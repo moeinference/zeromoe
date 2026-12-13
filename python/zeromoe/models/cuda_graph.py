@@ -339,7 +339,12 @@ class CUDAGraphDecodeMixin:
                         else:
                             h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
                     if idx in cap_idx_pos:
-                        cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
+                        if next_attn_read is not None:
+                            cap_bufs[cap_idx_pos[idx]].copy_(next_attn_read[0])
+                        elif (idx + 1) < n_blk and self.blocks[idx + 1].attn_gr is not None:
+                            cap_bufs[cap_idx_pos[idx]].copy_(self.blocks[idx + 1].attn_gr.read(h4)[0])
+                        else:
+                            cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
                 mixed_final, _ = next_attn_read if next_attn_read is not None else self.final_gr.read(h4)
                 logits = self.project_logits(mixed_final, already_normed=True, greedy_only=greedy_only)  # type: ignore[attr-defined]
                 out_h = h4.reshape(m_tok, self.num_streams * self.hidden_dim)  # type: ignore[attr-defined]

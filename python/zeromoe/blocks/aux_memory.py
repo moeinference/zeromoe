@@ -448,7 +448,12 @@ class Qwen38PLELayer:
         s_len = len(token_ids)
         ids_i64 = [int(t) for t in token_ids]
         init_h = list(self._history)
-        is_tree = tree_plan is not None and s_len >= 2 and self._spec_active
+        is_tree = (
+            tree_plan is not None
+            and (not getattr(tree_plan, "is_linear", False))
+            and s_len >= 2
+            and self._spec_active
+        )
 
         if is_tree:
             parent_list: list[int] = list(tree_plan.parent_idx)
@@ -616,7 +621,12 @@ class Qwen38PLELayer:
         s_len = len(token_ids)
         ids_i64 = [int(t) for t in token_ids]
         init_h = list(self._history)
-        is_tree = tree_plan is not None and s_len >= 2 and self._spec_active
+        is_tree = (
+            tree_plan is not None
+            and (not getattr(tree_plan, "is_linear", False))
+            and s_len >= 2
+            and self._spec_active
+        )
 
         if is_tree:
             p_list: list[int] = list(tree_plan.parent_idx)

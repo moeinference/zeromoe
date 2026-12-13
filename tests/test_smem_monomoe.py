@@ -644,31 +644,35 @@ def test_folded_shared_expert_zero_hot_routed_slots_and_rebalance_preservation(t
 def test_cuda_smem_monomoe_toggle_and_deterministic_bypass() -> None:
     import torch
 
-    cuda_triton_moe.set_cuda_smem_monomoe_enabled(False)
-    assert cuda_triton_moe._CUDA_USE_SMEM_MONOMOE is False
-    cuda_triton_moe.set_cuda_smem_monomoe_enabled(True)
-    assert cuda_triton_moe._CUDA_USE_SMEM_MONOMOE is True
+    prev = cuda_triton_moe._CUDA_USE_SMEM_MONOMOE
+    try:
+        cuda_triton_moe.set_cuda_smem_monomoe_enabled(False)
+        assert cuda_triton_moe._CUDA_USE_SMEM_MONOMOE is False
+        cuda_triton_moe.set_cuda_smem_monomoe_enabled(True)
+        assert cuda_triton_moe._CUDA_USE_SMEM_MONOMOE is True
 
-    if not (torch.cuda.is_available() and HAS_TRITON):
-        return
-    dev = torch.device("cuda")
-    num_e, k_dim, inter_dim, top_k = 8, 256, 768, 4
-    is_hot = np.array([True, False, True, False, False, True, False, False])
-    bank, _, _ = _build_cuda_2p1p1_bank(
-        num_e=num_e,
-        k_dim=k_dim,
-        inter_dim=inter_dim,
-        is_hot_mask=is_hot,
-        cold_mode="cold2_uniform",
-        with_outliers=False,
-        dev=dev,
-    )
-    runner = CudaTwoStreamMoERunner(device=dev)
-    x = torch.randn((4, k_dim), device=dev, dtype=torch.float16) * 0.3
-    ids = torch.randint(0, num_e, (4, top_k), device=dev, dtype=torch.int32)
-    sc = torch.full((4, top_k), 0.25, device=dev, dtype=torch.float16)
-    _ = runner.forward(x, ids, sc, bank, deterministic=True)
-    assert runner.last_kernel_kind == "per_slot_gemv"
-    _ = runner.forward(x, ids, sc, bank, deterministic=False)
-    assert runner.last_kernel_kind == "monomoe_smem"
+        if not (torch.cuda.is_available() and HAS_TRITON):
+            return
+        dev = torch.device("cuda")
+        num_e, k_dim, inter_dim, top_k = 8, 256, 768, 4
+        is_hot = np.array([True, False, True, False, False, True, False, False])
+        bank, _, _ = _build_cuda_2p1p1_bank(
+            num_e=num_e,
+            k_dim=k_dim,
+            inter_dim=inter_dim,
+            is_hot_mask=is_hot,
+            cold_mode="cold2_uniform",
+            with_outliers=False,
+            dev=dev,
+        )
+        runner = CudaTwoStreamMoERunner(device=dev)
+        x = torch.randn((4, k_dim), device=dev, dtype=torch.float16) * 0.3
+        ids = torch.randint(0, num_e, (4, top_k), device=dev, dtype=torch.int32)
+        sc = torch.full((4, top_k), 0.25, device=dev, dtype=torch.float16)
+        _ = runner.forward(x, ids, sc, bank, deterministic=True)
+        assert runner.last_kernel_kind == "per_slot_gemv"
+        _ = runner.forward(x, ids, sc, bank, deterministic=False)
+        assert runner.last_kernel_kind == "monomoe_smem"
+    finally:
+        cuda_triton_moe.set_cuda_smem_monomoe_enabled(prev)
 

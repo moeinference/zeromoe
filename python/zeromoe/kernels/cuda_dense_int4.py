@@ -232,7 +232,7 @@ if HAS_TRITON:
         GSTEP: tl.constexpr,
         USE_BF16: tl.constexpr,
     ) -> None:
-        """Zero-Transpose 128B (`GSTEP=4`) Tensor-Core `4 <= M <= 16` INT4 Group-64 GEMV (1.78x faster on L4)."""
+        """Zero-spill Tensor-Core `4 <= M <= 16` INT4 Group-64 GEMV (1 group/iter, 0 register spill)."""
         COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         pid_n = tl.program_id(0)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -242,42 +242,29 @@ if HAS_TRITON:
 
         n_groups: tl.constexpr = K // 64
         k_words: tl.constexpr = K // 8
-        BK: tl.constexpr = GSTEP * 64
-        words_step: tl.constexpr = GSTEP * 8
-        n_steps: tl.constexpr = K // BK
-
-        offs_w = tl.arange(0, words_step)
+        offs_w = tl.arange(0, 8)
+        offs_k = tl.arange(0, 64)
         shifts4 = (tl.arange(0, 8) * 4)[None, None, :]
 
         acc = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
 
-        for st in range(0, n_steps):
-            g0 = st * GSTEP
+        for g in range(0, n_groups):
+            x_sub = tl.load(
+                x_ptr + offs_m[None, :] * K + (g * 64 + offs_k)[:, None],
+                mask=mask_m[None, :],
+                other=0.0,
+            ).to(COMPUTE_DT)
+            x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
             packed = tl.load(
-                qw_ptr + offs_n[:, None] * k_words + (g0 * 8 + offs_w)[None, :],
+                qw_ptr + offs_n[:, None] * k_words + (g * 8 + offs_w)[None, :],
                 mask=mask_n[:, None],
                 other=0,
             )
-            q_all = tl.reshape(((packed[:, :, None] >> shifts4) & 0xF).to(COMPUTE_DT), (BLOCK_N, GSTEP, 64))
-            for gs in tl.static_range(GSTEP):
-                k_sub = (g0 + gs) * 64 + tl.arange(0, 64)
-                x_sub = tl.load(
-                    x_ptr + offs_m[None, :] * K + k_sub[:, None],
-                    mask=mask_m[None, :],
-                    other=0.0,
-                ).to(COMPUTE_DT)
-                x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
-                q_sub = tl.reshape(
-                    tl.sum(
-                        tl.where(tl.arange(0, GSTEP)[None, :, None] == gs, q_all.to(tl.float32), 0.0),
-                        axis=1,
-                    ),
-                    (BLOCK_N, 64),
-                ).to(COMPUTE_DT)
-                dg = tl.dot(q_sub, x_sub)
-                sc = tl.load(sc_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
-                zp = tl.load(zr_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
-                acc += dg * sc[:, None] + zp[:, None] * x_sum[None, :]
+            q_sub = tl.reshape(((packed[:, :, None] >> shifts4) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
+            dg = tl.dot(q_sub, x_sub)
+            sc = tl.load(sc_ptr + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+            zp = tl.load(zr_ptr + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+            acc += dg * sc[:, None] + zp[:, None] * x_sum[None, :]
 
         out_mn = tl.trans(acc).to(COMPUTE_DT)
         tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], out_mn, mask=mask_m[:, None] & mask_n[None, :])
@@ -297,7 +284,7 @@ if HAS_TRITON:
         GSTEP: tl.constexpr,
         USE_BF16: tl.constexpr,
     ) -> None:
-        """Zero-Transpose 128B (`GSTEP=4`) Tensor-Core INT4 Group-64 GEMM for `17 <= M < 64` (e.g. DFlash fused KV)."""
+        """Zero-spill Tensor-Core INT4 Group-64 GEMM for `17 <= M < 64` (1 group/iter, 0 register spill)."""
         COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -309,42 +296,29 @@ if HAS_TRITON:
 
         n_groups: tl.constexpr = K // 64
         k_words: tl.constexpr = K // 8
-        BK: tl.constexpr = GSTEP * 64
-        words_step: tl.constexpr = GSTEP * 8
-        n_steps: tl.constexpr = K // BK
-
-        offs_w = tl.arange(0, words_step)
+        offs_w = tl.arange(0, 8)
+        offs_k = tl.arange(0, 64)
         shifts4 = (tl.arange(0, 8) * 4)[None, None, :]
 
         acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
 
-        for st in range(0, n_steps):
-            g0 = st * GSTEP
+        for g in range(0, n_groups):
+            x_sub = tl.load(
+                x_ptr + offs_m[None, :] * K + (g * 64 + offs_k)[:, None],
+                mask=mask_m[None, :],
+                other=0.0,
+            ).to(COMPUTE_DT)
+            x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
             packed = tl.load(
-                qw_ptr + offs_n[:, None] * k_words + (g0 * 8 + offs_w)[None, :],
+                qw_ptr + offs_n[:, None] * k_words + (g * 8 + offs_w)[None, :],
                 mask=mask_n[:, None],
                 other=0,
             )
-            q_all = tl.reshape(((packed[:, :, None] >> shifts4) & 0xF).to(COMPUTE_DT), (BLOCK_N, GSTEP, 64))
-            for gs in tl.static_range(GSTEP):
-                k_sub = (g0 + gs) * 64 + tl.arange(0, 64)
-                x_sub = tl.load(
-                    x_ptr + offs_m[None, :] * K + k_sub[:, None],
-                    mask=mask_m[None, :],
-                    other=0.0,
-                ).to(COMPUTE_DT)
-                x_sum = tl.sum(x_sub.to(tl.float32), axis=0)
-                q_sub = tl.reshape(
-                    tl.sum(
-                        tl.where(tl.arange(0, GSTEP)[None, :, None] == gs, q_all.to(tl.float32), 0.0),
-                        axis=1,
-                    ),
-                    (BLOCK_N, 64),
-                ).to(COMPUTE_DT)
-                dg = tl.dot(q_sub, x_sub)
-                sc = tl.load(sc_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
-                zp = tl.load(zr_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
-                acc += dg * sc[:, None] + zp[:, None] * x_sum[None, :]
+            q_sub = tl.reshape(((packed[:, :, None] >> shifts4) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
+            dg = tl.dot(q_sub, x_sub)
+            sc = tl.load(sc_ptr + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+            zp = tl.load(zr_ptr + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+            acc += dg * sc[:, None] + zp[:, None] * x_sum[None, :]
 
         out_tile = tl.trans(acc).to(COMPUTE_DT)
         tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], out_tile, mask=mask_m[:, None] & mask_n[None, :])

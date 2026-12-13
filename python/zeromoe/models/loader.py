@@ -169,6 +169,13 @@ def load_hybrid_moe_from_zmoe(
     mtp_slab_dir = sdir / "mtp_slab"
     if mtp_slab_dir.exists() and (mtp_slab_dir / "experts_hi.bin").exists():
         dense_bytes += int((mtp_slab_dir / "experts_hi.bin").stat().st_size)
+    if (sdir / "dflash.safetensors").exists():
+        dense_bytes += int((sdir / "dflash.safetensors").stat().st_size)
+    if (sdir / "experts_outliers.bin").exists():
+        dense_bytes += int((sdir / "experts_outliers.bin").stat().st_size)
+    if vram_budget_gb is not None and backend == "torch" and str(device).startswith("cuda"):
+        # Reserve headroom for CUDAGraph scratch, SelectiveColdCache, DFlash KV ring, and PyTorch caching allocator
+        dense_bytes += int(3.3 * (1024**3))
 
     hw = probe_hardware(probe_dir=sdir)
     ltypes = manifest.layer_types or []
