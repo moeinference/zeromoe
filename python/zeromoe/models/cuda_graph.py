@@ -590,7 +590,11 @@ class CUDAGraphDecodeMixin:
         key = self._cg_key(m_bucket, is_spec, draft_kind, greedy_only)
         entry = self._cg_graphs.get(key)
         if entry is None:
-            entry = self._capture_cuda_graph(m_bucket, is_spec, draft_kind, greedy_only=greedy_only)
+            entry = (
+                self._capture_cuda_graph(m_bucket, is_spec, draft_kind, greedy_only=True)
+                if greedy_only
+                else self._capture_cuda_graph(m_bucket, is_spec, draft_kind)
+            )
         g, in_h, out_logits, out_hidden = entry
         tree_bufs = getattr(self, "_cg_tree_bufs", {}).get(key)
         if tree_bufs is not None:
