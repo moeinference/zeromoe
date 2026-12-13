@@ -205,6 +205,8 @@ def load_hybrid_moe_from_zmoe(
         defer_warm_load=defer_warm,
         use_direct_arena=use_direct_arena,
         direct_arena_slots=direct_arena_slots,
+        layer_hot_masks=manifest.gemq_hot_mask if (not cold_ssd and manifest.gemq_hot_mask is not None) else None,
+        use_entropy_budgets=not cold_ssd,
     )
     direct_arena_mx = mx.from_dlpack(pool.direct_arena_u32_view) if use_direct_arena else None
     if direct_arena_mx is not None:
@@ -495,7 +497,7 @@ def load_hybrid_moe_from_zmoe(
             direct_arena_mx=direct_arena_mx,
         )
         if defer_warm and free_numpy_warm:
-            pool.warm_bank[l_idx] = [None] * pool.warm_cap
+            pool.warm_bank[l_idx] = [None] * pool.layer_warm_cap(l_idx)
 
         attn_res = HyperConnectionResidual(dense.get(f"{pfx}attn_res_scale.weight"), backend=backend, device=device)
         moe_res = HyperConnectionResidual(dense.get(f"{pfx}moe_res_scale.weight"), backend=backend, device=device)

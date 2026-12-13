@@ -247,6 +247,9 @@ class ZMoeManifest:
     physically_zipf_sorted: bool = False
     has_zmoe_draft: bool = False
     zmoe_draft_version: int = 0
+    layer_entropies: list[float] | None = None  # [L] empirical Shannon entropies H_l (nats, MoE-CORE)
+    layer_hot_budgets: list[int] | None = None  # [L] entropy-allocated hot slots summing to default 25% budget
+    gemq_hot_mask: list[list[bool]] | None = None  # [L][E] optional GEMQ LP 4-bit assignment mask
 
     def layer_expert_order(self, layer_idx: int) -> list[int]:
         """Return expert IDs for `layer_idx` ordered from highest to lowest expected activation frequency."""

@@ -101,7 +101,9 @@ class TieredMoELayer:
         self.hidden_dim = pool.layout.hidden_dim
         self.inter_dim = pool.layout.inter_dim
 
-        self.is_mode_a = (pool.hot_cap + pool.warm_cap) >= pool.num_experts
+        h_cap_l = pool.layer_hot_cap(layer_idx) if hasattr(pool, "layer_hot_cap") else pool.hot_cap
+        w_cap_l = pool.layer_warm_cap(layer_idx) if hasattr(pool, "layer_warm_cap") else pool.warm_cap
+        self.is_mode_a = (h_cap_l + w_cap_l) >= pool.num_experts
         self.expert_budget: int = 0
         self.spec_verify_active: bool = False
         self.resident_bonus: float = 0.25
@@ -125,7 +127,11 @@ class TieredMoELayer:
         """Upload or refresh resident `Tier 0 (4-bit)` + `Tier 1 (2-bit)` layer banks from `TieredExpertPool`."""
         tmap_np = self.pool.tier_map[self.layer_idx]
         hot_items: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-        for s in range(self.pool.hot_cap):
+        h_cap_l = self.pool.layer_hot_cap(self.layer_idx) if hasattr(self.pool, "layer_hot_cap") else self.pool.hot_cap
+        w_cap_l = (
+            self.pool.layer_warm_cap(self.layer_idx) if hasattr(self.pool, "layer_warm_cap") else self.pool.warm_cap
+        )
+        for s in range(h_cap_l):
             he = self.pool.hot_bank[self.layer_idx][s]
             assert he is not None
             hot_items.append((he.w13_q4, he.w13_scale, he.w13_zero, he.w2_q4, he.w2_scale, he.w2_zero))
@@ -133,7 +139,7 @@ class TieredMoELayer:
         cold_items: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         lo_items: list[tuple[np.ndarray, np.ndarray]] = []
         is_nested = self.pool.policy in ("nested-4bit", "strict-int4") and not self.pool.manifest.hi_only
-        for u in range(self.pool.warm_cap):
+        for u in range(w_cap_l):
             ce = self.pool.warm_bank[self.layer_idx][u]
             assert ce is not None
             cold_items.append((ce.w13_q_hi, ce.w13_scale, ce.w13_zero, ce.w2_q_hi, ce.w2_scale, ce.w2_zero))

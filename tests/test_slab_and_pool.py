@@ -305,3 +305,71 @@ def test_checkpoint_profiles_and_zipf_calibration_and_reorder(tmp_path: Path) ->
     m_after.reset_cache()
     logits_after = _to_f32_np(m_after.forward([1, 5, 9, 13]))
     np.testing.assert_allclose(logits_before, logits_after, rtol=1e-3, atol=1e-3)
+
+
+def test_entropy_weighted_layer_budgets_preserve_total_bytes_and_improve_hit_rate(tmp_path: Path) -> None:
+    from zeromoe._rs import PyOnlineLfuTracker
+    from zeromoe.checkpoints.calibrate import compute_shannon_entropy_nats
+    from zeromoe.hw_profile import allocate_entropy_layer_budgets
+
+    # Layer 0 is sharply peaked on 2 experts (92% mass on {0, 1}); Layer 1 is spread across 10 experts (92% on {0..9})
+    p0 = np.array([0.46, 0.46] + [0.08 / 14.0] * 14, dtype=np.float64)
+    p1 = np.array([0.092] * 10 + [0.08 / 6.0] * 6, dtype=np.float64)
+    h0 = compute_shannon_entropy_nats(p0)
+    h1 = compute_shannon_entropy_nats(p1)
+    assert h1 > h0 + 1.0
+
+    # Total budget = 12 slots across 2 layers (average 6/layer -> equal total bytes!)
+    budgets = allocate_entropy_layer_budgets([h0, h1], total_slots=12, num_experts=16, min_per_layer=1)
+    assert sum(budgets) == 12
+    assert budgets[1] > budgets[0]
+    assert all(1 <= b <= 16 for b in budgets)
+
+    uniform_hit = 0.5 * (float(p0[:6].sum()) + float(p1[:6].sum()))
+    entropy_hit = 0.5 * (float(p0[: budgets[0]].sum()) + float(p1[: budgets[1]].sum()))
+    assert entropy_hit > uniform_hit + 0.08
+
+    # Verify Markov t -> t+1 transition tracker exposed to Python
+    lfu = PyOnlineLfuTracker(2, 16, decay_interval=64)
+    for _ in range(5):
+        lfu.record_layer(0, [2])
+        lfu.record_layer(0, [9, 11])
+    lfu.record_layer(0, [2])
+    assert lfu.predict_markov_next(0, top_m=2) == [9, 11]
+
+    # Verify TieredExpertPool enforces non-uniform `layer_hot_budgets` while preserving total bytes
+    rng = np.random.default_rng(91)
+    slab_dir = tmp_path / "moecore.zmoe"
+
+    def _gen():
+        for l_i in range(2):
+            for e_i in range(8):
+                yield (
+                    l_i,
+                    e_i,
+                    (rng.standard_normal((128, 64)) * 0.05).astype(np.float32),
+                    (rng.standard_normal((64, 64)) * 0.05).astype(np.float32),
+                )
+
+    build_zmoe_slab_from_experts(
+        slab_dir,
+        model_id="test-moecore",
+        model_type="qwen3_moe",
+        num_layers=2,
+        num_experts=8,
+        top_k=2,
+        hidden_dim=64,
+        moe_inter_dim=64,
+        expert_weights_iter=_gen(),
+        dense_tensors={"model.embed_tokens.weight": np.ones((16, 64), dtype=np.float16)},
+    )
+    pool = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=4,
+        warm_slots_per_layer=4,
+        layer_hot_budgets=[2, 6],
+        layer_warm_budgets=[6, 2],
+    )
+    assert [pool.layer_hot_cap(0), pool.layer_hot_cap(1)] == [2, 6]
+    assert [pool.layer_warm_cap(0), pool.layer_warm_cap(1)] == [6, 2]
+    assert sum(int(np.sum(pool.tier_map[l_i] >= 0)) for l_i in range(2)) == 8

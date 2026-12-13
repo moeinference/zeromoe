@@ -10,6 +10,17 @@ import numpy as np
 from safetensors.numpy import load_file, save_file
 
 from zeromoe.checkpoints.manifest import ExpertRecordLayout, ZMoeManifest
+from zeromoe.hw_profile import allocate_entropy_layer_budgets
+
+
+def compute_shannon_entropy_nats(probs_or_counts: np.ndarray) -> float:
+    """Compute empirical Shannon entropy `H = -sum_e p_e log(p_e)` in nats over non-zero routing frequencies."""
+    arr = np.asarray(probs_or_counts, dtype=np.float64).reshape(-1)
+    tot = float(np.sum(arr))
+    if tot <= 0.0:
+        return float(np.log(max(1, arr.size)))
+    p = arr[arr > 0.0] / tot
+    return float(-np.sum(p * np.log(p)))
 
 DEFAULT_CALIBRATION_TEXT = """\
 def merge_k_sorted_lists(lists: list[list[int]]) -> list[int]:
@@ -107,6 +118,7 @@ def calibrate_slab_zipf(
 
     num_e = manifest.num_experts
     zipf_order: list[list[int]] = []
+    entropies: list[float] = []
     for l_idx in range(manifest.num_layers):
         counts = np.zeros((num_e,), dtype=np.int64)
         for batch_ids in traces[l_idx]:
@@ -117,9 +129,13 @@ def calibrate_slab_zipf(
             valid = arr[(arr >= 0) & (arr < num_e)]
             if valid.size > 0:
                 np.add.at(counts, valid, 1)
+        entropies.append(round(compute_shannon_entropy_nats(counts), 5))
         # Stable sort descending by hit count so ties preserve original expert index determinism
         ranked = sorted(range(num_e), key=lambda e: (-int(counts[e]), e))
         zipf_order.append(ranked)
+
+    default_hot_tot = manifest.num_layers * max(1, int(round(num_e * 0.25)))
+    hot_budgets = allocate_entropy_layer_budgets(entropies, default_hot_tot, num_e, min_per_layer=1)
 
     if physically_reorder:
         physically_reorder_slab_experts(sdir, zipf_order)
@@ -127,10 +143,14 @@ def calibrate_slab_zipf(
         manifest = ZMoeManifest.load(sdir)
         manifest.zipf_order = identity
         manifest.physically_zipf_sorted = True
+        manifest.layer_entropies = entropies
+        manifest.layer_hot_budgets = hot_budgets
         manifest.save(sdir)
         return identity
 
     manifest.zipf_order = zipf_order
+    manifest.layer_entropies = entropies
+    manifest.layer_hot_budgets = hot_budgets
     manifest.save(sdir)
     return zipf_order
 

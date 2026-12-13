@@ -354,3 +354,82 @@ def plan_tier_allocation(
         tier2_ssd_experts_per_layer=int(n_ssd),
         predicted_hit_rate=hit_rate,
     )
+
+
+def allocate_entropy_layer_budgets(
+    entropies: list[float],
+    total_slots: int,
+    num_experts: int,
+    *,
+    min_per_layer: int = 0,
+) -> list[int]:
+    """Allocate exact `total_slots` across `L` layers proportional to `exp(H_l)` (`MoE-CORE`, arXiv:2610.01950).
+
+    Guarantees `sum(budgets) == clamped_total_slots` and `min_per_layer <= budgets[l] <= num_experts`
+    via capped water-filling + largest-remainder integer rounding.
+    """
+    num_l = len(entropies)
+    if num_l == 0:
+        return []
+    cap_e = max(0, int(num_experts))
+    lo_e = max(0, min(cap_e, int(min_per_layer)))
+    tot = max(num_l * lo_e, min(num_l * cap_e, int(total_slots)))
+    if tot == num_l * lo_e:
+        return [lo_e] * num_l
+    if tot == num_l * cap_e:
+        return [cap_e] * num_l
+
+    import math
+
+    h_max = max(float(h) for h in entropies)
+    weights = [math.exp(max(-20.0, min(20.0, float(h) - h_max))) for h in entropies]
+    alloc = [float(lo_e)] * num_l
+    rem = float(tot - num_l * lo_e)
+    free = [i for i in range(num_l) if alloc[i] < cap_e]
+
+    while rem > 1e-7 and free:
+        w_sum = sum(weights[i] for i in free)
+        if w_sum <= 0.0:
+            share = rem / len(free)
+            deltas = {i: share for i in free}
+        else:
+            deltas = {i: rem * (weights[i] / w_sum) for i in free}
+        capped_any = False
+        used = 0.0
+        next_free: list[int] = []
+        for i in free:
+            room = float(cap_e) - alloc[i]
+            if deltas[i] >= room - 1e-9:
+                alloc[i] = float(cap_e)
+                used += room
+                capped_any = True
+            else:
+                next_free.append(i)
+        if capped_any:
+            rem = max(0.0, rem - used)
+            free = next_free
+        else:
+            for i in free:
+                alloc[i] += deltas[i]
+            rem = 0.0
+            break
+
+    ints = [min(cap_e, max(lo_e, int(math.floor(v + 1e-9)))) for v in alloc]
+    diff = tot - sum(ints)
+    if diff > 0:
+        order = sorted(range(num_l), key=lambda i: (-(alloc[i] - ints[i]), -weights[i], i))
+        for idx in order:
+            if diff <= 0:
+                break
+            if ints[idx] < cap_e:
+                ints[idx] += 1
+                diff -= 1
+    elif diff < 0:
+        order = sorted(range(num_l), key=lambda i: (alloc[i] - ints[i], weights[i], i))
+        for idx in order:
+            if diff >= 0:
+                break
+            if ints[idx] > lo_e:
+                ints[idx] -= 1
+                diff += 1
+    return ints

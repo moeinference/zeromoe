@@ -71,6 +71,10 @@ class TieredExpertPool:
         defer_warm_load: bool = False,
         use_direct_arena: bool = False,
         direct_arena_slots: int | None = None,
+        layer_hot_budgets: list[int] | None = None,
+        layer_warm_budgets: list[int] | None = None,
+        layer_hot_masks: list[list[bool]] | None = None,
+        use_entropy_budgets: bool = False,
     ) -> None:
         if policy not in ("auto", "strict-int4", "nested-4bit", "nucleus", "turbo"):
             raise ValueError(f"Unsupported policy={policy}")
@@ -116,6 +120,60 @@ class TieredExpertPool:
             if self.manifest.hi_only
             else min(self.num_experts - self.hot_cap, adj_warm)
         )
+        self._layer_hot_masks: list[list[bool]] | None = layer_hot_masks
+        if layer_hot_masks is not None and len(layer_hot_masks) == self.num_layers and not self.manifest.hi_only:
+            self.layer_hot_caps = [min(self.num_experts, sum(1 for v in m if v)) for m in layer_hot_masks]
+            if (self.hot_cap + self.warm_cap) >= self.num_experts:
+                self.layer_warm_caps = [self.num_experts - hc for hc in self.layer_hot_caps]
+            else:
+                self.layer_warm_caps = [min(self.num_experts - hc, self.warm_cap) for hc in self.layer_hot_caps]
+        elif layer_hot_budgets is not None and len(layer_hot_budgets) == self.num_layers:
+            self.layer_hot_caps = [
+                0 if self.manifest.hi_only else min(self.num_experts, max(0, int(v))) for v in layer_hot_budgets
+            ]
+            if layer_warm_budgets is not None and len(layer_warm_budgets) == self.num_layers:
+                self.layer_warm_caps = [
+                    min(self.num_experts - self.layer_hot_caps[i], max(0, int(layer_warm_budgets[i])))
+                    for i in range(self.num_layers)
+                ]
+            elif (self.hot_cap + self.warm_cap) >= self.num_experts:
+                self.layer_warm_caps = [self.num_experts - hc for hc in self.layer_hot_caps]
+            else:
+                self.layer_warm_caps = [min(self.num_experts - hc, self.warm_cap) for hc in self.layer_hot_caps]
+        elif layer_warm_budgets is not None and len(layer_warm_budgets) == self.num_layers:
+            self.layer_hot_caps = [self.hot_cap] * self.num_layers
+            self.layer_warm_caps = [
+                min(self.num_experts - self.hot_cap, max(0, int(v))) for v in layer_warm_budgets
+            ]
+        elif (
+            use_entropy_budgets
+            and self.manifest.layer_entropies is not None
+            and len(self.manifest.layer_entropies) == self.num_layers
+        ):
+            from zeromoe.hw_profile import allocate_entropy_layer_budgets
+
+            if 0 < self.hot_cap < self.num_experts and (self.hot_cap + self.warm_cap) >= self.num_experts:
+                self.layer_hot_caps = allocate_entropy_layer_budgets(
+                    self.manifest.layer_entropies,
+                    self.num_layers * self.hot_cap,
+                    self.num_experts,
+                    min_per_layer=1,
+                )
+                self.layer_warm_caps = [self.num_experts - hc for hc in self.layer_hot_caps]
+            elif self.hot_cap == 0 and 0 < self.warm_cap < self.num_experts:
+                self.layer_hot_caps = [0] * self.num_layers
+                self.layer_warm_caps = allocate_entropy_layer_budgets(
+                    self.manifest.layer_entropies,
+                    self.num_layers * self.warm_cap,
+                    self.num_experts,
+                    min_per_layer=1,
+                )
+            else:
+                self.layer_hot_caps = [self.hot_cap] * self.num_layers
+                self.layer_warm_caps = [self.warm_cap] * self.num_layers
+        else:
+            self.layer_hot_caps = [self.hot_cap] * self.num_layers
+            self.layer_warm_caps = [self.warm_cap] * self.num_layers
         self.stage_cap = max(16, ssd_stage_slots, min(160, self.num_experts))
 
         if self.manifest.hi_only and policy in ("strict-int4", "nested-4bit"):
@@ -249,17 +307,27 @@ class TieredExpertPool:
                 self._pf_views.append(vw)
 
         self.tier_map = np.full((self.num_layers, self.num_experts), TIER_SSD_SENTINEL, dtype=np.int32)
-        self.hot_bank: list[list[UnpackedHot4Expert | None]] = [[None] * self.hot_cap for _ in range(self.num_layers)]
-        self.warm_bank: list[list[UnpackedHiExpert | None]] = [[None] * self.warm_cap for _ in range(self.num_layers)]
-        self.warm_lo_bank: list[list[UnpackedLoExpert | None]] = [
-            [None] * self.warm_cap for _ in range(self.num_layers)
+        self.hot_bank: list[list[UnpackedHot4Expert | None]] = [
+            [None] * self.layer_hot_caps[l_i] for l_i in range(self.num_layers)
         ]
-        self.hot_slot_owner: list[list[int]] = [[-1] * self.hot_cap for _ in range(self.num_layers)]
-        self.warm_slot_owner: list[list[int]] = [[-1] * self.warm_cap for _ in range(self.num_layers)]
+        self.warm_bank: list[list[UnpackedHiExpert | None]] = [
+            [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
+        ]
+        self.warm_lo_bank: list[list[UnpackedLoExpert | None]] = [
+            [None] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)
+        ]
+        self.hot_slot_owner: list[list[int]] = [[-1] * self.layer_hot_caps[l_i] for l_i in range(self.num_layers)]
+        self.warm_slot_owner: list[list[int]] = [[-1] * self.layer_warm_caps[l_i] for l_i in range(self.num_layers)]
 
         self.lfu = PyOnlineLfuTracker(self.num_layers, self.num_experts, decay_interval=lfu_decay_interval)
         self.telemetry = PoolTelemetry()
         self._populate_initial_resident_tiers(load_warm=not defer_warm_load)
+
+    def layer_hot_cap(self, l_idx: int) -> int:
+        return int(self.layer_hot_caps[l_idx])
+
+    def layer_warm_cap(self, l_idx: int) -> int:
+        return int(self.layer_warm_caps[l_idx])
 
     def wait_direct_prefetch(self) -> None:
         """Synchronize any in-flight zero-copy background `PyDirectArenaPrefetcher` job."""
@@ -384,10 +452,17 @@ class TieredExpertPool:
 
     def populate_layer_warm(self, l_idx: int) -> None:
         """Populate `Tier 1 Warm-2bit` for a single layer following `manifest.layer_expert_order` (`0 ms` Zipf init)."""
-        if self.warm_cap <= 0:
+        w_cap = self.layer_warm_caps[l_idx]
+        if w_cap <= 0:
             return
-        order = self.manifest.layer_expert_order(l_idx)
-        warm_eids = order[self.hot_cap : self.hot_cap + self.warm_cap]
+        if self._layer_hot_masks is not None and l_idx < len(self._layer_hot_masks):
+            hm = self._layer_hot_masks[l_idx]
+            order = self.manifest.layer_expert_order(l_idx)
+            warm_eids = [int(e) for e in order if not hm[int(e)]][:w_cap]
+        else:
+            h_cap = self.layer_hot_caps[l_idx]
+            order = self.manifest.layer_expert_order(l_idx)
+            warm_eids = order[h_cap : h_cap + w_cap]
         w_tasks = [(l_idx, int(eid), u) for u, eid in enumerate(warm_eids)]
         self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, w_tasks)
         load_nested_lo = self.policy in ("nested-4bit", "strict-int4") and not self.manifest.hi_only
@@ -409,8 +484,13 @@ class TieredExpertPool:
         has_zipf_prior = self.manifest.zipf_order is not None or self.manifest.physically_zipf_sorted
         for l_idx in range(self.num_layers):
             order = self.manifest.layer_expert_order(l_idx)
-            if self.hot_cap > 0:
-                hot_eids = [int(eid) for eid in order[: self.hot_cap]]
+            h_cap = self.layer_hot_caps[l_idx]
+            if h_cap > 0:
+                if self._layer_hot_masks is not None and l_idx < len(self._layer_hot_masks):
+                    hm = self._layer_hot_masks[l_idx]
+                    hot_eids = [int(eid) for eid in order if hm[int(eid)]][:h_cap]
+                else:
+                    hot_eids = [int(eid) for eid in order[:h_cap]]
                 hi_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
                 lo_tasks = [(l_idx, eid, slot) for slot, eid in enumerate(hot_eids)]
                 self.telemetry.nvme_bytes_read += self.hi_reader.pread_batch(self.hi_arena, hi_tasks)
@@ -426,7 +506,7 @@ class TieredExpertPool:
                 if has_zipf_prior:
                     self.lfu.record_layer(l_idx, hot_eids)
 
-            if load_warm and self.warm_cap > 0:
+            if load_warm and self.layer_warm_caps[l_idx] > 0:
                 self.populate_layer_warm(l_idx)
         if self.use_direct_arena:
             self.invalidate_direct_arena_cache()
@@ -1090,7 +1170,9 @@ class TieredExpertPool:
         boosting Warm hit rates from ~12.5% (random) to 75-88% with zero accuracy loss!
         Returns `[(warm_slot, UnpackedHiExpert), ...]` for targeted in-place device bank updates.
         """
-        if self.warm_cap == 0 or (self.hot_cap + self.warm_cap) >= self.num_experts:
+        w_cap_l = self.layer_warm_caps[layer_idx]
+        h_cap_l = self.layer_hot_caps[layer_idx]
+        if w_cap_l == 0 or (h_cap_l + w_cap_l) >= self.num_experts:
             return []
         tmap = self.tier_map[layer_idx]
         counts = np.asarray(self.lfu.layer_counts(layer_idx), dtype=np.int64)
@@ -1108,14 +1190,14 @@ class TieredExpertPool:
         cand_eids = cand_eids[cand_order]
 
         # Current Warm occupants sorted by LFU ascending (evict coldest first)
-        warm_slots = np.arange(self.warm_cap, dtype=np.int32)
+        warm_slots = np.arange(w_cap_l, dtype=np.int32)
         warm_owners = np.array(self.warm_slot_owner[layer_idx], dtype=np.int32)
         warm_counts = np.where(warm_owners >= 0, counts[np.clip(warm_owners, 0, self.num_experts - 1)], -1)
         evict_order = np.argsort(warm_counts)
 
         pairs: list[tuple[int, int, int]] = []  # (promote_eid, warm_slot, evict_eid)
-        limit = self.warm_cap if max_swaps is None else min(self.warm_cap, int(max_swaps))
-        for p_idx in range(min(limit, int(cand_eids.size), self.warm_cap)):
+        limit = w_cap_l if max_swaps is None else min(w_cap_l, int(max_swaps))
+        for p_idx in range(min(limit, int(cand_eids.size), w_cap_l)):
             p_eid = int(cand_eids[p_idx])
             w_slot = int(warm_slots[evict_order[p_idx]])
             ev_eid = int(warm_owners[w_slot])
@@ -1160,11 +1242,12 @@ class TieredExpertPool:
         keep_warm_cpu_copy: bool = True,
     ) -> list[tuple[int, UnpackedHot4Expert, int | None, UnpackedHiExpert | None]]:
         """In-place hot/warm LFU swap returning `[(hot_slot, new_hot, warm_slot_or_None, demoted_hi_or_None)]`."""
-        if self.hot_cap == 0 or self.hot_cap >= self.num_experts:
+        h_cap_l = self.layer_hot_caps[layer_idx]
+        if h_cap_l == 0 or h_cap_l >= self.num_experts:
             return []
         tmap = self.tier_map[layer_idx]
         is_hot = [bool(tmap[e] >= 0) for e in range(self.num_experts)]
-        promote, demote = self.lfu.rebalance_diff(layer_idx, is_hot, self.hot_cap, hysteresis)
+        promote, demote = self.lfu.rebalance_diff(layer_idx, is_hot, h_cap_l, hysteresis)
         n_swaps = min(len(promote), len(demote))
         if n_swaps == 0:
             return []
