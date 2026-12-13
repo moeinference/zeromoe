@@ -1,0 +1,372 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "4adb2f1f43aa",
+  "timestamp_utc": "2026-12-13T21:35:05Z",
+  "hardware": {
+    "chip": "NVIDIA GeForce RTX 3090",
+    "device_name": "NVIDIA GeForce RTX 3090",
+    "backend": "torch",
+    "is_unified_memory": false,
+    "host_ram_gib": 125.66,
+    "vram_gib": 23.56,
+    "memory_bandwidth_gbps": 783.4,
+    "host_to_device_bandwidth_gbps": 26.66,
+    "nvme_bandwidth_gbps": 5.92
+  },
+  "model": {
+    "model_id": "OLMoE-1B-7B-0125-Instruct-Q4_K_M",
+    "family": "olmoe",
+    "profile": "M3",
+    "effective_bpw": 3.75,
+    "format_version": 2,
+    "num_layers": 16,
+    "num_experts": 64,
+    "top_k": 8,
+    "hot_4bit_slots_per_layer": 16,
+    "warm_2bit_slots_per_layer": 48
+  },
+  "warmup_ms": 1778.108,
+  "runs": [
+    {
+      "run_idx": 0,
+      "ctx_length": 512,
+      "prompt_tokens": 512,
+      "output_tokens": 64,
+      "ttft_ms": 120.729,
+      "decode_ms": 161.921,
+      "prefill_tok_s": 4240.9,
+      "decode_tok_s": 389.08,
+      "tok_s_per_100gbps": 49.666,
+      "tpv": 2.172,
+      "peak_vram_mib": 4989.42,
+      "peak_rss_mib": 7164.27
+    },
+    {
+      "run_idx": 1,
+      "ctx_length": 512,
+      "prompt_tokens": 512,
+      "output_tokens": 64,
+      "ttft_ms": 119.671,
+      "decode_ms": 162.135,
+      "prefill_tok_s": 4278.4,
+      "decode_tok_s": 388.56,
+      "tok_s_per_100gbps": 49.599,
+      "tpv": 2.172,
+      "peak_vram_mib": 4989.42,
+      "peak_rss_mib": 7164.27
+    },
+    {
+      "run_idx": 2,
+      "ctx_length": 512,
+      "prompt_tokens": 512,
+      "output_tokens": 64,
+      "ttft_ms": 119.615,
+      "decode_ms": 162.809,
+      "prefill_tok_s": 4280.4,
+      "decode_tok_s": 386.96,
+      "tok_s_per_100gbps": 49.395,
+      "tpv": 2.172,
+      "peak_vram_mib": 4989.42,
+      "peak_rss_mib": 7164.27
+    }
+  ],
+  "runs_summary": {
+    "num_runs": 3,
+    "total_samples": 3,
+    "ctx_lengths": [
+      512
+    ],
+    "prefill_tok_s": {
+      "mean": 4266.567,
+      "std": 22.25
+    },
+    "decode_tok_s": {
+      "mean": 388.2,
+      "std": 1.105
+    },
+    "ttft_ms": {
+      "mean": 120.005,
+      "std": 0.628
+    },
+    "tok_s_per_100gbps": {
+      "mean": 49.553,
+      "std": 0.141
+    },
+    "tpv": {
+      "mean": 2.172,
+      "std": 0.0
+    },
+    "peak_vram_mib": {
+      "mean": 4989.42,
+      "std": 0.0,
+      "max": 4989.42
+    },
+    "peak_rss_mib": {
+      "mean": 7164.27,
+      "std": 0.0,
+      "max": 7164.27
+    },
+    "by_ctx_length": {
+      "512": {
+        "num_runs": 3,
+        "prefill_tok_s": {
+          "mean": 4266.567,
+          "std": 22.25
+        },
+        "decode_tok_s": {
+          "mean": 388.2,
+          "std": 1.105
+        },
+        "ttft_ms": {
+          "mean": 120.005,
+          "std": 0.628
+        },
+        "tok_s_per_100gbps": {
+          "mean": 49.553,
+          "std": 0.141
+        },
+        "tpv": {
+          "mean": 2.172,
+          "std": 0.0
+        },
+        "peak_vram_mib": {
+          "mean": 4989.42,
+          "std": 0.0
+        },
+        "peak_rss_mib": {
+          "mean": 7164.27,
+          "std": 0.0
+        }
+      }
+    }
+  },
+  "parity": {
+    "verified": true,
+    "deterministic": true,
+    "deterministic_exact_match_ratio": 1.0,
+    "prompts_matched": 5,
+    "prompts_total": 5,
+    "prompt_results": [
+      {
+        "prompt_id": "humaneval_lru",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "triton_rmsnorm",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "rust_dijkstra",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "ru_moe_explain",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "zeta_edit_copy",
+        "matched": true,
+        "tokens_compared": 32
+      }
+    ]
+  },
+  "quality": {
+    "wikitext2_ppl": 18.0082,
+    "mean_kld_vs_ref": 0.179532,
+    "reference_profile": "L",
+    "eval_tokens": 159,
+    "eval_source": "builtin_wikitext2_excerpt"
+  },
+  "profiles_evaluated": [
+    "M3"
+  ],
+  "profile_reports": {
+    "M3": {
+      "git_sha": "4adb2f1f43aa",
+      "timestamp_utc": "2026-12-13T21:35:05Z",
+      "hardware": {
+        "chip": "NVIDIA GeForce RTX 3090",
+        "device_name": "NVIDIA GeForce RTX 3090",
+        "backend": "torch",
+        "is_unified_memory": false,
+        "host_ram_gib": 125.66,
+        "vram_gib": 23.56,
+        "memory_bandwidth_gbps": 783.4,
+        "host_to_device_bandwidth_gbps": 26.66,
+        "nvme_bandwidth_gbps": 5.92
+      },
+      "model": {
+        "model_id": "OLMoE-1B-7B-0125-Instruct-Q4_K_M",
+        "family": "olmoe",
+        "profile": "M3",
+        "effective_bpw": 3.75,
+        "format_version": 2,
+        "num_layers": 16,
+        "num_experts": 64,
+        "top_k": 8,
+        "hot_4bit_slots_per_layer": 16,
+        "warm_2bit_slots_per_layer": 48
+      },
+      "warmup_ms": 1778.108,
+      "runs": [
+        {
+          "run_idx": 0,
+          "ctx_length": 512,
+          "prompt_tokens": 512,
+          "output_tokens": 64,
+          "ttft_ms": 120.729,
+          "decode_ms": 161.921,
+          "prefill_tok_s": 4240.9,
+          "decode_tok_s": 389.08,
+          "tok_s_per_100gbps": 49.666,
+          "tpv": 2.172,
+          "peak_vram_mib": 4989.42,
+          "peak_rss_mib": 7164.27
+        },
+        {
+          "run_idx": 1,
+          "ctx_length": 512,
+          "prompt_tokens": 512,
+          "output_tokens": 64,
+          "ttft_ms": 119.671,
+          "decode_ms": 162.135,
+          "prefill_tok_s": 4278.4,
+          "decode_tok_s": 388.56,
+          "tok_s_per_100gbps": 49.599,
+          "tpv": 2.172,
+          "peak_vram_mib": 4989.42,
+          "peak_rss_mib": 7164.27
+        },
+        {
+          "run_idx": 2,
+          "ctx_length": 512,
+          "prompt_tokens": 512,
+          "output_tokens": 64,
+          "ttft_ms": 119.615,
+          "decode_ms": 162.809,
+          "prefill_tok_s": 4280.4,
+          "decode_tok_s": 386.96,
+          "tok_s_per_100gbps": 49.395,
+          "tpv": 2.172,
+          "peak_vram_mib": 4989.42,
+          "peak_rss_mib": 7164.27
+        }
+      ],
+      "runs_summary": {
+        "num_runs": 3,
+        "total_samples": 3,
+        "ctx_lengths": [
+          512
+        ],
+        "prefill_tok_s": {
+          "mean": 4266.567,
+          "std": 22.25
+        },
+        "decode_tok_s": {
+          "mean": 388.2,
+          "std": 1.105
+        },
+        "ttft_ms": {
+          "mean": 120.005,
+          "std": 0.628
+        },
+        "tok_s_per_100gbps": {
+          "mean": 49.553,
+          "std": 0.141
+        },
+        "tpv": {
+          "mean": 2.172,
+          "std": 0.0
+        },
+        "peak_vram_mib": {
+          "mean": 4989.42,
+          "std": 0.0,
+          "max": 4989.42
+        },
+        "peak_rss_mib": {
+          "mean": 7164.27,
+          "std": 0.0,
+          "max": 7164.27
+        },
+        "by_ctx_length": {
+          "512": {
+            "num_runs": 3,
+            "prefill_tok_s": {
+              "mean": 4266.567,
+              "std": 22.25
+            },
+            "decode_tok_s": {
+              "mean": 388.2,
+              "std": 1.105
+            },
+            "ttft_ms": {
+              "mean": 120.005,
+              "std": 0.628
+            },
+            "tok_s_per_100gbps": {
+              "mean": 49.553,
+              "std": 0.141
+            },
+            "tpv": {
+              "mean": 2.172,
+              "std": 0.0
+            },
+            "peak_vram_mib": {
+              "mean": 4989.42,
+              "std": 0.0
+            },
+            "peak_rss_mib": {
+              "mean": 7164.27,
+              "std": 0.0
+            }
+          }
+        }
+      },
+      "parity": {
+        "verified": true,
+        "deterministic": true,
+        "deterministic_exact_match_ratio": 1.0,
+        "prompts_matched": 5,
+        "prompts_total": 5,
+        "prompt_results": [
+          {
+            "prompt_id": "humaneval_lru",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "triton_rmsnorm",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "rust_dijkstra",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "ru_moe_explain",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "zeta_edit_copy",
+            "matched": true,
+            "tokens_compared": 32
+          }
+        ]
+      },
+      "quality": {
+        "wikitext2_ppl": 18.0082,
+        "mean_kld_vs_ref": 0.179532,
+        "reference_profile": "L",
+        "eval_tokens": 159,
+        "eval_source": "builtin_wikitext2_excerpt"
+      }
+    }
+  }
+}

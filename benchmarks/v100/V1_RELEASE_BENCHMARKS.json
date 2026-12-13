@@ -1,0 +1,672 @@
+{
+  "schema_version": "1.0.0",
+  "generated_utc": "2026-12-13T21:44:21Z",
+  "hf_checkpoints": {
+    "olmoe_v2": "https://huggingface.co/moeinference/OLMoE-1B-7B-zmoe",
+    "qwen4_35b_v2": "https://huggingface.co/moeinference/Qwen4-35B-A3B-zmoe"
+  },
+  "rtx3090_24gb": {
+    "host": {
+      "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+      "backend": "cuda",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "vram_gib": 23.56,
+      "host_ram_gib": 125.66,
+      "pcie_h2d_gbps": 24.0,
+      "nvme_read_gb_s": 3.77
+    },
+    "gpu_kernel_ci_rc": 0,
+    "olmoe_v2": {
+      "L": {
+        "peak_vram_mib": 5354.63,
+        "peak_rss_mib": 5561.31,
+        "wikitext2_ppl": 17.8799,
+        "mean_kld_vs_ref": 4.2e-05,
+        "parity": "4/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 591.653,
+            "prefill_tok_s_mean": 4265.817,
+            "tpv_mean": 2.52
+          },
+          "4096": {
+            "decode_tok_s_mean": 539.93,
+            "prefill_tok_s_mean": 6530.313,
+            "tpv_mean": 3.5
+          }
+        }
+      },
+      "M3": {
+        "peak_vram_mib": 4755.48,
+        "peak_rss_mib": 5822.42,
+        "wikitext2_ppl": 18.3596,
+        "mean_kld_vs_ref": 0.162464,
+        "parity": "5/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 473.56,
+            "prefill_tok_s_mean": 4247.303,
+            "tpv_mean": 2.52
+          },
+          "4096": {
+            "decode_tok_s_mean": 463.823,
+            "prefill_tok_s_mean": 6773.66,
+            "tpv_mean": 4.2
+          }
+        }
+      },
+      "M": {
+        "peak_vram_mib": 4179.76,
+        "peak_rss_mib": 5822.42,
+        "wikitext2_ppl": 24.4598,
+        "mean_kld_vs_ref": 1.07029,
+        "parity": "5/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 682.517,
+            "prefill_tok_s_mean": 4385.887,
+            "tpv_mean": 4.5
+          },
+          "4096": {
+            "decode_tok_s_mean": 517.883,
+            "prefill_tok_s_mean": 6862.01,
+            "tpv_mean": 3.706
+          }
+        }
+      },
+      "S": {
+        "peak_vram_mib": 3845.85,
+        "peak_rss_mib": 5822.42,
+        "wikitext2_ppl": 37.3529,
+        "mean_kld_vs_ref": 1.463524,
+        "parity": "4/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 878.057,
+            "prefill_tok_s_mean": 4617.67,
+            "tpv_mean": 10.5
+          },
+          "4096": {
+            "decode_tok_s_mean": 544.697,
+            "prefill_tok_s_mean": 7228.99,
+            "tpv_mean": 3.316
+          }
+        }
+      }
+    },
+    "olmoe_gguf_ingest_m3": {
+      "peak_vram_mib": 4989.42,
+      "peak_rss_mib": 7164.27,
+      "wikitext2_ppl": 18.0082,
+      "mean_kld_vs_ref": 0.179532,
+      "parity": "5/5",
+      "by_ctx": {
+        "512": {
+          "decode_tok_s_mean": 388.2,
+          "prefill_tok_s_mean": 4266.567,
+          "tpv_mean": 2.172
+        }
+      }
+    },
+    "qwen4_v2_standardized": {
+      "full_gpu_M3": {
+        "peak_vram_mib": 20469.58,
+        "peak_rss_mib": 25137.2,
+        "wikitext2_ppl": 6.9796,
+        "mean_kld_vs_ref": 0.166124,
+        "parity": "1/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 62.067,
+            "prefill_tok_s_mean": 1294.983,
+            "tpv_mean": 2.413
+          },
+          "4096": {
+            "decode_tok_s_mean": 38.203,
+            "prefill_tok_s_mean": 2913.933,
+            "tpv_mean": 2.055
+          }
+        }
+      },
+      "full_gpu_M": {
+        "peak_vram_mib": 17603.58,
+        "peak_rss_mib": 25157.71,
+        "wikitext2_ppl": 12.0409,
+        "mean_kld_vs_ref": 1.094882,
+        "parity": "3/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 81.13,
+            "prefill_tok_s_mean": 1338.867,
+            "tpv_mean": 3.441
+          },
+          "4096": {
+            "decode_tok_s_mean": 192.753,
+            "prefill_tok_s_mean": 2937.66,
+            "tpv_mean": 10.5
+          }
+        }
+      },
+      "ram_offload_12gb_M3": {
+        "peak_vram_mib": 12919.09,
+        "peak_rss_mib": 36479.54,
+        "wikitext2_ppl": 6.9313,
+        "mean_kld_vs_ref": 0.190043,
+        "parity": "3/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 32.74,
+            "prefill_tok_s_mean": 463.48,
+            "tpv_mean": 2.118
+          },
+          "4096": {
+            "decode_tok_s_mean": 33.643,
+            "prefill_tok_s_mean": 493.83,
+            "tpv_mean": 3.945
+          }
+        }
+      }
+    },
+    "qwen4_v2_coding_5prompt": {
+      "full_gpu_m3": {
+        "profile": "M3",
+        "vram_budget_gb": null,
+        "hot_experts": 64,
+        "warm_experts": 192,
+        "uva": false,
+        "peak_vram_gib": 19.12,
+        "weighted_decode_tok_s": 93.44,
+        "peak_decode_tok_s": 114.52,
+        "prompts": [
+          {
+            "prompt": "humaneval_lru",
+            "decode_tok_s": 114.52,
+            "tpv": 3.969,
+            "ms_per_step": 34.66,
+            "steps": 32,
+            "prefill_ms": 125.76
+          },
+          {
+            "prompt": "chat_lru",
+            "decode_tok_s": 83.34,
+            "tpv": 3.629,
+            "ms_per_step": 43.54,
+            "steps": 35,
+            "prefill_ms": 135.54
+          },
+          {
+            "prompt": "chat_math",
+            "decode_tok_s": 106.35,
+            "tpv": 3.969,
+            "ms_per_step": 37.32,
+            "steps": 32,
+            "prefill_ms": 161.06
+          },
+          {
+            "prompt": "triton_rmsnorm",
+            "decode_tok_s": 72.34,
+            "tpv": 2.822,
+            "ms_per_step": 39.01,
+            "steps": 45,
+            "prefill_ms": 113.19
+          },
+          {
+            "prompt": "rust_dijkstra",
+            "decode_tok_s": 100.24,
+            "tpv": 4.233,
+            "ms_per_step": 42.23,
+            "steps": 30,
+            "prefill_ms": 142.33
+          }
+        ]
+      },
+      "full_gpu_m": {
+        "profile": "M",
+        "vram_budget_gb": null,
+        "hot_experts": 64,
+        "warm_experts": 192,
+        "uva": false,
+        "peak_vram_gib": 16.32,
+        "weighted_decode_tok_s": 94.37,
+        "peak_decode_tok_s": 111.09,
+        "prompts": [
+          {
+            "prompt": "humaneval_lru",
+            "decode_tok_s": 95.27,
+            "tpv": 3.848,
+            "ms_per_step": 40.4,
+            "steps": 33,
+            "prefill_ms": 122.95
+          },
+          {
+            "prompt": "chat_lru",
+            "decode_tok_s": 80.86,
+            "tpv": 3.342,
+            "ms_per_step": 41.33,
+            "steps": 38,
+            "prefill_ms": 133.83
+          },
+          {
+            "prompt": "chat_math",
+            "decode_tok_s": 111.09,
+            "tpv": 3.735,
+            "ms_per_step": 33.62,
+            "steps": 34,
+            "prefill_ms": 155.4
+          },
+          {
+            "prompt": "triton_rmsnorm",
+            "decode_tok_s": 80.28,
+            "tpv": 3.175,
+            "ms_per_step": 39.55,
+            "steps": 40,
+            "prefill_ms": 112.59
+          },
+          {
+            "prompt": "rust_dijkstra",
+            "decode_tok_s": 110.1,
+            "tpv": 4.536,
+            "ms_per_step": 41.19,
+            "steps": 28,
+            "prefill_ms": 140.32
+          }
+        ]
+      },
+      "ram_offload_12gb_m3": {
+        "profile": "M3",
+        "vram_budget_gb": 12.0,
+        "hot_experts": 86,
+        "warm_experts": 170,
+        "uva": true,
+        "peak_vram_gib": 12.07,
+        "weighted_decode_tok_s": 56.14,
+        "peak_decode_tok_s": 74.32,
+        "prompts": [
+          {
+            "prompt": "humaneval_lru",
+            "decode_tok_s": 74.01,
+            "tpv": 3.342,
+            "ms_per_step": 45.16,
+            "steps": 38,
+            "prefill_ms": 310.48
+          },
+          {
+            "prompt": "chat_lru",
+            "decode_tok_s": 46.02,
+            "tpv": 3.432,
+            "ms_per_step": 74.59,
+            "steps": 37,
+            "prefill_ms": 346.68
+          },
+          {
+            "prompt": "chat_math",
+            "decode_tok_s": 40.07,
+            "tpv": 3.175,
+            "ms_per_step": 79.23,
+            "steps": 40,
+            "prefill_ms": 400.65
+          },
+          {
+            "prompt": "triton_rmsnorm",
+            "decode_tok_s": 62.05,
+            "tpv": 3.098,
+            "ms_per_step": 49.92,
+            "steps": 41,
+            "prefill_ms": 308.32
+          },
+          {
+            "prompt": "rust_dijkstra",
+            "decode_tok_s": 74.32,
+            "tpv": 4.379,
+            "ms_per_step": 58.93,
+            "steps": 29,
+            "prefill_ms": 332.63
+          }
+        ]
+      }
+    },
+    "llama_cpp": {
+      "olmoe": {
+        "binary": "/workspace/llama_cpp/build/bin/llama-bench",
+        "gguf": "/workspace/gguf/OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf",
+        "supports_moe_cache_mib": false,
+        "configs": {
+          "full_gpu_ngl99": {
+            "returncode": 0,
+            "rows": [
+              {
+                "model_type": "olmoe A1.7B Q4_K - Medium",
+                "model_size_gib": 3.922,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 0,
+                "n_prompt": 512,
+                "n_gen": 0,
+                "avg_ts": 17941.12,
+                "stddev_ts": 1068.987,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              },
+              {
+                "model_type": "olmoe A1.7B Q4_K - Medium",
+                "model_size_gib": 3.922,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 0,
+                "n_prompt": 0,
+                "n_gen": 128,
+                "avg_ts": 584.52,
+                "stddev_ts": 0.798,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              }
+            ],
+            "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+          },
+          "ram_offload_ncmoe_8": {
+            "returncode": 0,
+            "rows": [
+              {
+                "model_type": "olmoe A1.7B Q4_K - Medium",
+                "model_size_gib": 3.922,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 8,
+                "n_prompt": 512,
+                "n_gen": 0,
+                "avg_ts": 3901.74,
+                "stddev_ts": 104.358,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              },
+              {
+                "model_type": "olmoe A1.7B Q4_K - Medium",
+                "model_size_gib": 3.922,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 8,
+                "n_prompt": 0,
+                "n_gen": 128,
+                "avg_ts": 192.64,
+                "stddev_ts": 0.652,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              }
+            ],
+            "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+          }
+        }
+      },
+      "qwen4": {
+        "binary": "/workspace/llama_cpp/build/bin/llama-bench",
+        "gguf": "/workspace/gguf/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "supports_moe_cache_mib": false,
+        "configs": {
+          "full_gpu_ngl99": {
+            "returncode": 0,
+            "rows": [
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 0,
+                "n_prompt": 512,
+                "n_gen": 0,
+                "avg_ts": 3137.91,
+                "stddev_ts": 67.835,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              },
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 0,
+                "n_prompt": 0,
+                "n_gen": 128,
+                "avg_ts": 129.63,
+                "stddev_ts": 0.086,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              }
+            ],
+            "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+          },
+          "ram_offload_ncmoe_16": {
+            "returncode": 0,
+            "rows": [
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 16,
+                "n_prompt": 512,
+                "n_gen": 0,
+                "avg_ts": 1243.25,
+                "stddev_ts": 24.503,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              },
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 16,
+                "n_prompt": 0,
+                "n_gen": 128,
+                "avg_ts": 86.85,
+                "stddev_ts": 0.453,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              }
+            ],
+            "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+          },
+          "ram_offload_ncmoe_24": {
+            "returncode": 0,
+            "rows": [
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 24,
+                "n_prompt": 512,
+                "n_gen": 0,
+                "avg_ts": 1041.47,
+                "stddev_ts": 25.767,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              },
+              {
+                "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+                "model_size_gib": 32.758,
+                "n_gpu_layers": 99,
+                "n_cpu_moe": 24,
+                "n_prompt": 0,
+                "n_gen": 128,
+                "avg_ts": 71.68,
+                "stddev_ts": 0.605,
+                "build_commit": "adcc42b",
+                "backends": "CUDA"
+              }
+            ],
+            "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+          }
+        }
+      }
+    }
+  },
+  "apple_m5_24gb": {
+    "olmoe_v2": {
+      "L": {
+        "peak_vram_mib": 4595.49,
+        "peak_rss_mib": 8159.81,
+        "wikitext2_ppl": 18.3634,
+        "mean_kld_vs_ref": 0.0,
+        "parity": "4/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 249.14,
+            "prefill_tok_s_mean": 870.593,
+            "tpv_mean": 2.52
+          },
+          "4096": {
+            "decode_tok_s_mean": 181.403,
+            "prefill_tok_s_mean": 865.433,
+            "tpv_mean": 3.316
+          }
+        }
+      },
+      "M": {
+        "peak_vram_mib": 3475.2,
+        "peak_rss_mib": 8159.81,
+        "wikitext2_ppl": 23.9853,
+        "mean_kld_vs_ref": 0.902766,
+        "parity": "5/5",
+        "by_ctx": {
+          "512": {
+            "decode_tok_s_mean": 255.97,
+            "prefill_tok_s_mean": 926.91,
+            "tpv_mean": 2.52
+          },
+          "4096": {
+            "decode_tok_s_mean": 208.453,
+            "prefill_tok_s_mean": 920.683,
+            "tpv_mean": 3.706
+          }
+        }
+      }
+    },
+    "olmoe_competitors_humaneval": {
+      "mlx_lm_4bit_tok_s": 96.73,
+      "llama_cpp_metal_q4km_tok_s": 85.97
+    },
+    "qwen4_v2": {},
+    "qwen38_200b_default24g": {
+      "peak_vram_mib": 9371.46,
+      "peak_rss_mib": 4304.77,
+      "wikitext2_ppl": 3.2037,
+      "mean_kld_vs_ref": 0.0,
+      "parity": "4/5",
+      "by_ctx": {
+        "256": {
+          "decode_tok_s_mean": 8.79,
+          "prefill_tok_s_mean": 54.623,
+          "tpv_mean": 2.385
+        }
+      }
+    },
+    "qwen38_200b_forced_ssd": {
+      "peak_vram_mib": 6940.72,
+      "peak_rss_mib": 7691.59,
+      "wikitext2_ppl": 3.2037,
+      "mean_kld_vs_ref": 0.0,
+      "parity": "4/5",
+      "by_ctx": {
+        "256": {
+          "decode_tok_s_mean": 6.507,
+          "prefill_tok_s_mean": 53.42,
+          "tpv_mean": 2.385
+        }
+      }
+    }
+  },
+  "nvidia_l4_24gb_qwen36_and_olmoe": {
+    "quality_wikitext2_131k": {
+      "slab": "/content/zmoe_cache/models/qwen3.6-35b-a3b.zmoe",
+      "total_corpus_tokens": 297053,
+      "profiles": {
+        "Profile_L_Full_4bit": {
+          "ppl": 7.5119,
+          "mean_nll": 2.016484,
+          "evaluated_tokens": 130944,
+          "seq_len": 1024,
+          "num_chunks": 128,
+          "eval_seconds": 64.21,
+          "eval_tok_per_sec": 2039.2,
+          "vram_gib": 18.73,
+          "hot_4bit_slots": 256,
+          "warm_slots": 0,
+          "is_nested_4bit": false
+        },
+        "Profile_N_Nested_2plus2_Exact_4bit": {
+          "ppl": 7.5138,
+          "mean_nll": 2.01674,
+          "evaluated_tokens": 130944,
+          "seq_len": 1024,
+          "num_chunks": 128,
+          "eval_seconds": 75.21,
+          "eval_tok_per_sec": 1741.1,
+          "vram_gib": 13.06,
+          "hot_4bit_slots": 64,
+          "warm_slots": 192,
+          "is_nested_4bit": true
+        },
+        "Profile_M_Mixed_25_75_2.50bw": {
+          "ppl": 8.5753,
+          "mean_nll": 2.148888,
+          "evaluated_tokens": 130944,
+          "seq_len": 1024,
+          "num_chunks": 128,
+          "eval_seconds": 66.85,
+          "eval_tok_per_sec": 1958.9,
+          "vram_gib": 13.06,
+          "hot_4bit_slots": 64,
+          "warm_slots": 192,
+          "is_nested_4bit": false
+        },
+        "Profile_S_Compact_HiOnly_2.50bw": {
+          "ppl": 8.9765,
+          "mean_nll": 2.194611,
+          "evaluated_tokens": 130944,
+          "seq_len": 1024,
+          "num_chunks": 128,
+          "eval_seconds": 64.06,
+          "eval_tok_per_sec": 2044.2,
+          "vram_gib": 11.25,
+          "hot_4bit_slots": 0,
+          "warm_slots": 256,
+          "is_nested_4bit": false
+        }
+      },
+      "p4_routing_memoization": {
+        "span_tokens": 83,
+        "mean_token_jaccard_all_layers": 0.3541,
+        "mean_token_jaccard_shallow_half": 0.4652,
+        "mean_token_jaccard_deep_half": 0.2431,
+        "mean_window6_top4_union_recall": 0.3245
+      }
+    },
+    "qwen36_profile_m_humaneval_tok_s": null,
+    "qwen36_profile_m_zeta_tok_s": null,
+    "qwen36_profile_n_humaneval_tok_s": null,
+    "qwen36_ram_offload_13_5gb_humaneval_tok_s": null,
+    "qwen36_llamacpp_gpu_humaneval_tok_s": 70.06,
+    "qwen36_llamacpp_ram_humaneval_tok_s": 43.53,
+    "qwen36_vllm_offload_humaneval_tok_s": 6.86,
+    "olmoe_profile_n_tok_s": null,
+    "olmoe_vllm_tok_s": 101.73
+  },
+  "source_artifacts": [
+    "ablation_ledger.json",
+    "l4_olmoe_profile_n.json",
+    "l4_olmoe_vllm.json",
+    "l4_profile_m_mix25_hbm.json",
+    "l4_profile_m_ram_offload_13.5gb.json",
+    "l4_profile_m_ram_offload_det_parity.json",
+    "l4_profile_n_nested_exact4b.json",
+    "l4_qwen36_llamacpp_gpu.json",
+    "l4_qwen36_llamacpp_ram.json",
+    "l4_qwen36_vllm.json",
+    "l4_qwen4_mtp_cg.json",
+    "l4_qwen4_vs_llama.json",
+    "m5_olmoe_llamacpp.json",
+    "m5_olmoe_mlx_lm.json",
+    "m5_olmoe_zeromoe.json",
+    "m5_qwen38_200b_ssd.json",
+    "m5_v1_olmoe.json",
+    "m5_v1_qwen38_200b_default24g.json",
+    "m5_v1_qwen38_200b_ssd.json",
+    "quality_wikitext2_and_p4.json",
+    "rtx3090_v1_head_to_head.json",
+    "rtx3090_v1_olmoe_gguf_ingest.json",
+    "rtx3090_v1_qwen4_coding_5prompt.json",
+    "zmoe_entropy_probe.json"
+  ]
+}

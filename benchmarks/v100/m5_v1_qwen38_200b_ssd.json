@@ -1,0 +1,372 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "e832cc373cdb",
+  "timestamp_utc": "2026-12-13T19:29:03Z",
+  "hardware": {
+    "chip": "Apple M5",
+    "device_name": "Apple M5",
+    "backend": "mlx",
+    "is_unified_memory": true,
+    "host_ram_gib": 24.0,
+    "vram_gib": 17.76,
+    "memory_bandwidth_gbps": 75.9,
+    "host_to_device_bandwidth_gbps": null,
+    "nvme_bandwidth_gbps": 3.3
+  },
+  "model": {
+    "model_id": "mlx-community/Qwen3.8-Flash-Next-4bit",
+    "family": "qwen4_exp_text",
+    "profile": "S",
+    "effective_bpw": 2.5,
+    "format_version": "zmoe-2plus2-v1",
+    "num_layers": 48,
+    "num_experts": 512,
+    "top_k": 10,
+    "hot_4bit_slots_per_layer": 0,
+    "warm_2bit_slots_per_layer": 0
+  },
+  "warmup_ms": 3505.42,
+  "runs": [
+    {
+      "run_idx": 0,
+      "ctx_length": 256,
+      "prompt_tokens": 256,
+      "output_tokens": 32,
+      "ttft_ms": 4777.721,
+      "decode_ms": 4735.357,
+      "prefill_tok_s": 53.58,
+      "decode_tok_s": 6.55,
+      "tok_s_per_100gbps": 8.63,
+      "tpv": 2.385,
+      "peak_vram_mib": 6940.69,
+      "peak_rss_mib": 7691.59
+    },
+    {
+      "run_idx": 1,
+      "ctx_length": 256,
+      "prompt_tokens": 256,
+      "output_tokens": 32,
+      "ttft_ms": 4799.865,
+      "decode_ms": 4808.419,
+      "prefill_tok_s": 53.33,
+      "decode_tok_s": 6.45,
+      "tok_s_per_100gbps": 8.498,
+      "tpv": 2.385,
+      "peak_vram_mib": 6940.71,
+      "peak_rss_mib": 7691.59
+    },
+    {
+      "run_idx": 2,
+      "ctx_length": 256,
+      "prompt_tokens": 256,
+      "output_tokens": 32,
+      "ttft_ms": 4798.194,
+      "decode_ms": 4754.339,
+      "prefill_tok_s": 53.35,
+      "decode_tok_s": 6.52,
+      "tok_s_per_100gbps": 8.59,
+      "tpv": 2.385,
+      "peak_vram_mib": 6940.72,
+      "peak_rss_mib": 7691.59
+    }
+  ],
+  "runs_summary": {
+    "num_runs": 3,
+    "total_samples": 3,
+    "ctx_lengths": [
+      256
+    ],
+    "prefill_tok_s": {
+      "mean": 53.42,
+      "std": 0.139
+    },
+    "decode_tok_s": {
+      "mean": 6.507,
+      "std": 0.051
+    },
+    "ttft_ms": {
+      "mean": 4791.927,
+      "std": 12.331
+    },
+    "tok_s_per_100gbps": {
+      "mean": 8.573,
+      "std": 0.068
+    },
+    "tpv": {
+      "mean": 2.385,
+      "std": 0.0
+    },
+    "peak_vram_mib": {
+      "mean": 6940.707,
+      "std": 0.015,
+      "max": 6940.72
+    },
+    "peak_rss_mib": {
+      "mean": 7691.59,
+      "std": 0.0,
+      "max": 7691.59
+    },
+    "by_ctx_length": {
+      "256": {
+        "num_runs": 3,
+        "prefill_tok_s": {
+          "mean": 53.42,
+          "std": 0.139
+        },
+        "decode_tok_s": {
+          "mean": 6.507,
+          "std": 0.051
+        },
+        "ttft_ms": {
+          "mean": 4791.927,
+          "std": 12.331
+        },
+        "tok_s_per_100gbps": {
+          "mean": 8.573,
+          "std": 0.068
+        },
+        "tpv": {
+          "mean": 2.385,
+          "std": 0.0
+        },
+        "peak_vram_mib": {
+          "mean": 6940.707,
+          "std": 0.015
+        },
+        "peak_rss_mib": {
+          "mean": 7691.59,
+          "std": 0.0
+        }
+      }
+    }
+  },
+  "parity": {
+    "verified": true,
+    "deterministic": true,
+    "deterministic_exact_match_ratio": 0.8,
+    "prompts_matched": 4,
+    "prompts_total": 5,
+    "prompt_results": [
+      {
+        "prompt_id": "humaneval_lru",
+        "matched": false,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "triton_rmsnorm",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "rust_dijkstra",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "ru_moe_explain",
+        "matched": true,
+        "tokens_compared": 32
+      },
+      {
+        "prompt_id": "zeta_edit_copy",
+        "matched": true,
+        "tokens_compared": 32
+      }
+    ]
+  },
+  "quality": {
+    "wikitext2_ppl": 3.2037,
+    "mean_kld_vs_ref": 0.0,
+    "reference_profile": "S",
+    "eval_tokens": 175,
+    "eval_source": "builtin_wikitext2_excerpt"
+  },
+  "profiles_evaluated": [
+    "S"
+  ],
+  "profile_reports": {
+    "S": {
+      "git_sha": "e832cc373cdb",
+      "timestamp_utc": "2026-12-13T19:29:03Z",
+      "hardware": {
+        "chip": "Apple M5",
+        "device_name": "Apple M5",
+        "backend": "mlx",
+        "is_unified_memory": true,
+        "host_ram_gib": 24.0,
+        "vram_gib": 17.76,
+        "memory_bandwidth_gbps": 75.9,
+        "host_to_device_bandwidth_gbps": null,
+        "nvme_bandwidth_gbps": 3.3
+      },
+      "model": {
+        "model_id": "mlx-community/Qwen3.8-Flash-Next-4bit",
+        "family": "qwen4_exp_text",
+        "profile": "S",
+        "effective_bpw": 2.5,
+        "format_version": "zmoe-2plus2-v1",
+        "num_layers": 48,
+        "num_experts": 512,
+        "top_k": 10,
+        "hot_4bit_slots_per_layer": 0,
+        "warm_2bit_slots_per_layer": 0
+      },
+      "warmup_ms": 3505.42,
+      "runs": [
+        {
+          "run_idx": 0,
+          "ctx_length": 256,
+          "prompt_tokens": 256,
+          "output_tokens": 32,
+          "ttft_ms": 4777.721,
+          "decode_ms": 4735.357,
+          "prefill_tok_s": 53.58,
+          "decode_tok_s": 6.55,
+          "tok_s_per_100gbps": 8.63,
+          "tpv": 2.385,
+          "peak_vram_mib": 6940.69,
+          "peak_rss_mib": 7691.59
+        },
+        {
+          "run_idx": 1,
+          "ctx_length": 256,
+          "prompt_tokens": 256,
+          "output_tokens": 32,
+          "ttft_ms": 4799.865,
+          "decode_ms": 4808.419,
+          "prefill_tok_s": 53.33,
+          "decode_tok_s": 6.45,
+          "tok_s_per_100gbps": 8.498,
+          "tpv": 2.385,
+          "peak_vram_mib": 6940.71,
+          "peak_rss_mib": 7691.59
+        },
+        {
+          "run_idx": 2,
+          "ctx_length": 256,
+          "prompt_tokens": 256,
+          "output_tokens": 32,
+          "ttft_ms": 4798.194,
+          "decode_ms": 4754.339,
+          "prefill_tok_s": 53.35,
+          "decode_tok_s": 6.52,
+          "tok_s_per_100gbps": 8.59,
+          "tpv": 2.385,
+          "peak_vram_mib": 6940.72,
+          "peak_rss_mib": 7691.59
+        }
+      ],
+      "runs_summary": {
+        "num_runs": 3,
+        "total_samples": 3,
+        "ctx_lengths": [
+          256
+        ],
+        "prefill_tok_s": {
+          "mean": 53.42,
+          "std": 0.139
+        },
+        "decode_tok_s": {
+          "mean": 6.507,
+          "std": 0.051
+        },
+        "ttft_ms": {
+          "mean": 4791.927,
+          "std": 12.331
+        },
+        "tok_s_per_100gbps": {
+          "mean": 8.573,
+          "std": 0.068
+        },
+        "tpv": {
+          "mean": 2.385,
+          "std": 0.0
+        },
+        "peak_vram_mib": {
+          "mean": 6940.707,
+          "std": 0.015,
+          "max": 6940.72
+        },
+        "peak_rss_mib": {
+          "mean": 7691.59,
+          "std": 0.0,
+          "max": 7691.59
+        },
+        "by_ctx_length": {
+          "256": {
+            "num_runs": 3,
+            "prefill_tok_s": {
+              "mean": 53.42,
+              "std": 0.139
+            },
+            "decode_tok_s": {
+              "mean": 6.507,
+              "std": 0.051
+            },
+            "ttft_ms": {
+              "mean": 4791.927,
+              "std": 12.331
+            },
+            "tok_s_per_100gbps": {
+              "mean": 8.573,
+              "std": 0.068
+            },
+            "tpv": {
+              "mean": 2.385,
+              "std": 0.0
+            },
+            "peak_vram_mib": {
+              "mean": 6940.707,
+              "std": 0.015
+            },
+            "peak_rss_mib": {
+              "mean": 7691.59,
+              "std": 0.0
+            }
+          }
+        }
+      },
+      "parity": {
+        "verified": true,
+        "deterministic": true,
+        "deterministic_exact_match_ratio": 0.8,
+        "prompts_matched": 4,
+        "prompts_total": 5,
+        "prompt_results": [
+          {
+            "prompt_id": "humaneval_lru",
+            "matched": false,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "triton_rmsnorm",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "rust_dijkstra",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "ru_moe_explain",
+            "matched": true,
+            "tokens_compared": 32
+          },
+          {
+            "prompt_id": "zeta_edit_copy",
+            "matched": true,
+            "tokens_compared": 32
+          }
+        ]
+      },
+      "quality": {
+        "wikitext2_ppl": 3.2037,
+        "mean_kld_vs_ref": 0.0,
+        "reference_profile": "S",
+        "eval_tokens": 175,
+        "eval_source": "builtin_wikitext2_excerpt"
+      }
+    }
+  }
+}

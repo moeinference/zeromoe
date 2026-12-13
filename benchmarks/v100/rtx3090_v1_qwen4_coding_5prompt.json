@@ -1,0 +1,164 @@
+{
+  "schema_version": "1.0",
+  "timestamp_utc": "2026-12-13T21:35:14Z",
+  "device": "NVIDIA GeForce RTX 3090",
+  "model": "Qwen4-35B-A3B (.zmoe v2 + DFlash 2)",
+  "configs": {
+    "full_gpu_m3": {
+      "profile": "M3",
+      "vram_budget_gb": null,
+      "hot_experts": 64,
+      "warm_experts": 192,
+      "uva": false,
+      "peak_vram_gib": 19.12,
+      "weighted_decode_tok_s": 93.44,
+      "peak_decode_tok_s": 114.52,
+      "prompts": [
+        {
+          "prompt": "humaneval_lru",
+          "decode_tok_s": 114.52,
+          "tpv": 3.969,
+          "ms_per_step": 34.66,
+          "steps": 32,
+          "prefill_ms": 125.76
+        },
+        {
+          "prompt": "chat_lru",
+          "decode_tok_s": 83.34,
+          "tpv": 3.629,
+          "ms_per_step": 43.54,
+          "steps": 35,
+          "prefill_ms": 135.54
+        },
+        {
+          "prompt": "chat_math",
+          "decode_tok_s": 106.35,
+          "tpv": 3.969,
+          "ms_per_step": 37.32,
+          "steps": 32,
+          "prefill_ms": 161.06
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "decode_tok_s": 72.34,
+          "tpv": 2.822,
+          "ms_per_step": 39.01,
+          "steps": 45,
+          "prefill_ms": 113.19
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "decode_tok_s": 100.24,
+          "tpv": 4.233,
+          "ms_per_step": 42.23,
+          "steps": 30,
+          "prefill_ms": 142.33
+        }
+      ]
+    },
+    "full_gpu_m": {
+      "profile": "M",
+      "vram_budget_gb": null,
+      "hot_experts": 64,
+      "warm_experts": 192,
+      "uva": false,
+      "peak_vram_gib": 16.32,
+      "weighted_decode_tok_s": 94.37,
+      "peak_decode_tok_s": 111.09,
+      "prompts": [
+        {
+          "prompt": "humaneval_lru",
+          "decode_tok_s": 95.27,
+          "tpv": 3.848,
+          "ms_per_step": 40.4,
+          "steps": 33,
+          "prefill_ms": 122.95
+        },
+        {
+          "prompt": "chat_lru",
+          "decode_tok_s": 80.86,
+          "tpv": 3.342,
+          "ms_per_step": 41.33,
+          "steps": 38,
+          "prefill_ms": 133.83
+        },
+        {
+          "prompt": "chat_math",
+          "decode_tok_s": 111.09,
+          "tpv": 3.735,
+          "ms_per_step": 33.62,
+          "steps": 34,
+          "prefill_ms": 155.4
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "decode_tok_s": 80.28,
+          "tpv": 3.175,
+          "ms_per_step": 39.55,
+          "steps": 40,
+          "prefill_ms": 112.59
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "decode_tok_s": 110.1,
+          "tpv": 4.536,
+          "ms_per_step": 41.19,
+          "steps": 28,
+          "prefill_ms": 140.32
+        }
+      ]
+    },
+    "ram_offload_12gb_m3": {
+      "profile": "M3",
+      "vram_budget_gb": 12.0,
+      "hot_experts": 86,
+      "warm_experts": 170,
+      "uva": true,
+      "peak_vram_gib": 12.07,
+      "weighted_decode_tok_s": 56.14,
+      "peak_decode_tok_s": 74.32,
+      "prompts": [
+        {
+          "prompt": "humaneval_lru",
+          "decode_tok_s": 74.01,
+          "tpv": 3.342,
+          "ms_per_step": 45.16,
+          "steps": 38,
+          "prefill_ms": 310.48
+        },
+        {
+          "prompt": "chat_lru",
+          "decode_tok_s": 46.02,
+          "tpv": 3.432,
+          "ms_per_step": 74.59,
+          "steps": 37,
+          "prefill_ms": 346.68
+        },
+        {
+          "prompt": "chat_math",
+          "decode_tok_s": 40.07,
+          "tpv": 3.175,
+          "ms_per_step": 79.23,
+          "steps": 40,
+          "prefill_ms": 400.65
+        },
+        {
+          "prompt": "triton_rmsnorm",
+          "decode_tok_s": 62.05,
+          "tpv": 3.098,
+          "ms_per_step": 49.92,
+          "steps": 41,
+          "prefill_ms": 308.32
+        },
+        {
+          "prompt": "rust_dijkstra",
+          "decode_tok_s": 74.32,
+          "tpv": 4.379,
+          "ms_per_step": 58.93,
+          "steps": 29,
+          "prefill_ms": 332.63
+        }
+      ]
+    }
+  }
+}

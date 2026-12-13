@@ -60,7 +60,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         dflash_repo="incoai/Qwen4-35B-A3B-DFlash2",
         zmoe_draft_repo="moeinference/ZeroMoE-Draft-Qwen4-35B-A3B",
         prebuilt_zmoe_repo="moeinference/Qwen4-35B-A3B-zmoe",
-        default_profile="M",
+        default_profile="M3",
         description="Qwen4 35B-A3B flagship coding/agent MoE (40L x 256E, GDN+QSA+HC+PLE, DFlash 2 + NativeMTP)",
     ),
     "qwen4-35b-a3b": ModelAliasSpec(
@@ -70,7 +70,7 @@ MODEL_ALIASES: dict[str, ModelAliasSpec] = {
         dflash_repo="incoai/Qwen4-35B-A3B-DFlash2",
         zmoe_draft_repo="moeinference/ZeroMoE-Draft-Qwen4-35B-A3B",
         prebuilt_zmoe_repo="moeinference/Qwen4-35B-A3B-zmoe",
-        default_profile="M",
+        default_profile="M3",
         description="Qwen4 35B-A3B flagship coding/agent MoE (40L x 256E, GDN+QSA+HC+PLE, DFlash 2 + NativeMTP)",
     ),
     "glm4.5-air": ModelAliasSpec(

@@ -139,9 +139,9 @@ def render_olmoe_card(bench_dir: Path) -> str:
             f"`{mlx_he} tok/s` on `mlx-lm` 4-bit and `{lcpp_he} tok/s` on `llama.cpp` Metal `Q4_K_M`."
         ),
         (
-            f"- NVIDIA RTX 3090 24 GB (`ctx=512`, `.zmoe v2` persistent SMEM `MonoMoE` + `CUDAGraph`): "
-            f"`{rtx_l_tps} tok/s` on `Profile L` and `{rtx_m3_tps} tok/s` on `Profile M3`, compared against "
-            f"`{rtx_lcpp_tg} tok/s` on `llama-bench` CUDA (`Q4_K_M`, `-ngl 99 -fa 1`)."
+            f"- NVIDIA RTX 3090 24 GB (`ctx=512`, `.zmoe v2` high-occupancy Triton MoE + `CUDAGraph`): "
+            f"`{rtx_l_tps} tok/s` on `Profile L` (`5/5` parity on `M3`/`M`) and `{rtx_m3_tps} tok/s` on `Profile M3`, "
+            f"compared against `{rtx_lcpp_tg} tok/s` on `llama-bench` CUDA (`Q4_K_M`, `-ngl 99 -fa 1`)."
         ),
         "",
         "## Quick start",
@@ -322,18 +322,25 @@ def render_qwen36_card(bench_dir: Path) -> str:
 
 def render_qwen4_card(bench_dir: Path) -> str:
     rtx_v1 = _load_json_if_exists(bench_dir / "rtx3090_v1_head_to_head.json")
+    q4_code = _load_json_if_exists(bench_dir / "rtx3090_v1_qwen4_coding_5prompt.json").get("configs", {})
     fg = (rtx_v1.get("qwen4_v2_full_gpu") or {}).get("profile_reports", {})
     ram = (rtx_v1.get("qwen4_v2_ram_offload_12gb") or {}).get("profile_reports", {})
 
     m3_fg_tps = _ctx_tps(fg, "M3", "512", "N/A")
+    m3_fg_code = q4_code.get("full_gpu_m3", {}).get("weighted_decode_tok_s", m3_fg_tps)
+    m3_fg_peak = q4_code.get("full_gpu_m3", {}).get("peak_decode_tok_s", m3_fg_tps)
     m3_fg_vram = fg.get("M3", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
     m3_fg_ppl = fg.get("M3", {}).get("quality", {}).get("wikitext2_ppl", "N/A")
     m3_fg_kld = fg.get("M3", {}).get("quality", {}).get("mean_kld_vs_ref", "N/A")
 
     m_fg_tps = _ctx_tps(fg, "M", "512", "N/A")
+    m_fg_code = q4_code.get("full_gpu_m", {}).get("weighted_decode_tok_s", m_fg_tps)
+    m_fg_peak = q4_code.get("full_gpu_m", {}).get("peak_decode_tok_s", m_fg_tps)
     m_fg_vram = fg.get("M", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
 
     ram_tps = _ctx_tps(ram, "M3", "512", "N/A")
+    ram_code = q4_code.get("ram_offload_12gb_m3", {}).get("weighted_decode_tok_s", ram_tps)
+    ram_peak = q4_code.get("ram_offload_12gb_m3", {}).get("peak_decode_tok_s", ram_tps)
     ram_vram = ram.get("M3", {}).get("runs_summary", {}).get("peak_vram_mib", {}).get("max", "N/A")
 
     q4_lcpp = ((rtx_v1.get("llama_cpp") or {}).get("qwen4") or {}).get("configs", {})
@@ -387,23 +394,27 @@ def render_qwen4_card(bench_dir: Path) -> str:
             "in `FP16` or group-32 `INT8` (`dense.safetensors`) while packing bulk attention projections to `INT4`."
         ),
         "",
-        "| Mode on RTX 3090 24 GB (`ctx=512`) | Peak VRAM (`MiB`) | Decode `tok/s` | Reference quality |",
-        "|---|---:|---:|---:|",
+        (
+            "| Mode on RTX 3090 24 GB | Peak VRAM (`MiB`) | 5-prompt coding (`weighted / peak`) "
+            "| `zmoe bench` `ctx=512` | Reference quality |"
+        ),
+        "|---|---:|---:|---:|---:|",
         (
             "| `ZeroMoE Profile M3` (`25%` 4b + `75%` 3b `Hi+Mid` + `FP16` outliers) "
-            f"| `{m3_fg_vram}` | `{m3_fg_tps}` | PPL `{m3_fg_ppl}` (KLD `{m3_fg_kld}`) |"
+            f"| `{m3_fg_vram}` | `{m3_fg_code} / {m3_fg_peak} tok/s` | `{m3_fg_tps} tok/s` "
+            f"| PPL `{m3_fg_ppl}` (KLD `{m3_fg_kld}`) |"
         ),
         (
             "| `ZeroMoE Profile M` (`25%` 4b + `75%` 2.5b `Hi` + `FP16` outliers) "
-            f"| `{m_fg_vram}` | `{m_fg_tps}` | HBM low-VRAM tier |"
+            f"| `{m_fg_vram}` | `{m_fg_code} / {m_fg_peak} tok/s` | `{m_fg_tps} tok/s` | HBM low-VRAM tier |"
         ),
         (
             "| `ZeroMoE 12 GB RAM-Offload` (`--vram-budget-gb 12`, `ClassLruColdCache`) "
-            f"| `{ram_vram}` | `{ram_tps}` | PCIe Gen4 UVA + lookahead |"
+            f"| `{ram_vram}` | `{ram_code} / {ram_peak} tok/s` | `{ram_tps} tok/s` | PCIe Gen4 UVA + lookahead |"
         ),
         (
             "| `llama-bench` CUDA (`UD-Q4_K_M`, `-ngl 99` / `-ncmoe 16`) "
-            f"| 24 GB / ~13 GB | `{lcpp_fg_tg}` / `{lcpp_ram_tg}` | 4-bit GGUF baseline |"
+            f"| ~22–24 GB / ~13 GB | — | `{lcpp_fg_tg}` / `{lcpp_ram_tg} tok/s` | 4-bit GGUF baseline |"
         ),
         "",
         "## Quick start",

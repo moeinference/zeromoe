@@ -1,0 +1,2777 @@
+{
+  "schema_version": "1.0",
+  "timestamp_utc": "2026-12-13T21:27:28Z",
+  "host": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "backend": "cuda",
+    "device_name": "NVIDIA GeForce RTX 3090",
+    "vram_gib": 23.56,
+    "host_ram_gib": 125.66,
+    "pcie_h2d_gbps": 24.0,
+    "nvme_read_gb_s": 3.77
+  },
+  "gpu_kernel_ci": {
+    "returncode": 0,
+    "elapsed_s": 5.374,
+    "stdout_tail": "Running ZeroMoE Kernel CI on device=cuda strict_parity=True\n[PASS] Dense INT4 (`cuda`, M=1..64 accuracy + 0.0 ULP M=1..16 parity)\n[PASS] MixMoE 2+2 (`cuda`, accuracy + 0.0 ULP M=1..8 row invariance)\n[PASS] Hybrid Model Subsystems + Tree & Greedy Parity (`cuda`): 5/5 matched\nALL GPU/CPU KERNEL CI CHECKS PASSED (5/5 parity)\n",
+    "stderr_tail": ""
+  },
+  "olmoe_v2": {
+    "schema_version": "1.0",
+    "git_sha": "4adb2f1f43aa",
+    "timestamp_utc": "2026-12-13T21:27:39Z",
+    "hardware": {
+      "chip": "NVIDIA GeForce RTX 3090",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "backend": "torch",
+      "is_unified_memory": false,
+      "host_ram_gib": 125.66,
+      "vram_gib": 23.56,
+      "memory_bandwidth_gbps": 689.6,
+      "host_to_device_bandwidth_gbps": 26.65,
+      "nvme_bandwidth_gbps": 6.08
+    },
+    "model": {
+      "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+      "family": "olmoe",
+      "profile": "L",
+      "effective_bpw": 4.5,
+      "format_version": 2,
+      "num_layers": 16,
+      "num_experts": 64,
+      "top_k": 8,
+      "hot_4bit_slots_per_layer": 64,
+      "warm_2bit_slots_per_layer": 0
+    },
+    "warmup_ms": 2175.312,
+    "runs": [
+      {
+        "run_idx": 0,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 120.518,
+        "decode_ms": 106.652,
+        "prefill_tok_s": 4248.33,
+        "decode_tok_s": 590.71,
+        "tok_s_per_100gbps": 85.66,
+        "tpv": 2.52,
+        "peak_vram_mib": 4975.45,
+        "peak_rss_mib": 5561.31
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 119.806,
+        "decode_ms": 106.426,
+        "prefill_tok_s": 4273.58,
+        "decode_tok_s": 591.96,
+        "tok_s_per_100gbps": 85.841,
+        "tpv": 2.52,
+        "peak_vram_mib": 4975.45,
+        "peak_rss_mib": 5561.31
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 119.751,
+        "decode_ms": 106.366,
+        "prefill_tok_s": 4275.54,
+        "decode_tok_s": 592.29,
+        "tok_s_per_100gbps": 85.889,
+        "tpv": 2.52,
+        "peak_vram_mib": 4975.45,
+        "peak_rss_mib": 5561.31
+      },
+      {
+        "run_idx": 0,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 639.69,
+        "decode_ms": 116.748,
+        "prefill_tok_s": 6403.1,
+        "decode_tok_s": 539.62,
+        "tok_s_per_100gbps": 78.251,
+        "tpv": 3.5,
+        "peak_vram_mib": 5354.63,
+        "peak_rss_mib": 5561.31
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 620.955,
+        "decode_ms": 116.631,
+        "prefill_tok_s": 6596.29,
+        "decode_tok_s": 540.17,
+        "tok_s_per_100gbps": 78.331,
+        "tpv": 3.5,
+        "peak_vram_mib": 5354.63,
+        "peak_rss_mib": 5561.31
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 621.402,
+        "decode_ms": 116.667,
+        "prefill_tok_s": 6591.55,
+        "decode_tok_s": 540.0,
+        "tok_s_per_100gbps": 78.306,
+        "tpv": 3.5,
+        "peak_vram_mib": 5354.63,
+        "peak_rss_mib": 5561.31
+      }
+    ],
+    "runs_summary": {
+      "num_runs": 3,
+      "total_samples": 6,
+      "ctx_lengths": [
+        512,
+        4096
+      ],
+      "prefill_tok_s": {
+        "mean": 5398.065,
+        "std": 1242.309
+      },
+      "decode_tok_s": {
+        "mean": 565.792,
+        "std": 28.335
+      },
+      "ttft_ms": {
+        "mean": 373.687,
+        "std": 277.955
+      },
+      "tok_s_per_100gbps": {
+        "mean": 82.046,
+        "std": 4.109
+      },
+      "tpv": {
+        "mean": 3.01,
+        "std": 0.537
+      },
+      "peak_vram_mib": {
+        "mean": 5165.04,
+        "std": 207.685,
+        "max": 5354.63
+      },
+      "peak_rss_mib": {
+        "mean": 5561.31,
+        "std": 0.0,
+        "max": 5561.31
+      },
+      "by_ctx_length": {
+        "512": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 4265.817,
+            "std": 15.176
+          },
+          "decode_tok_s": {
+            "mean": 591.653,
+            "std": 0.833
+          },
+          "ttft_ms": {
+            "mean": 120.025,
+            "std": 0.428
+          },
+          "tok_s_per_100gbps": {
+            "mean": 85.797,
+            "std": 0.121
+          },
+          "tpv": {
+            "mean": 2.52,
+            "std": 0.0
+          },
+          "peak_vram_mib": {
+            "mean": 4975.45,
+            "std": 0.0
+          },
+          "peak_rss_mib": {
+            "mean": 5561.31,
+            "std": 0.0
+          }
+        },
+        "4096": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 6530.313,
+            "std": 110.195
+          },
+          "decode_tok_s": {
+            "mean": 539.93,
+            "std": 0.282
+          },
+          "ttft_ms": {
+            "mean": 627.349,
+            "std": 10.69
+          },
+          "tok_s_per_100gbps": {
+            "mean": 78.296,
+            "std": 0.041
+          },
+          "tpv": {
+            "mean": 3.5,
+            "std": 0.0
+          },
+          "peak_vram_mib": {
+            "mean": 5354.63,
+            "std": 0.0
+          },
+          "peak_rss_mib": {
+            "mean": 5561.31,
+            "std": 0.0
+          }
+        }
+      }
+    },
+    "parity": {
+      "verified": true,
+      "deterministic": true,
+      "deterministic_exact_match_ratio": 0.8,
+      "prompts_matched": 4,
+      "prompts_total": 5,
+      "prompt_results": [
+        {
+          "prompt_id": "humaneval_lru",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "triton_rmsnorm",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "rust_dijkstra",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "ru_moe_explain",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "zeta_edit_copy",
+          "matched": false,
+          "tokens_compared": 32
+        }
+      ]
+    },
+    "quality": {
+      "wikitext2_ppl": 17.8799,
+      "mean_kld_vs_ref": 4.2e-05,
+      "reference_profile": "L",
+      "eval_tokens": 159,
+      "eval_source": "builtin_wikitext2_excerpt"
+    },
+    "profiles_evaluated": [
+      "L",
+      "M3",
+      "M",
+      "S"
+    ],
+    "profile_reports": {
+      "L": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:27:39Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 689.6,
+          "host_to_device_bandwidth_gbps": 26.65,
+          "nvme_bandwidth_gbps": 6.08
+        },
+        "model": {
+          "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+          "family": "olmoe",
+          "profile": "L",
+          "effective_bpw": 4.5,
+          "format_version": 2,
+          "num_layers": 16,
+          "num_experts": 64,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 64,
+          "warm_2bit_slots_per_layer": 0
+        },
+        "warmup_ms": 2175.312,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 120.518,
+            "decode_ms": 106.652,
+            "prefill_tok_s": 4248.33,
+            "decode_tok_s": 590.71,
+            "tok_s_per_100gbps": 85.66,
+            "tpv": 2.52,
+            "peak_vram_mib": 4975.45,
+            "peak_rss_mib": 5561.31
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 119.806,
+            "decode_ms": 106.426,
+            "prefill_tok_s": 4273.58,
+            "decode_tok_s": 591.96,
+            "tok_s_per_100gbps": 85.841,
+            "tpv": 2.52,
+            "peak_vram_mib": 4975.45,
+            "peak_rss_mib": 5561.31
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 119.751,
+            "decode_ms": 106.366,
+            "prefill_tok_s": 4275.54,
+            "decode_tok_s": 592.29,
+            "tok_s_per_100gbps": 85.889,
+            "tpv": 2.52,
+            "peak_vram_mib": 4975.45,
+            "peak_rss_mib": 5561.31
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 639.69,
+            "decode_ms": 116.748,
+            "prefill_tok_s": 6403.1,
+            "decode_tok_s": 539.62,
+            "tok_s_per_100gbps": 78.251,
+            "tpv": 3.5,
+            "peak_vram_mib": 5354.63,
+            "peak_rss_mib": 5561.31
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 620.955,
+            "decode_ms": 116.631,
+            "prefill_tok_s": 6596.29,
+            "decode_tok_s": 540.17,
+            "tok_s_per_100gbps": 78.331,
+            "tpv": 3.5,
+            "peak_vram_mib": 5354.63,
+            "peak_rss_mib": 5561.31
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 621.402,
+            "decode_ms": 116.667,
+            "prefill_tok_s": 6591.55,
+            "decode_tok_s": 540.0,
+            "tok_s_per_100gbps": 78.306,
+            "tpv": 3.5,
+            "peak_vram_mib": 5354.63,
+            "peak_rss_mib": 5561.31
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 5398.065,
+            "std": 1242.309
+          },
+          "decode_tok_s": {
+            "mean": 565.792,
+            "std": 28.335
+          },
+          "ttft_ms": {
+            "mean": 373.687,
+            "std": 277.955
+          },
+          "tok_s_per_100gbps": {
+            "mean": 82.046,
+            "std": 4.109
+          },
+          "tpv": {
+            "mean": 3.01,
+            "std": 0.537
+          },
+          "peak_vram_mib": {
+            "mean": 5165.04,
+            "std": 207.685,
+            "max": 5354.63
+          },
+          "peak_rss_mib": {
+            "mean": 5561.31,
+            "std": 0.0,
+            "max": 5561.31
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 4265.817,
+                "std": 15.176
+              },
+              "decode_tok_s": {
+                "mean": 591.653,
+                "std": 0.833
+              },
+              "ttft_ms": {
+                "mean": 120.025,
+                "std": 0.428
+              },
+              "tok_s_per_100gbps": {
+                "mean": 85.797,
+                "std": 0.121
+              },
+              "tpv": {
+                "mean": 2.52,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 4975.45,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5561.31,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 6530.313,
+                "std": 110.195
+              },
+              "decode_tok_s": {
+                "mean": 539.93,
+                "std": 0.282
+              },
+              "ttft_ms": {
+                "mean": 627.349,
+                "std": 10.69
+              },
+              "tok_s_per_100gbps": {
+                "mean": 78.296,
+                "std": 0.041
+              },
+              "tpv": {
+                "mean": 3.5,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 5354.63,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5561.31,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 0.8,
+          "prompts_matched": 4,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": false,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 17.8799,
+          "mean_kld_vs_ref": 4.2e-05,
+          "reference_profile": "L",
+          "eval_tokens": 159,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      },
+      "M3": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:27:39Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 689.6,
+          "host_to_device_bandwidth_gbps": 26.65,
+          "nvme_bandwidth_gbps": 6.08
+        },
+        "model": {
+          "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+          "family": "olmoe",
+          "profile": "M3",
+          "effective_bpw": 3.75,
+          "format_version": 2,
+          "num_layers": 16,
+          "num_experts": 64,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 16,
+          "warm_2bit_slots_per_layer": 48
+        },
+        "warmup_ms": 1627.857,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 120.818,
+            "decode_ms": 132.507,
+            "prefill_tok_s": 4237.78,
+            "decode_tok_s": 475.45,
+            "tok_s_per_100gbps": 68.946,
+            "tpv": 2.52,
+            "peak_vram_mib": 4376.3,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 120.351,
+            "decode_ms": 133.187,
+            "prefill_tok_s": 4254.22,
+            "decode_tok_s": 473.02,
+            "tok_s_per_100gbps": 68.593,
+            "tpv": 2.52,
+            "peak_vram_mib": 4376.3,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 120.473,
+            "decode_ms": 133.414,
+            "prefill_tok_s": 4249.91,
+            "decode_tok_s": 472.21,
+            "tok_s_per_100gbps": 68.476,
+            "tpv": 2.52,
+            "peak_vram_mib": 4376.3,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 604.708,
+            "decode_ms": 135.668,
+            "prefill_tok_s": 6773.52,
+            "decode_tok_s": 464.37,
+            "tok_s_per_100gbps": 67.339,
+            "tpv": 4.2,
+            "peak_vram_mib": 4755.48,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 604.801,
+            "decode_ms": 135.882,
+            "prefill_tok_s": 6772.48,
+            "decode_tok_s": 463.64,
+            "tok_s_per_100gbps": 67.233,
+            "tpv": 4.2,
+            "peak_vram_mib": 4755.48,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 604.577,
+            "decode_ms": 135.934,
+            "prefill_tok_s": 6774.98,
+            "decode_tok_s": 463.46,
+            "tok_s_per_100gbps": 67.207,
+            "tpv": 4.2,
+            "peak_vram_mib": 4755.48,
+            "peak_rss_mib": 5822.42
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 5510.482,
+            "std": 1383.753
+          },
+          "decode_tok_s": {
+            "mean": 468.692,
+            "std": 5.447
+          },
+          "ttft_ms": {
+            "mean": 362.621,
+            "std": 265.179
+          },
+          "tok_s_per_100gbps": {
+            "mean": 67.966,
+            "std": 0.79
+          },
+          "tpv": {
+            "mean": 3.36,
+            "std": 0.92
+          },
+          "peak_vram_mib": {
+            "mean": 4565.89,
+            "std": 207.685,
+            "max": 4755.48
+          },
+          "peak_rss_mib": {
+            "mean": 5822.42,
+            "std": 0.0,
+            "max": 5822.42
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 4247.303,
+                "std": 8.524
+              },
+              "decode_tok_s": {
+                "mean": 473.56,
+                "std": 1.686
+              },
+              "ttft_ms": {
+                "mean": 120.547,
+                "std": 0.242
+              },
+              "tok_s_per_100gbps": {
+                "mean": 68.672,
+                "std": 0.245
+              },
+              "tpv": {
+                "mean": 2.52,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 4376.3,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 6773.66,
+                "std": 1.256
+              },
+              "decode_tok_s": {
+                "mean": 463.823,
+                "std": 0.482
+              },
+              "ttft_ms": {
+                "mean": 604.695,
+                "std": 0.113
+              },
+              "tok_s_per_100gbps": {
+                "mean": 67.26,
+                "std": 0.07
+              },
+              "tpv": {
+                "mean": 4.2,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 4755.48,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 1.0,
+          "prompts_matched": 5,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": true,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 18.3596,
+          "mean_kld_vs_ref": 0.162464,
+          "reference_profile": "L",
+          "eval_tokens": 159,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      },
+      "M": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:27:39Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 689.6,
+          "host_to_device_bandwidth_gbps": 26.65,
+          "nvme_bandwidth_gbps": 6.08
+        },
+        "model": {
+          "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+          "family": "olmoe",
+          "profile": "M",
+          "effective_bpw": 3.0,
+          "format_version": 2,
+          "num_layers": 16,
+          "num_experts": 64,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 16,
+          "warm_2bit_slots_per_layer": 48
+        },
+        "warmup_ms": 1560.863,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 117.198,
+            "decode_ms": 91.843,
+            "prefill_tok_s": 4368.68,
+            "decode_tok_s": 685.95,
+            "tok_s_per_100gbps": 99.471,
+            "tpv": 4.5,
+            "peak_vram_mib": 3800.58,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 116.517,
+            "decode_ms": 92.604,
+            "prefill_tok_s": 4394.21,
+            "decode_tok_s": 680.32,
+            "tok_s_per_100gbps": 98.654,
+            "tpv": 4.5,
+            "peak_vram_mib": 3800.58,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 116.502,
+            "decode_ms": 92.473,
+            "prefill_tok_s": 4394.77,
+            "decode_tok_s": 681.28,
+            "tok_s_per_100gbps": 98.794,
+            "tpv": 4.5,
+            "peak_vram_mib": 3800.58,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 597.137,
+            "decode_ms": 121.656,
+            "prefill_tok_s": 6859.4,
+            "decode_tok_s": 517.85,
+            "tok_s_per_100gbps": 75.094,
+            "tpv": 3.706,
+            "peak_vram_mib": 4179.76,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 596.934,
+            "decode_ms": 121.652,
+            "prefill_tok_s": 6861.73,
+            "decode_tok_s": 517.87,
+            "tok_s_per_100gbps": 75.097,
+            "tpv": 3.706,
+            "peak_vram_mib": 4179.76,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 596.658,
+            "decode_ms": 121.637,
+            "prefill_tok_s": 6864.9,
+            "decode_tok_s": 517.93,
+            "tok_s_per_100gbps": 75.106,
+            "tpv": 3.706,
+            "peak_vram_mib": 4179.76,
+            "peak_rss_mib": 5822.42
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 5623.948,
+            "std": 1356.262
+          },
+          "decode_tok_s": {
+            "mean": 600.2,
+            "std": 90.194
+          },
+          "ttft_ms": {
+            "mean": 356.824,
+            "std": 263.0
+          },
+          "tok_s_per_100gbps": {
+            "mean": 87.036,
+            "std": 13.079
+          },
+          "tpv": {
+            "mean": 4.103,
+            "std": 0.435
+          },
+          "peak_vram_mib": {
+            "mean": 3990.17,
+            "std": 207.685,
+            "max": 4179.76
+          },
+          "peak_rss_mib": {
+            "mean": 5822.42,
+            "std": 0.0,
+            "max": 5822.42
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 4385.887,
+                "std": 14.904
+              },
+              "decode_tok_s": {
+                "mean": 682.517,
+                "std": 3.012
+              },
+              "ttft_ms": {
+                "mean": 116.739,
+                "std": 0.398
+              },
+              "tok_s_per_100gbps": {
+                "mean": 98.973,
+                "std": 0.437
+              },
+              "tpv": {
+                "mean": 4.5,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 3800.58,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 6862.01,
+                "std": 2.761
+              },
+              "decode_tok_s": {
+                "mean": 517.883,
+                "std": 0.042
+              },
+              "ttft_ms": {
+                "mean": 596.91,
+                "std": 0.24
+              },
+              "tok_s_per_100gbps": {
+                "mean": 75.099,
+                "std": 0.006
+              },
+              "tpv": {
+                "mean": 3.706,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 4179.76,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 1.0,
+          "prompts_matched": 5,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": true,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 24.4598,
+          "mean_kld_vs_ref": 1.07029,
+          "reference_profile": "L",
+          "eval_tokens": 159,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      },
+      "S": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:27:39Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 689.6,
+          "host_to_device_bandwidth_gbps": 26.65,
+          "nvme_bandwidth_gbps": 6.08
+        },
+        "model": {
+          "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+          "family": "olmoe",
+          "profile": "S",
+          "effective_bpw": 2.5,
+          "format_version": 2,
+          "num_layers": 16,
+          "num_experts": 64,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 0,
+          "warm_2bit_slots_per_layer": 64
+        },
+        "warmup_ms": 3321.22,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 111.352,
+            "decode_ms": 71.342,
+            "prefill_tok_s": 4598.03,
+            "decode_tok_s": 883.06,
+            "tok_s_per_100gbps": 128.054,
+            "tpv": 10.5,
+            "peak_vram_mib": 3466.66,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 110.429,
+            "decode_ms": 71.497,
+            "prefill_tok_s": 4636.46,
+            "decode_tok_s": 881.16,
+            "tok_s_per_100gbps": 127.778,
+            "tpv": 10.5,
+            "peak_vram_mib": 3466.66,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 110.858,
+            "decode_ms": 72.418,
+            "prefill_tok_s": 4618.52,
+            "decode_tok_s": 869.95,
+            "tok_s_per_100gbps": 126.153,
+            "tpv": 10.5,
+            "peak_vram_mib": 3466.66,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 566.646,
+            "decode_ms": 115.958,
+            "prefill_tok_s": 7228.5,
+            "decode_tok_s": 543.3,
+            "tok_s_per_100gbps": 78.785,
+            "tpv": 3.316,
+            "peak_vram_mib": 3845.85,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 566.526,
+            "decode_ms": 115.475,
+            "prefill_tok_s": 7230.03,
+            "decode_tok_s": 545.57,
+            "tok_s_per_100gbps": 79.114,
+            "tpv": 3.316,
+            "peak_vram_mib": 3845.85,
+            "peak_rss_mib": 5822.42
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 566.651,
+            "decode_ms": 115.55,
+            "prefill_tok_s": 7228.44,
+            "decode_tok_s": 545.22,
+            "tok_s_per_100gbps": 79.063,
+            "tpv": 3.316,
+            "peak_vram_mib": 3845.85,
+            "peak_rss_mib": 5822.42
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 5923.33,
+            "std": 1430.331
+          },
+          "decode_tok_s": {
+            "mean": 711.377,
+            "std": 182.645
+          },
+          "ttft_ms": {
+            "mean": 338.744,
+            "std": 249.613
+          },
+          "tok_s_per_100gbps": {
+            "mean": 103.158,
+            "std": 26.486
+          },
+          "tpv": {
+            "mean": 6.908,
+            "std": 3.935
+          },
+          "peak_vram_mib": {
+            "mean": 3656.255,
+            "std": 207.691,
+            "max": 3845.85
+          },
+          "peak_rss_mib": {
+            "mean": 5822.42,
+            "std": 0.0,
+            "max": 5822.42
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 4617.67,
+                "std": 19.229
+              },
+              "decode_tok_s": {
+                "mean": 878.057,
+                "std": 7.085
+              },
+              "ttft_ms": {
+                "mean": 110.88,
+                "std": 0.462
+              },
+              "tok_s_per_100gbps": {
+                "mean": 127.328,
+                "std": 1.027
+              },
+              "tpv": {
+                "mean": 10.5,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 3466.66,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 7228.99,
+                "std": 0.901
+              },
+              "decode_tok_s": {
+                "mean": 544.697,
+                "std": 1.222
+              },
+              "ttft_ms": {
+                "mean": 566.608,
+                "std": 0.071
+              },
+              "tok_s_per_100gbps": {
+                "mean": 78.987,
+                "std": 0.177
+              },
+              "tpv": {
+                "mean": 3.316,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 3845.85,
+                "std": 0.0
+              },
+              "peak_rss_mib": {
+                "mean": 5822.42,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 0.8,
+          "prompts_matched": 4,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": true,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 37.3529,
+          "mean_kld_vs_ref": 1.463524,
+          "reference_profile": "L",
+          "eval_tokens": 159,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      }
+    }
+  },
+  "qwen4_v2_full_gpu": {
+    "schema_version": "1.0",
+    "git_sha": "4adb2f1f43aa",
+    "timestamp_utc": "2026-12-13T21:28:40Z",
+    "hardware": {
+      "chip": "NVIDIA GeForce RTX 3090",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "backend": "torch",
+      "is_unified_memory": false,
+      "host_ram_gib": 125.66,
+      "vram_gib": 23.56,
+      "memory_bandwidth_gbps": 783.4,
+      "host_to_device_bandwidth_gbps": 26.69,
+      "nvme_bandwidth_gbps": 5.87
+    },
+    "model": {
+      "model_id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+      "family": "qwen4_moe_text",
+      "profile": "M3",
+      "effective_bpw": 3.75,
+      "format_version": 2,
+      "num_layers": 40,
+      "num_experts": 256,
+      "top_k": 8,
+      "hot_4bit_slots_per_layer": 64,
+      "warm_2bit_slots_per_layer": 192
+    },
+    "warmup_ms": 4569.876,
+    "runs": [
+      {
+        "run_idx": 0,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 401.083,
+        "decode_ms": 1680.011,
+        "prefill_tok_s": 1276.54,
+        "decode_tok_s": 37.5,
+        "tok_s_per_100gbps": 4.787,
+        "tpv": 2.25,
+        "peak_vram_mib": 19778.47,
+        "peak_rss_mib": 25137.2
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 392.486,
+        "decode_ms": 941.816,
+        "prefill_tok_s": 1304.51,
+        "decode_tok_s": 66.89,
+        "tok_s_per_100gbps": 8.538,
+        "tpv": 2.25,
+        "peak_vram_mib": 19779.99,
+        "peak_rss_mib": 25137.2
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 392.669,
+        "decode_ms": 770.043,
+        "prefill_tok_s": 1303.9,
+        "decode_tok_s": 81.81,
+        "tok_s_per_100gbps": 10.443,
+        "tpv": 2.739,
+        "peak_vram_mib": 19779.99,
+        "peak_rss_mib": 25137.2
+      },
+      {
+        "run_idx": 0,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 1405.56,
+        "decode_ms": 3005.78,
+        "prefill_tok_s": 2914.14,
+        "decode_tok_s": 20.96,
+        "tok_s_per_100gbps": 2.676,
+        "tpv": 2.032,
+        "peak_vram_mib": 20402.12,
+        "peak_rss_mib": 25137.2
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 1405.941,
+        "decode_ms": 1217.338,
+        "prefill_tok_s": 2913.35,
+        "decode_tok_s": 51.75,
+        "tok_s_per_100gbps": 6.606,
+        "tpv": 2.032,
+        "peak_vram_mib": 20469.58,
+        "peak_rss_mib": 25137.2
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 1405.48,
+        "decode_ms": 1503.749,
+        "prefill_tok_s": 2914.31,
+        "decode_tok_s": 41.9,
+        "tok_s_per_100gbps": 5.348,
+        "tpv": 2.1,
+        "peak_vram_mib": 20469.58,
+        "peak_rss_mib": 25137.2
+      }
+    ],
+    "runs_summary": {
+      "num_runs": 3,
+      "total_samples": 6,
+      "ctx_lengths": [
+        512,
+        4096
+      ],
+      "prefill_tok_s": {
+        "mean": 2104.458,
+        "std": 886.793
+      },
+      "decode_tok_s": {
+        "mean": 50.135,
+        "std": 21.75
+      },
+      "ttft_ms": {
+        "mean": 900.537,
+        "std": 553.344
+      },
+      "tok_s_per_100gbps": {
+        "mean": 6.4,
+        "std": 2.776
+      },
+      "tpv": {
+        "mean": 2.234,
+        "std": 0.266
+      },
+      "peak_vram_mib": {
+        "mean": 20113.288,
+        "std": 366.494,
+        "max": 20469.58
+      },
+      "peak_rss_mib": {
+        "mean": 25137.2,
+        "std": 0.0,
+        "max": 25137.2
+      },
+      "by_ctx_length": {
+        "512": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 1294.983,
+            "std": 15.975
+          },
+          "decode_tok_s": {
+            "mean": 62.067,
+            "std": 22.545
+          },
+          "ttft_ms": {
+            "mean": 395.413,
+            "std": 4.912
+          },
+          "tok_s_per_100gbps": {
+            "mean": 7.923,
+            "std": 2.878
+          },
+          "tpv": {
+            "mean": 2.413,
+            "std": 0.282
+          },
+          "peak_vram_mib": {
+            "mean": 19779.483,
+            "std": 0.878
+          },
+          "peak_rss_mib": {
+            "mean": 25137.2,
+            "std": 0.0
+          }
+        },
+        "4096": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 2913.933,
+            "std": 0.512
+          },
+          "decode_tok_s": {
+            "mean": 38.203,
+            "std": 15.724
+          },
+          "ttft_ms": {
+            "mean": 1405.66,
+            "std": 0.246
+          },
+          "tok_s_per_100gbps": {
+            "mean": 4.877,
+            "std": 2.007
+          },
+          "tpv": {
+            "mean": 2.055,
+            "std": 0.039
+          },
+          "peak_vram_mib": {
+            "mean": 20447.093,
+            "std": 38.948
+          },
+          "peak_rss_mib": {
+            "mean": 25137.2,
+            "std": 0.0
+          }
+        }
+      }
+    },
+    "parity": {
+      "verified": true,
+      "deterministic": true,
+      "deterministic_exact_match_ratio": 0.2,
+      "prompts_matched": 1,
+      "prompts_total": 5,
+      "prompt_results": [
+        {
+          "prompt_id": "humaneval_lru",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "triton_rmsnorm",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "rust_dijkstra",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "ru_moe_explain",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "zeta_edit_copy",
+          "matched": true,
+          "tokens_compared": 32
+        }
+      ]
+    },
+    "quality": {
+      "wikitext2_ppl": 6.9796,
+      "mean_kld_vs_ref": 0.166124,
+      "reference_profile": "L",
+      "eval_tokens": 175,
+      "eval_source": "builtin_wikitext2_excerpt"
+    },
+    "profiles_evaluated": [
+      "M3",
+      "M"
+    ],
+    "profile_reports": {
+      "M3": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:28:40Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 783.4,
+          "host_to_device_bandwidth_gbps": 26.69,
+          "nvme_bandwidth_gbps": 5.87
+        },
+        "model": {
+          "model_id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+          "family": "qwen4_moe_text",
+          "profile": "M3",
+          "effective_bpw": 3.75,
+          "format_version": 2,
+          "num_layers": 40,
+          "num_experts": 256,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 64,
+          "warm_2bit_slots_per_layer": 192
+        },
+        "warmup_ms": 4569.876,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 401.083,
+            "decode_ms": 1680.011,
+            "prefill_tok_s": 1276.54,
+            "decode_tok_s": 37.5,
+            "tok_s_per_100gbps": 4.787,
+            "tpv": 2.25,
+            "peak_vram_mib": 19778.47,
+            "peak_rss_mib": 25137.2
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 392.486,
+            "decode_ms": 941.816,
+            "prefill_tok_s": 1304.51,
+            "decode_tok_s": 66.89,
+            "tok_s_per_100gbps": 8.538,
+            "tpv": 2.25,
+            "peak_vram_mib": 19779.99,
+            "peak_rss_mib": 25137.2
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 392.669,
+            "decode_ms": 770.043,
+            "prefill_tok_s": 1303.9,
+            "decode_tok_s": 81.81,
+            "tok_s_per_100gbps": 10.443,
+            "tpv": 2.739,
+            "peak_vram_mib": 19779.99,
+            "peak_rss_mib": 25137.2
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1405.56,
+            "decode_ms": 3005.78,
+            "prefill_tok_s": 2914.14,
+            "decode_tok_s": 20.96,
+            "tok_s_per_100gbps": 2.676,
+            "tpv": 2.032,
+            "peak_vram_mib": 20402.12,
+            "peak_rss_mib": 25137.2
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1405.941,
+            "decode_ms": 1217.338,
+            "prefill_tok_s": 2913.35,
+            "decode_tok_s": 51.75,
+            "tok_s_per_100gbps": 6.606,
+            "tpv": 2.032,
+            "peak_vram_mib": 20469.58,
+            "peak_rss_mib": 25137.2
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1405.48,
+            "decode_ms": 1503.749,
+            "prefill_tok_s": 2914.31,
+            "decode_tok_s": 41.9,
+            "tok_s_per_100gbps": 5.348,
+            "tpv": 2.1,
+            "peak_vram_mib": 20469.58,
+            "peak_rss_mib": 25137.2
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 2104.458,
+            "std": 886.793
+          },
+          "decode_tok_s": {
+            "mean": 50.135,
+            "std": 21.75
+          },
+          "ttft_ms": {
+            "mean": 900.537,
+            "std": 553.344
+          },
+          "tok_s_per_100gbps": {
+            "mean": 6.4,
+            "std": 2.776
+          },
+          "tpv": {
+            "mean": 2.234,
+            "std": 0.266
+          },
+          "peak_vram_mib": {
+            "mean": 20113.288,
+            "std": 366.494,
+            "max": 20469.58
+          },
+          "peak_rss_mib": {
+            "mean": 25137.2,
+            "std": 0.0,
+            "max": 25137.2
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 1294.983,
+                "std": 15.975
+              },
+              "decode_tok_s": {
+                "mean": 62.067,
+                "std": 22.545
+              },
+              "ttft_ms": {
+                "mean": 395.413,
+                "std": 4.912
+              },
+              "tok_s_per_100gbps": {
+                "mean": 7.923,
+                "std": 2.878
+              },
+              "tpv": {
+                "mean": 2.413,
+                "std": 0.282
+              },
+              "peak_vram_mib": {
+                "mean": 19779.483,
+                "std": 0.878
+              },
+              "peak_rss_mib": {
+                "mean": 25137.2,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 2913.933,
+                "std": 0.512
+              },
+              "decode_tok_s": {
+                "mean": 38.203,
+                "std": 15.724
+              },
+              "ttft_ms": {
+                "mean": 1405.66,
+                "std": 0.246
+              },
+              "tok_s_per_100gbps": {
+                "mean": 4.877,
+                "std": 2.007
+              },
+              "tpv": {
+                "mean": 2.055,
+                "std": 0.039
+              },
+              "peak_vram_mib": {
+                "mean": 20447.093,
+                "std": 38.948
+              },
+              "peak_rss_mib": {
+                "mean": 25137.2,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 0.2,
+          "prompts_matched": 1,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": true,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 6.9796,
+          "mean_kld_vs_ref": 0.166124,
+          "reference_profile": "L",
+          "eval_tokens": 175,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      },
+      "M": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:28:40Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 783.4,
+          "host_to_device_bandwidth_gbps": 26.69,
+          "nvme_bandwidth_gbps": 5.87
+        },
+        "model": {
+          "model_id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+          "family": "qwen4_moe_text",
+          "profile": "M",
+          "effective_bpw": 3.0,
+          "format_version": 2,
+          "num_layers": 40,
+          "num_experts": 256,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 64,
+          "warm_2bit_slots_per_layer": 192
+        },
+        "warmup_ms": 4149.182,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 386.263,
+            "decode_ms": 771.489,
+            "prefill_tok_s": 1325.52,
+            "decode_tok_s": 81.66,
+            "tok_s_per_100gbps": 10.424,
+            "tpv": 4.846,
+            "peak_vram_mib": 16955.86,
+            "peak_rss_mib": 25157.71
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 380.614,
+            "decode_ms": 788.573,
+            "prefill_tok_s": 1345.19,
+            "decode_tok_s": 79.89,
+            "tok_s_per_100gbps": 10.198,
+            "tpv": 2.739,
+            "peak_vram_mib": 16956.86,
+            "peak_rss_mib": 25157.71
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 380.418,
+            "decode_ms": 769.812,
+            "prefill_tok_s": 1345.89,
+            "decode_tok_s": 81.84,
+            "tok_s_per_100gbps": 10.447,
+            "tpv": 2.739,
+            "peak_vram_mib": 16956.86,
+            "peak_rss_mib": 25157.71
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1394.472,
+            "decode_ms": 845.081,
+            "prefill_tok_s": 2937.31,
+            "decode_tok_s": 74.55,
+            "tok_s_per_100gbps": 9.516,
+            "tpv": 10.5,
+            "peak_vram_mib": 17579.0,
+            "peak_rss_mib": 25157.71
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1394.335,
+            "decode_ms": 250.06,
+            "prefill_tok_s": 2937.6,
+            "decode_tok_s": 251.94,
+            "tok_s_per_100gbps": 32.16,
+            "tpv": 10.5,
+            "peak_vram_mib": 17603.58,
+            "peak_rss_mib": 25157.71
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 1394.114,
+            "decode_ms": 250.225,
+            "prefill_tok_s": 2938.07,
+            "decode_tok_s": 251.77,
+            "tok_s_per_100gbps": 32.138,
+            "tpv": 10.5,
+            "peak_vram_mib": 17603.58,
+            "peak_rss_mib": 25157.71
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 2138.263,
+            "std": 875.726
+          },
+          "decode_tok_s": {
+            "mean": 136.942,
+            "std": 89.051
+          },
+          "ttft_ms": {
+            "mean": 888.369,
+            "std": 554.231
+          },
+          "tok_s_per_100gbps": {
+            "mean": 17.48,
+            "std": 11.367
+          },
+          "tpv": {
+            "mean": 6.971,
+            "std": 3.942
+          },
+          "peak_vram_mib": {
+            "mean": 17275.957,
+            "std": 350.033,
+            "max": 17603.58
+          },
+          "peak_rss_mib": {
+            "mean": 25157.71,
+            "std": 0.0,
+            "max": 25157.71
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 1338.867,
+                "std": 11.564
+              },
+              "decode_tok_s": {
+                "mean": 81.13,
+                "std": 1.078
+              },
+              "ttft_ms": {
+                "mean": 382.432,
+                "std": 3.319
+              },
+              "tok_s_per_100gbps": {
+                "mean": 10.356,
+                "std": 0.138
+              },
+              "tpv": {
+                "mean": 3.441,
+                "std": 1.216
+              },
+              "peak_vram_mib": {
+                "mean": 16956.527,
+                "std": 0.577
+              },
+              "peak_rss_mib": {
+                "mean": 25157.71,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 2937.66,
+                "std": 0.384
+              },
+              "decode_tok_s": {
+                "mean": 192.753,
+                "std": 102.367
+              },
+              "ttft_ms": {
+                "mean": 1394.307,
+                "std": 0.181
+              },
+              "tok_s_per_100gbps": {
+                "mean": 24.605,
+                "std": 13.067
+              },
+              "tpv": {
+                "mean": 10.5,
+                "std": 0.0
+              },
+              "peak_vram_mib": {
+                "mean": 17595.387,
+                "std": 14.191
+              },
+              "peak_rss_mib": {
+                "mean": 25157.71,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 0.6,
+          "prompts_matched": 3,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": false,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 12.0409,
+          "mean_kld_vs_ref": 1.094882,
+          "reference_profile": "L",
+          "eval_tokens": 175,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      }
+    }
+  },
+  "qwen4_v2_ram_offload_12gb": {
+    "schema_version": "1.0",
+    "git_sha": "4adb2f1f43aa",
+    "timestamp_utc": "2026-12-13T21:30:18Z",
+    "hardware": {
+      "chip": "NVIDIA GeForce RTX 3090",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "backend": "torch",
+      "is_unified_memory": false,
+      "host_ram_gib": 125.66,
+      "vram_gib": 23.56,
+      "memory_bandwidth_gbps": 778.9,
+      "host_to_device_bandwidth_gbps": 26.68,
+      "nvme_bandwidth_gbps": 6.17
+    },
+    "model": {
+      "model_id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+      "family": "qwen4_moe_text",
+      "profile": "M3",
+      "effective_bpw": 3.84,
+      "format_version": 2,
+      "num_layers": 40,
+      "num_experts": 256,
+      "top_k": 8,
+      "hot_4bit_slots_per_layer": 86,
+      "warm_2bit_slots_per_layer": 170
+    },
+    "warmup_ms": 5865.775,
+    "runs": [
+      {
+        "run_idx": 0,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 1103.198,
+        "decode_ms": 2007.463,
+        "prefill_tok_s": 464.11,
+        "decode_tok_s": 31.38,
+        "tok_s_per_100gbps": 4.029,
+        "tpv": 2.25,
+        "peak_vram_mib": 12613.05,
+        "peak_rss_mib": 36479.54
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 1106.108,
+        "decode_ms": 1794.893,
+        "prefill_tok_s": 462.88,
+        "decode_tok_s": 35.1,
+        "tok_s_per_100gbps": 4.506,
+        "tpv": 2.25,
+        "peak_vram_mib": 12613.56,
+        "peak_rss_mib": 36479.54
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 512,
+        "prompt_tokens": 512,
+        "output_tokens": 64,
+        "ttft_ms": 1104.75,
+        "decode_ms": 1985.171,
+        "prefill_tok_s": 463.45,
+        "decode_tok_s": 31.74,
+        "tok_s_per_100gbps": 4.075,
+        "tpv": 1.853,
+        "peak_vram_mib": 12613.56,
+        "peak_rss_mib": 36479.54
+      },
+      {
+        "run_idx": 0,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 8293.799,
+        "decode_ms": 4151.105,
+        "prefill_tok_s": 493.86,
+        "decode_tok_s": 15.18,
+        "tok_s_per_100gbps": 1.949,
+        "tpv": 2.423,
+        "peak_vram_mib": 12859.76,
+        "peak_rss_mib": 36479.54
+      },
+      {
+        "run_idx": 1,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 8298.161,
+        "decode_ms": 2479.739,
+        "prefill_tok_s": 493.6,
+        "decode_tok_s": 25.41,
+        "tok_s_per_100gbps": 3.262,
+        "tpv": 1.537,
+        "peak_vram_mib": 12919.09,
+        "peak_rss_mib": 36479.54
+      },
+      {
+        "run_idx": 2,
+        "ctx_length": 4096,
+        "prompt_tokens": 4096,
+        "output_tokens": 64,
+        "ttft_ms": 8290.911,
+        "decode_ms": 1044.076,
+        "prefill_tok_s": 494.03,
+        "decode_tok_s": 60.34,
+        "tok_s_per_100gbps": 7.747,
+        "tpv": 7.875,
+        "peak_vram_mib": 12919.09,
+        "peak_rss_mib": 36479.54
+      }
+    ],
+    "runs_summary": {
+      "num_runs": 3,
+      "total_samples": 6,
+      "ctx_lengths": [
+        512,
+        4096
+      ],
+      "prefill_tok_s": {
+        "mean": 478.655,
+        "std": 16.629
+      },
+      "decode_tok_s": {
+        "mean": 33.192,
+        "std": 15.04
+      },
+      "ttft_ms": {
+        "mean": 4699.488,
+        "std": 3937.91
+      },
+      "tok_s_per_100gbps": {
+        "mean": 4.261,
+        "std": 1.931
+      },
+      "tpv": {
+        "mean": 3.031,
+        "std": 2.395
+      },
+      "peak_vram_mib": {
+        "mean": 12756.352,
+        "std": 158.098,
+        "max": 12919.09
+      },
+      "peak_rss_mib": {
+        "mean": 36479.54,
+        "std": 0.0,
+        "max": 36479.54
+      },
+      "by_ctx_length": {
+        "512": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 463.48,
+            "std": 0.616
+          },
+          "decode_tok_s": {
+            "mean": 32.74,
+            "std": 2.052
+          },
+          "ttft_ms": {
+            "mean": 1104.685,
+            "std": 1.456
+          },
+          "tok_s_per_100gbps": {
+            "mean": 4.203,
+            "std": 0.263
+          },
+          "tpv": {
+            "mean": 2.118,
+            "std": 0.229
+          },
+          "peak_vram_mib": {
+            "mean": 12613.39,
+            "std": 0.294
+          },
+          "peak_rss_mib": {
+            "mean": 36479.54,
+            "std": 0.0
+          }
+        },
+        "4096": {
+          "num_runs": 3,
+          "prefill_tok_s": {
+            "mean": 493.83,
+            "std": 0.217
+          },
+          "decode_tok_s": {
+            "mean": 33.643,
+            "std": 23.679
+          },
+          "ttft_ms": {
+            "mean": 8294.29,
+            "std": 3.65
+          },
+          "tok_s_per_100gbps": {
+            "mean": 4.319,
+            "std": 3.04
+          },
+          "tpv": {
+            "mean": 3.945,
+            "std": 3.432
+          },
+          "peak_vram_mib": {
+            "mean": 12899.313,
+            "std": 34.254
+          },
+          "peak_rss_mib": {
+            "mean": 36479.54,
+            "std": 0.0
+          }
+        }
+      }
+    },
+    "parity": {
+      "verified": true,
+      "deterministic": true,
+      "deterministic_exact_match_ratio": 0.6,
+      "prompts_matched": 3,
+      "prompts_total": 5,
+      "prompt_results": [
+        {
+          "prompt_id": "humaneval_lru",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "triton_rmsnorm",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "rust_dijkstra",
+          "matched": true,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "ru_moe_explain",
+          "matched": false,
+          "tokens_compared": 32
+        },
+        {
+          "prompt_id": "zeta_edit_copy",
+          "matched": true,
+          "tokens_compared": 32
+        }
+      ]
+    },
+    "quality": {
+      "wikitext2_ppl": 6.9313,
+      "mean_kld_vs_ref": 0.190043,
+      "reference_profile": "L",
+      "eval_tokens": 175,
+      "eval_source": "builtin_wikitext2_excerpt"
+    },
+    "profiles_evaluated": [
+      "M3"
+    ],
+    "profile_reports": {
+      "M3": {
+        "git_sha": "4adb2f1f43aa",
+        "timestamp_utc": "2026-12-13T21:30:18Z",
+        "hardware": {
+          "chip": "NVIDIA GeForce RTX 3090",
+          "device_name": "NVIDIA GeForce RTX 3090",
+          "backend": "torch",
+          "is_unified_memory": false,
+          "host_ram_gib": 125.66,
+          "vram_gib": 23.56,
+          "memory_bandwidth_gbps": 778.9,
+          "host_to_device_bandwidth_gbps": 26.68,
+          "nvme_bandwidth_gbps": 6.17
+        },
+        "model": {
+          "model_id": "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+          "family": "qwen4_moe_text",
+          "profile": "M3",
+          "effective_bpw": 3.84,
+          "format_version": 2,
+          "num_layers": 40,
+          "num_experts": 256,
+          "top_k": 8,
+          "hot_4bit_slots_per_layer": 86,
+          "warm_2bit_slots_per_layer": 170
+        },
+        "warmup_ms": 5865.775,
+        "runs": [
+          {
+            "run_idx": 0,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 1103.198,
+            "decode_ms": 2007.463,
+            "prefill_tok_s": 464.11,
+            "decode_tok_s": 31.38,
+            "tok_s_per_100gbps": 4.029,
+            "tpv": 2.25,
+            "peak_vram_mib": 12613.05,
+            "peak_rss_mib": 36479.54
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 1106.108,
+            "decode_ms": 1794.893,
+            "prefill_tok_s": 462.88,
+            "decode_tok_s": 35.1,
+            "tok_s_per_100gbps": 4.506,
+            "tpv": 2.25,
+            "peak_vram_mib": 12613.56,
+            "peak_rss_mib": 36479.54
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 512,
+            "prompt_tokens": 512,
+            "output_tokens": 64,
+            "ttft_ms": 1104.75,
+            "decode_ms": 1985.171,
+            "prefill_tok_s": 463.45,
+            "decode_tok_s": 31.74,
+            "tok_s_per_100gbps": 4.075,
+            "tpv": 1.853,
+            "peak_vram_mib": 12613.56,
+            "peak_rss_mib": 36479.54
+          },
+          {
+            "run_idx": 0,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 8293.799,
+            "decode_ms": 4151.105,
+            "prefill_tok_s": 493.86,
+            "decode_tok_s": 15.18,
+            "tok_s_per_100gbps": 1.949,
+            "tpv": 2.423,
+            "peak_vram_mib": 12859.76,
+            "peak_rss_mib": 36479.54
+          },
+          {
+            "run_idx": 1,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 8298.161,
+            "decode_ms": 2479.739,
+            "prefill_tok_s": 493.6,
+            "decode_tok_s": 25.41,
+            "tok_s_per_100gbps": 3.262,
+            "tpv": 1.537,
+            "peak_vram_mib": 12919.09,
+            "peak_rss_mib": 36479.54
+          },
+          {
+            "run_idx": 2,
+            "ctx_length": 4096,
+            "prompt_tokens": 4096,
+            "output_tokens": 64,
+            "ttft_ms": 8290.911,
+            "decode_ms": 1044.076,
+            "prefill_tok_s": 494.03,
+            "decode_tok_s": 60.34,
+            "tok_s_per_100gbps": 7.747,
+            "tpv": 7.875,
+            "peak_vram_mib": 12919.09,
+            "peak_rss_mib": 36479.54
+          }
+        ],
+        "runs_summary": {
+          "num_runs": 3,
+          "total_samples": 6,
+          "ctx_lengths": [
+            512,
+            4096
+          ],
+          "prefill_tok_s": {
+            "mean": 478.655,
+            "std": 16.629
+          },
+          "decode_tok_s": {
+            "mean": 33.192,
+            "std": 15.04
+          },
+          "ttft_ms": {
+            "mean": 4699.488,
+            "std": 3937.91
+          },
+          "tok_s_per_100gbps": {
+            "mean": 4.261,
+            "std": 1.931
+          },
+          "tpv": {
+            "mean": 3.031,
+            "std": 2.395
+          },
+          "peak_vram_mib": {
+            "mean": 12756.352,
+            "std": 158.098,
+            "max": 12919.09
+          },
+          "peak_rss_mib": {
+            "mean": 36479.54,
+            "std": 0.0,
+            "max": 36479.54
+          },
+          "by_ctx_length": {
+            "512": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 463.48,
+                "std": 0.616
+              },
+              "decode_tok_s": {
+                "mean": 32.74,
+                "std": 2.052
+              },
+              "ttft_ms": {
+                "mean": 1104.685,
+                "std": 1.456
+              },
+              "tok_s_per_100gbps": {
+                "mean": 4.203,
+                "std": 0.263
+              },
+              "tpv": {
+                "mean": 2.118,
+                "std": 0.229
+              },
+              "peak_vram_mib": {
+                "mean": 12613.39,
+                "std": 0.294
+              },
+              "peak_rss_mib": {
+                "mean": 36479.54,
+                "std": 0.0
+              }
+            },
+            "4096": {
+              "num_runs": 3,
+              "prefill_tok_s": {
+                "mean": 493.83,
+                "std": 0.217
+              },
+              "decode_tok_s": {
+                "mean": 33.643,
+                "std": 23.679
+              },
+              "ttft_ms": {
+                "mean": 8294.29,
+                "std": 3.65
+              },
+              "tok_s_per_100gbps": {
+                "mean": 4.319,
+                "std": 3.04
+              },
+              "tpv": {
+                "mean": 3.945,
+                "std": 3.432
+              },
+              "peak_vram_mib": {
+                "mean": 12899.313,
+                "std": 34.254
+              },
+              "peak_rss_mib": {
+                "mean": 36479.54,
+                "std": 0.0
+              }
+            }
+          }
+        },
+        "parity": {
+          "verified": true,
+          "deterministic": true,
+          "deterministic_exact_match_ratio": 0.6,
+          "prompts_matched": 3,
+          "prompts_total": 5,
+          "prompt_results": [
+            {
+              "prompt_id": "humaneval_lru",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "triton_rmsnorm",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "rust_dijkstra",
+              "matched": true,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "ru_moe_explain",
+              "matched": false,
+              "tokens_compared": 32
+            },
+            {
+              "prompt_id": "zeta_edit_copy",
+              "matched": true,
+              "tokens_compared": 32
+            }
+          ]
+        },
+        "quality": {
+          "wikitext2_ppl": 6.9313,
+          "mean_kld_vs_ref": 0.190043,
+          "reference_profile": "L",
+          "eval_tokens": 175,
+          "eval_source": "builtin_wikitext2_excerpt"
+        }
+      }
+    }
+  },
+  "llama_cpp": {
+    "olmoe": {
+      "binary": "/workspace/llama_cpp/build/bin/llama-bench",
+      "gguf": "/workspace/gguf/OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf",
+      "supports_moe_cache_mib": false,
+      "configs": {
+        "full_gpu_ngl99": {
+          "returncode": 0,
+          "rows": [
+            {
+              "model_type": "olmoe A1.7B Q4_K - Medium",
+              "model_size_gib": 3.922,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 0,
+              "n_prompt": 512,
+              "n_gen": 0,
+              "avg_ts": 17941.12,
+              "stddev_ts": 1068.987,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            },
+            {
+              "model_type": "olmoe A1.7B Q4_K - Medium",
+              "model_size_gib": 3.922,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 0,
+              "n_prompt": 0,
+              "n_gen": 128,
+              "avg_ts": 584.52,
+              "stddev_ts": 0.798,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            }
+          ],
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+        },
+        "ram_offload_ncmoe_8": {
+          "returncode": 0,
+          "rows": [
+            {
+              "model_type": "olmoe A1.7B Q4_K - Medium",
+              "model_size_gib": 3.922,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 8,
+              "n_prompt": 512,
+              "n_gen": 0,
+              "avg_ts": 3901.74,
+              "stddev_ts": 104.358,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            },
+            {
+              "model_type": "olmoe A1.7B Q4_K - Medium",
+              "model_size_gib": 3.922,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 8,
+              "n_prompt": 0,
+              "n_gen": 128,
+              "avg_ts": 192.64,
+              "stddev_ts": 0.652,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            }
+          ],
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+        }
+      }
+    },
+    "qwen4": {
+      "binary": "/workspace/llama_cpp/build/bin/llama-bench",
+      "gguf": "/workspace/gguf/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "supports_moe_cache_mib": false,
+      "configs": {
+        "full_gpu_ngl99": {
+          "returncode": 0,
+          "rows": [
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 0,
+              "n_prompt": 512,
+              "n_gen": 0,
+              "avg_ts": 3137.91,
+              "stddev_ts": 67.835,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            },
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 0,
+              "n_prompt": 0,
+              "n_gen": 128,
+              "avg_ts": 129.63,
+              "stddev_ts": 0.086,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            }
+          ],
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+        },
+        "ram_offload_ncmoe_16": {
+          "returncode": 0,
+          "rows": [
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 16,
+              "n_prompt": 512,
+              "n_gen": 0,
+              "avg_ts": 1243.25,
+              "stddev_ts": 24.503,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            },
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 16,
+              "n_prompt": 0,
+              "n_gen": 128,
+              "avg_ts": 86.85,
+              "stddev_ts": 0.453,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            }
+          ],
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+        },
+        "ram_offload_ncmoe_24": {
+          "returncode": 0,
+          "rows": [
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 24,
+              "n_prompt": 512,
+              "n_gen": 0,
+              "avg_ts": 1041.47,
+              "stddev_ts": 25.767,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            },
+            {
+              "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+              "model_size_gib": 32.758,
+              "n_gpu_layers": 99,
+              "n_cpu_moe": 24,
+              "n_prompt": 0,
+              "n_gen": 128,
+              "avg_ts": 71.68,
+              "stddev_ts": 0.605,
+              "build_commit": "adcc42b",
+              "backends": "CUDA"
+            }
+          ],
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24123 MiB):\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB\n"
+        }
+      }
+    }
+  }
+}
