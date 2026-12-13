@@ -300,3 +300,80 @@ def test_expert_tree_builder_optimal_for_buckets_rescues_uncertain_root() -> Non
     assert not plan.is_linear
     assert 20 in plan.tokens
 
+
+def test_gdn_wy_tree_scan_matches_explicit_ring_snapshots_on_branching_tree() -> None:
+    """TreeWY (arXiv:2608.20961) rank-1 WY tree scan & O(path_len) commit match full state snapshots (< 1e-5)."""
+    from zeromoe.kernels.cuda_gdn_scan import triton_gdn_wy_commit, triton_gdn_wy_tree_scan
+
+    rng = np.random.default_rng(202612)
+    t_len, num_h, dk, dv = 7, 4, 16, 16
+    parent_np = np.array([-1, 0, 1, 2, 0, 4, 1], dtype=np.int32)
+    q_np = (rng.standard_normal((t_len, num_h, dk)) * 0.25).astype(np.float32)
+    k_raw = rng.standard_normal((t_len, num_h, dk)).astype(np.float32)
+    k_np = k_raw / np.linalg.norm(k_raw, axis=-1, keepdims=True)
+    v_np = (rng.standard_normal((t_len, num_h, dv)) * 0.4).astype(np.float32)
+    a_np = rng.uniform(0.75, 0.99, size=(t_len, num_h)).astype(np.float32)
+    b_np = rng.uniform(0.10, 0.85, size=(t_len, num_h)).astype(np.float32)
+    s0_np = (rng.standard_normal((num_h, dv, dk)) * 0.3).astype(np.float32)
+
+    # Explicit full-matrix `[T, H, DV, DK]` ground-truth tree states
+    ref_states: list[np.ndarray] = []
+    ref_y = np.zeros((t_len, num_h, dv), dtype=np.float32)
+    for t in range(t_len):
+        p = int(parent_np[t])
+        st_prev = s0_np if p < 0 else ref_states[p]
+        dec = a_np[t, :, None, None] * st_prev
+        pred = np.einsum("hvk,hk->hv", dec, k_np[t])
+        u_t = b_np[t, :, None] * (v_np[t] - pred)
+        st_cur = dec + u_t[:, :, None] * k_np[t, :, None, :]
+        ref_y[t] = np.einsum("hvk,hk->hv", st_cur, q_np[t])
+        ref_states.append(st_cur)
+
+    if HAS_TORCH:
+        devs = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devs:
+            gdn_m = _make_gdn("torch")
+            gdn_m.device = dev
+            gdn_m.enable_static_spec_ring(12)
+            assert gdn_m._cg_ring_state is None
+            assert gdn_m._cg_wy_u is not None and tuple(gdn_m._cg_wy_u.shape) == (12, 4, 8)
+
+            q_t = torch.tensor(q_np, device=dev)
+            k_t = torch.tensor(k_np, device=dev)
+            v_t = torch.tensor(v_np, device=dev)
+            a_t = torch.tensor(a_np, device=dev)
+            b_t = torch.tensor(b_np, device=dev)
+            s0_t = torch.tensor(s0_np, device=dev)
+            par_t = torch.tensor(parent_np, device=dev, dtype=torch.int32)
+
+            y_wy, u_wy = triton_gdn_wy_tree_scan(q_t, k_t, v_t, a_t, b_t, s0_t, tree_parent_idx=par_t)
+            # Base state s0_t MUST remain completely untouched (0.0 diff) during speculative tree scan!
+            assert float(np.max(np.abs(s0_t.detach().cpu().numpy() - s0_np))) == 0.0
+            assert float(np.max(np.abs(y_wy.detach().cpu().numpy() - ref_y))) < 1e-5
+
+            for win_path in ([0, 1, 2, 3], [0, 4, 5], [0, 1, 6], [0]):
+                st_work = s0_t.clone()
+                path_t = torch.tensor(win_path, device=dev, dtype=torch.int32)
+                triton_gdn_wy_commit(st_work, u_wy, k_t, a_t, path_t, len(win_path))
+                diff_s = float(np.max(np.abs(st_work.detach().cpu().numpy() - ref_states[win_path[-1]])))
+                assert diff_s < 1e-5
+
+    if HAS_MLX:
+        import mlx.core as mx
+
+        from zeromoe.kernels.apple_metal_moe import metal_gdn_wy_commit, metal_gdn_wy_tree_scan
+
+        q_m, k_m, v_m = mx.array(q_np), mx.array(k_np), mx.array(v_np)
+        a_m, b_m, s0_m = mx.array(a_np), mx.array(b_np), mx.array(s0_np)
+        par_m = mx.array(parent_np)
+        y_m, u_m = metal_gdn_wy_tree_scan(q_m, k_m, v_m, a_m, b_m, s0_m, tree_parent_idx=par_m)
+        mx.eval(y_m, u_m)
+        assert float(np.max(np.abs(np.asarray(y_m, dtype=np.float32) - ref_y))) < 1e-5
+
+        for win_path in ([0, 1, 2, 3], [0, 4, 5], [0, 1, 6], [0]):
+            st_m = metal_gdn_wy_commit(s0_m, u_m, k_m, a_m, mx.array(win_path, dtype=mx.int32), len(win_path))
+            mx.eval(st_m)
+            diff_m = float(np.max(np.abs(np.asarray(st_m, dtype=np.float32) - ref_states[win_path[-1]])))
+            assert diff_m < 1e-5
+
+

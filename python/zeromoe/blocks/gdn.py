@@ -20,9 +20,12 @@ from zeromoe.kernels import (
     metal_gdn_recurrent_scan,
     triton_gdn_recurrent_scan,
 )
+from zeromoe.kernels.cuda_gdn_scan import triton_gdn_wy_commit, triton_gdn_wy_tree_scan
 
 if HAS_MLX:
     import mlx.core as mx
+
+    from zeromoe.kernels.apple_metal_moe import metal_gdn_wy_commit, metal_gdn_wy_tree_scan
 
 _COMPILED_GDN_PRE_CACHE: dict[tuple[int, ...], Any] = {}
 _COMPILED_GDN_POST_CACHE: dict[tuple[int, str, bool, float], Any] = {}
@@ -116,23 +119,28 @@ class GatedDeltaNetMixer(SequenceMixer):
 
         self._spec_active = False
         self._ring_states: list[tuple[Any, Any, int]] = []
+        self._wy_pending: tuple[Any, Any, Any, list[Any], int] | None = None
         self._cg_ring_cap: int = 0
         self._cg_ring_state: Any = None
+        self._cg_wy_u: Any = None
+        self._cg_wy_k: Any = None
+        self._cg_wy_alpha: Any = None
         self._cg_ring_conv: Any = None
         self._cg_spec_base_pos: int = 0
         self._tree_meta: dict[str, Any] | None = None
         self.reset_state()
 
     def enable_static_spec_ring(self, max_m: int = 12) -> None:
-        """Pre-allocate static GPU ring buffers for zero-sync speculative `CUDAGraph` replay (`M <= max_m`)."""
+        """Pre-allocate compact `TreeWY` static GPU buffers (`0` `[M+1, H, DV, DK]` ring state!)."""
         if self.backend != "torch" or max_m <= 0:
             return
         cap = int(max_m)
-        if self._cg_ring_cap == cap and self._cg_ring_state is not None:
+        if self._cg_ring_cap == cap and self._cg_wy_u is not None:
             return
-        self._cg_ring_state = torch.zeros(
-            (cap + 1, self.num_heads, self.dv, self.dk), device=self.device, dtype=torch.float32
-        )
+        self._cg_ring_state = None
+        self._cg_wy_u = torch.zeros((cap, self.num_heads, self.dv), device=self.device, dtype=torch.float32)
+        self._cg_wy_k = torch.zeros((cap, self.num_heads, self.dk), device=self.device, dtype=torch.float32)
+        self._cg_wy_alpha = torch.zeros((cap, self.num_heads), device=self.device, dtype=torch.float32)
         self._cg_ring_conv = torch.zeros(
             (cap + 1, self.conv_kernel - 1, self.qkv_dim), device=self.device, dtype=self._torch_dtype
         )
@@ -141,6 +149,7 @@ class GatedDeltaNetMixer(SequenceMixer):
     def reset_state(self) -> None:
         self._pos = 0
         self._ring_states.clear()
+        self._wy_pending = None
         self._spec_active = False
         if self.backend == "mlx":
             self._state = mx.zeros((self.num_heads, self.dv, self.dk), dtype=mx.float32)
@@ -166,10 +175,10 @@ class GatedDeltaNetMixer(SequenceMixer):
 
     def begin_speculative(self, save_base_state: bool = True) -> None:
         self._spec_active = True
-        if self.backend == "torch" and self._cg_ring_cap > 0 and self._cg_ring_state is not None:
+        self._wy_pending = None
+        if self.backend == "torch" and self._cg_ring_cap > 0 and self._cg_wy_u is not None:
             self._cg_spec_base_pos = self._pos
             if save_base_state:
-                self._cg_ring_state[0].copy_(self._state)
                 self._cg_ring_conv[0].copy_(self._conv_buf)
             self._ring_states.clear()
             return
@@ -183,50 +192,70 @@ class GatedDeltaNetMixer(SequenceMixer):
             return
         if n_accepted < 0 or n_accepted > total_verified:
             raise ValueError(f"Invalid n_accepted={n_accepted} vs total_verified={total_verified}")
-        if (
-            self.backend == "torch"
-            and self._cg_ring_cap > 0
-            and self._cg_ring_state is not None
-            and total_verified <= self._cg_ring_cap
-            and not self._ring_states
-        ):
-            self._state.copy_(self._cg_ring_state[n_accepted])
-            self._conv_buf.copy_(self._cg_ring_conv[n_accepted])
-            self._pos = self._cg_spec_base_pos + n_accepted
-            self._spec_active = False
-            return
-        if n_accepted < len(self._ring_states):
-            st, cb, pos = self._ring_states[n_accepted]
-            if self.backend == "mlx":
-                self._state, self._conv_buf, self._pos = st, cb, pos
-            else:
-                self._state.copy_(st)
-                self._conv_buf.copy_(cb)
-                self._pos = pos
-        self._ring_states.clear()
-        self._spec_active = False
+        path = list(range(int(n_accepted)))
+        self.commit_speculative_tree(path, total_verified)
 
     def commit_speculative_tree(self, accepted_path: list[int], total_verified: int) -> None:
-        """O(1) lossless state commit along an arbitrary winning speculative tree path `[0, c_1, ..., win_node]`."""
+        """O(accepted_len) state-free `TreeWY` commit along winning speculative path `[0, c_1, ..., win_node]`."""
         if not self._spec_active:
             return
-        if not accepted_path:
-            self.commit_speculative(0, total_verified)
-            return
-        win_node = int(accepted_path[-1])
         n_acc = len(accepted_path)
         if (
             self.backend == "torch"
             and self._cg_ring_cap > 0
-            and self._cg_ring_state is not None
+            and self._cg_wy_u is not None
             and total_verified <= self._cg_ring_cap
             and not self._ring_states
+            and self._wy_pending is None
         ):
-            self._state.copy_(self._cg_ring_state[win_node + 1])
-            self._conv_buf.copy_(self._cg_ring_conv[win_node + 1])
+            if n_acc > 0:
+                win_node = int(accepted_path[-1])
+                path_dev = torch.tensor(accepted_path, device=self.device, dtype=torch.int32)
+                triton_gdn_wy_commit(self._state, self._cg_wy_u, self._cg_wy_k, self._cg_wy_alpha, path_dev, n_acc)
+                self._conv_buf.copy_(self._cg_ring_conv[win_node + 1])
+            else:
+                self._conv_buf.copy_(self._cg_ring_conv[0])
             self._pos = self._cg_spec_base_pos + n_acc
             self._spec_active = False
             return
+
+        if self._wy_pending is not None:
+            wy_u, wy_k, wy_a, post_cbs, base_pos = self._wy_pending
+            self._wy_pending = None
+            if n_acc > 0:
+                win_node = int(accepted_path[-1])
+                if self.backend == "mlx":
+                    self._state = metal_gdn_wy_commit(
+                        self._state, wy_u, wy_k, wy_a, mx.array(accepted_path, dtype=mx.int32), n_acc
+                    )
+                    self._conv_buf = post_cbs[win_node + 1]
+                else:
+                    path_dev = torch.tensor(accepted_path, device=self._state.device, dtype=torch.int32)
+                    triton_gdn_wy_commit(self._state, wy_u, wy_k, wy_a, path_dev, n_acc)
+                    self._conv_buf.copy_(post_cbs[win_node + 1])
+            else:
+                if self.backend == "mlx":
+                    self._conv_buf = post_cbs[0]
+                else:
+                    self._conv_buf.copy_(post_cbs[0])
+            self._pos = base_pos + n_acc
+            self._ring_states.clear()
+            self._spec_active = False
+            return
+
+        if not accepted_path:
+            if self._ring_states:
+                st0, cb0, pos0 = self._ring_states[0]
+                if self.backend == "mlx":
+                    self._state, self._conv_buf, self._pos = st0, cb0, pos0
+                else:
+                    self._state.copy_(st0)
+                    self._conv_buf.copy_(cb0)
+                    self._pos = pos0
+            self._ring_states.clear()
+            self._spec_active = False
+            return
+        win_node = int(accepted_path[-1])
         slot = win_node + 1
         if 0 <= slot < len(self._ring_states):
             st, cb, _ = self._ring_states[slot]
@@ -374,27 +403,46 @@ class GatedDeltaNetMixer(SequenceMixer):
                 q_norm = mx.repeat(q_norm, self.kv_rep, axis=1)
                 k_norm = mx.repeat(k_norm, self.kv_rep, axis=1)
             sp = mx.logaddexp(mx.zeros_like(a_raw), a_raw + self.dt_bias[None, :])
-            alphas = mx.exp(self.neg_exp_a[None, :] * sp)[:, :, None, None]
-            betas = mx.sigmoid(b_raw)[:, :, None, None]
+            alphas_2d = mx.exp(self.neg_exp_a[None, :] * sp)
+            betas_2d = mx.sigmoid(b_raw)
 
-            node_states: list[Any] = []
-            outs = []
-            base_pos = self._pos
-            for t in range(t_len):
-                p = parent_list[t]
-                st_prev = self._state if p < 0 else node_states[p]
-                decayed = alphas[t] * st_prev
-                kt = k_norm[t]
-                qt = q_norm[t]
-                vt = v_all[t]
-                pred_v = mx.matmul(decayed, kt[..., None]).squeeze(-1)
-                delta_v = vt - pred_v
-                st_cur = decayed + betas[t] * delta_v[..., None] * kt[:, None, :]
-                ot = mx.matmul(st_cur, qt[..., None]).squeeze(-1)
-                node_states.append(st_cur)
-                outs.append(ot)
-                self._ring_states.append((st_cur, post_cbs[t], base_pos + t + 1))
-            y = mx.stack(outs, axis=0).astype(x.dtype)
+            if self.dk <= 256 and t_len <= 16:
+                y_f32, u_wy = metal_gdn_wy_tree_scan(
+                    q_norm,
+                    k_norm,
+                    v_all,
+                    alphas_2d,
+                    betas_2d,
+                    self._state,
+                    tree_parent_idx=mx.array(parent_list, dtype=mx.int32),
+                )
+                self._wy_pending = (u_wy, k_norm, alphas_2d, [self._conv_buf, *post_cbs], self._pos)
+                self._pos += t_len
+                if self._compiled_post_mlx is not None:
+                    y_gated = self._compiled_post_mlx(y_f32, z_gate, self.out_norm.weight)
+                    return self.out_proj_lin(y_gated)
+                y = y_f32.astype(x.dtype)
+            else:
+                alphas = alphas_2d[:, :, None, None]
+                betas = betas_2d[:, :, None, None]
+                node_states: list[Any] = []
+                outs = []
+                base_pos = self._pos
+                for t in range(t_len):
+                    p = parent_list[t]
+                    st_prev = self._state if p < 0 else node_states[p]
+                    decayed = alphas[t] * st_prev
+                    kt = k_norm[t]
+                    qt = q_norm[t]
+                    vt = v_all[t]
+                    pred_v = mx.matmul(decayed, kt[..., None]).squeeze(-1)
+                    delta_v = vt - pred_v
+                    st_cur = decayed + betas[t] * delta_v[..., None] * kt[:, None, :]
+                    ot = mx.matmul(st_cur, qt[..., None]).squeeze(-1)
+                    node_states.append(st_cur)
+                    outs.append(ot)
+                    self._ring_states.append((st_cur, post_cbs[t], base_pos + t + 1))
+                y = mx.stack(outs, axis=0).astype(x.dtype)
             z_act = mx.sigmoid(z_gate) if self.output_gate_type == "sigmoid" else (z_gate * mx.sigmoid(z_gate))
             if self.per_head_out_norm:
                 y_gated = (self.out_norm(y) * z_act).reshape(t_len, self.z_dim)
@@ -406,6 +454,13 @@ class GatedDeltaNetMixer(SequenceMixer):
             q_norm, k_norm, v_all, alphas_2d, betas_2d, z_gate, padded = self._compiled_pre_mlx(
                 proj, self._conv_buf, self.conv_wt_mlx, self.dt_bias, self.neg_exp_a
             )
+            if self._spec_active and t_len <= 16 and len(self._ring_states) == 1:
+                y_f32, u_wy = metal_gdn_wy_tree_scan(q_norm, k_norm, v_all, alphas_2d, betas_2d, self._state)
+                cbs = [self._conv_buf, *(padded[t + 1 : t + self.conv_kernel] for t in range(t_len))]
+                self._wy_pending = (u_wy, k_norm, alphas_2d, cbs, self._pos)
+                self._pos += t_len
+                y_gated = self._compiled_post_mlx(y_f32, z_gate, self.out_norm.weight)
+                return self.out_proj_lin(y_gated)
             y_f32, st_out, ring_out = metal_gdn_recurrent_scan(
                 q_norm,
                 k_norm,
@@ -534,30 +589,30 @@ class GatedDeltaNetMixer(SequenceMixer):
                 ring_conv=ring_cb,
                 tree_conv_src=t_conv_dev,
             )
-            ring_st_dst = (
-                self._cg_ring_state[1 : t_len + 1]
-                if (self._spec_active and self._cg_ring_state is not None and t_len <= self._cg_ring_cap)
-                else None
-            )
-            y_f32, _st_out, ring_out = triton_gdn_recurrent_scan(
-                q_norm,
-                k_norm,
-                v_all,
-                alphas_2d,
-                betas_2d,
-                self._state,
-                save_ring=self._spec_active,
-                in_place_state=(t_par_dev is None),
-                ring_dst=ring_st_dst,
-                tree_parent_idx=t_par_dev,
-            )
-            if (
-                self._spec_active
-                and ring_out is not None
-                and self._cg_ring_state is not None
-                and ring_st_dst is None
-            ):
-                self._cg_ring_state[1 : t_len + 1].copy_(ring_out)
+            if self._spec_active and self._cg_wy_u is not None and t_len <= self._cg_ring_cap:
+                self._cg_wy_k[:t_len].copy_(k_norm)
+                self._cg_wy_alpha[:t_len].copy_(alphas_2d)
+                y_f32, _ = triton_gdn_wy_tree_scan(
+                    q_norm,
+                    k_norm,
+                    v_all,
+                    alphas_2d,
+                    betas_2d,
+                    self._state,
+                    tree_parent_idx=t_par_dev,
+                    u_dst=self._cg_wy_u[:t_len],
+                )
+            else:
+                y_f32, _st_out, _ = triton_gdn_recurrent_scan(
+                    q_norm,
+                    k_norm,
+                    v_all,
+                    alphas_2d,
+                    betas_2d,
+                    self._state,
+                    save_ring=False,
+                    in_place_state=True,
+                )
             self._pos += t_len
             y_gated = triton_gdn_out_norm_silu(
                 y_f32, proj, self.out_norm.weight, self.out_norm.eps, self.qkv_dim, self.num_heads, self.dv

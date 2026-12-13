@@ -395,7 +395,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_verify_hidden = None
         for b in self.blocks:
             b.moe.spec_verify_active = True
-            if hasattr(b.mixer, "_cg_ring_state"):
+            if hasattr(b.mixer, "_cg_wy_u") or hasattr(b.mixer, "_cg_ring_state"):
                 b.mixer.begin_speculative(save_base_state=save_base_state)
             else:
                 b.mixer.begin_speculative()
@@ -438,7 +438,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
             self._spec_hist_len = None
         eff_total = max(total_verified, self._spec_last_bucket_m)
         self._spec_last_bucket_m = 0
-        # Fast 1-launch CUDAGraph batch commit for all 30 GDN layers (`1.35 ms -> ~0.15 ms`!)
+        # Fast 1-launch CUDAGraph batch TreeWY commit for all 30 GDN layers (`0` 390 MB `_cg_ring_state`!)
         use_gdn_cg_commit = (
             self.backend == "torch"
             and HAS_TORCH
@@ -448,33 +448,66 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         )
         gdn_cg_done = False
         if use_gdn_cg_commit:
+            from zeromoe.kernels.cuda_gdn_scan import triton_gdn_wy_commit
+
             win_slot = int(accepted_path[-1]) + 1
-            if not hasattr(self, "_cg_gdn_commit_graphs"):
-                self._cg_gdn_commit_graphs: dict[int, Any] = {}
-            cg_com = self._cg_gdn_commit_graphs.get(win_slot)
             gdn_mixers = [
                 b.mixer
                 for b in self.blocks
                 if isinstance(b.mixer, GatedDeltaNetMixer)
                 and b.mixer._cg_ring_cap > 0
-                and b.mixer._cg_ring_state is not None
+                and b.mixer._cg_wy_u is not None
                 and not b.mixer._ring_states
+                and b.mixer._wy_pending is None
             ]
-            if gdn_mixers and win_slot <= gdn_mixers[0]._cg_ring_cap:
+            if gdn_mixers and win_slot <= gdn_mixers[0]._cg_ring_cap and n_accepted <= gdn_mixers[0]._cg_ring_cap:
+                if not hasattr(self, "_cg_gdn_wy_commit_meta"):
+                    max_c = int(gdn_mixers[0]._cg_ring_cap)
+                    self._cg_gdn_wy_commit_meta: dict[str, Any] = {
+                        "path_dev": torch.zeros((max_c,), device=self.device, dtype=torch.int32),
+                        "win_dev": torch.zeros((1,), device=self.device, dtype=torch.int64),
+                        "path_cpu": torch.zeros((max_c,), dtype=torch.int32).pin_memory(),
+                        "win_cpu": torch.zeros((1,), dtype=torch.int64).pin_memory(),
+                        "graphs": {},
+                    }
+                c_meta = self._cg_gdn_wy_commit_meta
+                c_meta["path_cpu"][:n_accepted].copy_(torch.tensor(accepted_path, dtype=torch.int32))
+                c_meta["win_cpu"][0] = win_slot
+                c_meta["path_dev"][:n_accepted].copy_(c_meta["path_cpu"][:n_accepted], non_blocking=True)
+                c_meta["win_dev"].copy_(c_meta["win_cpu"], non_blocking=True)
+
+                cg_com = c_meta["graphs"].get(n_accepted)
                 if cg_com is None:
-                    # Capture all GDN ring->state + ring->conv copies into 1 single CUDAGraph
-                    for gm in gdn_mixers:
-                        gm._state.copy_(gm._cg_ring_state[win_slot])
-                        gm._conv_buf.copy_(gm._cg_ring_conv[win_slot])
+                    saved_st = [gm._state.clone() for gm in gdn_mixers]
+                    saved_cb = [gm._conv_buf.clone() for gm in gdn_mixers]
+                    p_dev = c_meta["path_dev"]
+                    w_dev = c_meta["win_dev"]
+
+                    def _wy_commit_body() -> None:
+                        for gm in gdn_mixers:
+                            triton_gdn_wy_commit(
+                                gm._state, gm._cg_wy_u, gm._cg_wy_k, gm._cg_wy_alpha, p_dev, n_accepted
+                            )
+                            gm._conv_buf.copy_(gm._cg_ring_conv.index_select(0, w_dev).squeeze(0))
+
+                    s_com = torch.cuda.Stream(device=self.device)
+                    s_com.wait_stream(torch.cuda.current_stream(self.device))
+                    with torch.cuda.stream(s_com):
+                        for _ in range(2):
+                            _wy_commit_body()
+                    torch.cuda.current_stream(self.device).wait_stream(s_com)
+                    for gm, st_b, cb_b in zip(gdn_mixers, saved_st, saved_cb, strict=True):
+                        gm._state.copy_(st_b)
+                        gm._conv_buf.copy_(cb_b)
                     torch.cuda.synchronize()
                     cg_com = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(cg_com, pool=self._cg_pool):
-                        for gm in gdn_mixers:
-                            gm._state.copy_(gm._cg_ring_state[win_slot])
-                            gm._conv_buf.copy_(gm._cg_ring_conv[win_slot])
-                    self._cg_gdn_commit_graphs[win_slot] = cg_com
-                else:
-                    cg_com.replay()
+                        _wy_commit_body()
+                    for gm, st_b, cb_b in zip(gdn_mixers, saved_st, saved_cb, strict=True):
+                        gm._state.copy_(st_b)
+                        gm._conv_buf.copy_(cb_b)
+                    c_meta["graphs"][n_accepted] = cg_com
+                cg_com.replay()
                 for gm in gdn_mixers:
                     gm._pos = gm._cg_spec_base_pos + n_accepted
                     gm._spec_active = False

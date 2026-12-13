@@ -90,6 +90,8 @@ class CUDAGraphDecodeMixin:
             self._cg_ple_bufs.clear()
         if hasattr(self, "_cg_gdn_commit_graphs"):
             self._cg_gdn_commit_graphs.clear()
+        if hasattr(self, "_cg_gdn_wy_commit_meta"):
+            self._cg_gdn_wy_commit_meta["graphs"].clear()
         if hasattr(self, "_dflash_captured_layers"):
             self._dflash_captured_layers = []
         self._spec_verify_hidden = None

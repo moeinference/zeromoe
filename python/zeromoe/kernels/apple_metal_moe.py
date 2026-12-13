@@ -1425,6 +1425,237 @@ def metal_gdn_recurrent_scan(
     return y_out, state_out, ring_out
 
 
+_ZMOE_GDN_WY_TREE_SCAN_F32_SOURCE = r"""
+    uint32_t tg_v = threadgroup_position_in_grid.x;
+    uint32_t h = threadgroup_position_in_grid.y;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t lane = thread_index_in_simdgroup;
+
+    uint32_t T_len = params[0];
+    uint32_t H = params[1];
+    uint32_t Dk = params[2];
+    uint32_t Dv = params[3];
+    uint32_t is_tree = params[4];
+
+    uint32_t v_row = tg_v * 4u + simd_id;
+    bool valid_v = v_row < Dv;
+    uint32_t n_chunks = (Dk + 31u) >> 5;
+
+    float s_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float u_hist[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        u_hist[i] = 0.0f;
+    }
+    size_t st_base = ((size_t)h * (size_t)Dv + (size_t)v_row) * (size_t)Dk;
+    if (valid_v) {
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s_reg[c] = state_in[st_base + ki];
+            }
+        }
+    }
+
+    for (uint32_t t = 0u; t < T_len; ++t) {
+        size_t th = (size_t)t * (size_t)H + (size_t)h;
+        float alpha_t = alphas[th];
+        float beta_t = betas[th];
+        float vt = valid_v ? v_all[th * (size_t)Dv + (size_t)v_row] : 0.0f;
+        const device float* kt_ptr = k_norm + th * (size_t)Dk;
+        const device float* qt_ptr = q_norm + th * (size_t)Dk;
+
+        float kt_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float qt_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                kt_reg[c] = kt_ptr[ki];
+                qt_reg[c] = qt_ptr[ki];
+            }
+        }
+
+        int32_t curr = (is_tree != 0u) ? parent_idx[t] : ((int32_t)t - 1);
+        float decay = alpha_t;
+        float pred_wy = 0.0f;
+        float out_wy = 0.0f;
+        uint32_t guard = 0u;
+        while (curr >= 0 && guard < 16u) {
+            size_t ah = (size_t)curr * (size_t)H + (size_t)h;
+            const device float* ka_ptr = k_norm + ah * (size_t)Dk;
+            float kk = 0.0f;
+            float kq = 0.0f;
+            for (uint32_t c = 0u; c < n_chunks; ++c) {
+                uint32_t ki = (c << 5) + lane;
+                if (ki < Dk) {
+                    float kav = ka_ptr[ki];
+                    kk = fma(kav, kt_reg[c], kk);
+                    kq = fma(kav, qt_reg[c], kq);
+                }
+            }
+            kk = simd_sum(kk);
+            kq = simd_sum(kq);
+            float ua = u_hist[curr];
+            pred_wy = fma(decay * kk, ua, pred_wy);
+            out_wy = fma(decay * kq, ua, out_wy);
+            decay *= alphas[ah];
+            curr = (is_tree != 0u) ? parent_idx[curr] : (curr - 1);
+            guard += 1u;
+        }
+
+        float s0_k = 0.0f;
+        float s0_q = 0.0f;
+        float k_dot_q = 0.0f;
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s0_k = fma(s_reg[c], kt_reg[c], s0_k);
+                s0_q = fma(s_reg[c], qt_reg[c], s0_q);
+                k_dot_q = fma(kt_reg[c], qt_reg[c], k_dot_q);
+            }
+        }
+        s0_k = simd_sum(s0_k);
+        s0_q = simd_sum(s0_q);
+        k_dot_q = simd_sum(k_dot_q);
+
+        float pred = fma(decay, s0_k, pred_wy);
+        float ut = beta_t * (vt - pred);
+        if (t < 16u) {
+            u_hist[t] = ut;
+        }
+        float out_v = fma(decay, s0_q, fma(ut, k_dot_q, out_wy));
+        if (lane == 0u && valid_v) {
+            y_out[th * (size_t)Dv + (size_t)v_row] = out_v;
+            u_out[th * (size_t)Dv + (size_t)v_row] = ut;
+        }
+    }
+"""
+
+
+_ZMOE_GDN_WY_COMMIT_F32_SOURCE = r"""
+    uint32_t tg_v = threadgroup_position_in_grid.x;
+    uint32_t h = threadgroup_position_in_grid.y;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t lane = thread_index_in_simdgroup;
+
+    uint32_t n_acc = params[0];
+    uint32_t H = params[1];
+    uint32_t Dk = params[2];
+    uint32_t Dv = params[3];
+
+    uint32_t v_row = tg_v * 4u + simd_id;
+    if (v_row >= Dv) return;
+    uint32_t n_chunks = (Dk + 31u) >> 5;
+
+    size_t st_base = ((size_t)h * (size_t)Dv + (size_t)v_row) * (size_t)Dk;
+    float s_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t c = 0u; c < n_chunks; ++c) {
+        uint32_t ki = (c << 5) + lane;
+        if (ki < Dk) {
+            s_reg[c] = state_in[st_base + ki];
+        }
+    }
+
+    for (uint32_t step_i = 0u; step_i < n_acc; ++step_i) {
+        int32_t node = path_idx[step_i];
+        size_t nh = (size_t)node * (size_t)H + (size_t)h;
+        float alpha = alphas[nh];
+        float ut = u_wy[nh * (size_t)Dv + (size_t)v_row];
+        const device float* kt_ptr = k_wy + nh * (size_t)Dk;
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            uint32_t ki = (c << 5) + lane;
+            if (ki < Dk) {
+                s_reg[c] = fma(ut, kt_ptr[ki], s_reg[c] * alpha);
+            }
+        }
+    }
+
+    for (uint32_t c = 0u; c < n_chunks; ++c) {
+        uint32_t ki = (c << 5) + lane;
+        if (ki < Dk) {
+            state_out[st_base + ki] = s_reg[c];
+        }
+    }
+"""
+
+
+def _get_gdn_wy_tree_scan_kernel() -> Any:
+    k = _KERNEL_CACHE.get("gdn_wy_scan")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_gdn_wy_tree_scan_f32",
+            input_names=["q_norm", "k_norm", "v_all", "alphas", "betas", "state_in", "parent_idx", "params"],
+            output_names=["y_out", "u_out"],
+            source=_ZMOE_GDN_WY_TREE_SCAN_F32_SOURCE,
+        )
+        _KERNEL_CACHE["gdn_wy_scan"] = k
+    return k
+
+
+def _get_gdn_wy_commit_kernel() -> Any:
+    k = _KERNEL_CACHE.get("gdn_wy_commit")
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name="zmoe_gdn_wy_commit_f32",
+            input_names=["state_in", "u_wy", "k_wy", "alphas", "path_idx", "params"],
+            output_names=["state_out"],
+            source=_ZMOE_GDN_WY_COMMIT_F32_SOURCE,
+        )
+        _KERNEL_CACHE["gdn_wy_commit"] = k
+    return k
+
+
+def metal_gdn_wy_tree_scan(
+    q_norm: Any,
+    k_norm: Any,
+    v_all: Any,
+    alphas: Any,
+    betas: Any,
+    state_in: Any,
+    *,
+    tree_parent_idx: Any | None = None,
+) -> tuple[Any, Any]:
+    """State-free `TreeWY` GDN scan on Apple Metal (`0` ring-state writes, supports branching trees `T <= 16`)."""
+    t_len, num_h, dk = int(q_norm.shape[0]), int(q_norm.shape[1]), int(q_norm.shape[2])
+    dv = int(v_all.shape[2])
+    is_tree = 1 if tree_parent_idx is not None else 0
+    par_arg = tree_parent_idx.astype(mx.int32) if tree_parent_idx is not None else _get_params(0)
+    p = _get_params(t_len, num_h, dk, dv, is_tree)
+    n_tg_v = (dv + 3) // 4
+    y_out, u_out = _get_gdn_wy_tree_scan_kernel()(
+        inputs=[q_norm, k_norm, v_all, alphas.reshape(t_len, num_h), betas.reshape(t_len, num_h), state_in, par_arg, p],
+        grid=(n_tg_v * 128, num_h, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t_len, num_h, dv), (t_len, num_h, dv)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return y_out, u_out
+
+
+def metal_gdn_wy_commit(
+    state_in: Any,
+    u_wy: Any,
+    k_wy: Any,
+    alphas_wy: Any,
+    accepted_path: Any,
+    n_accepted: int,
+) -> Any:
+    """Apply `n_accepted` (`<= 16`) rank-1 WY updates to `state_in` in 1 Metal launch."""
+    n_acc = int(n_accepted)
+    if n_acc <= 0:
+        return state_in
+    num_h, dv, dk = int(state_in.shape[0]), int(state_in.shape[1]), int(state_in.shape[2])
+    p = _get_params(n_acc, num_h, dk, dv)
+    n_tg_v = (dv + 3) // 4
+    (state_out,) = _get_gdn_wy_commit_kernel()(
+        inputs=[state_in, u_wy, k_wy, alphas_wy.reshape(-1, num_h), accepted_path.astype(mx.int32), p],
+        grid=(n_tg_v * 128, num_h, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(num_h, dv, dk)],
+        output_dtypes=[mx.float32],
+    )
+    return state_out
+
+
 @dataclass
 class Metal2Plus2LayerBank:
     """Device-resident `mx.array` bank for one MoE layer (`Hot 4-bit` + `Cold/Warm Hi-2bit` + optional `Nested Lo`)."""
