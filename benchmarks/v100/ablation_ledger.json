@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "timestamp_utc": "2026-12-13T09:51:18Z",
+      "commit": "bfa3b4c",
+      "item_id": "Part1_Audit_Unification",
+      "title": "Part 1: Auto MixMoE 25/75 + M=5 CG + EcoGate on MTP + Batch-Invariant FP16/BF16 GEMV",
+      "scenario": "l4_full",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 43.29,
+        "step_ms_m1": 20.66,
+        "mean_tpv": 2.783,
+        "vram_gib": 20.4,
+        "ppl": 1.399,
+        "parity": "0/5"
+      },
+      "after": {
+        "weighted_tok_s": 67.09,
+        "step_ms_m1": 15.79,
+        "mean_tpv": 3.07,
+        "vram_gib": 15.28,
+        "ppl": 1.399,
+        "parity": "1/5"
+      },
+      "delta_tok_s": 23.8,
+      "delta_pct": 54.98,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 67.09,
+      "cum_speedup_x": 1.55,
+      "notes": "Qwen4-35B-A3B Full-GPU on L4 (1.46x vs llama.cpp 45.88 tok/s, -5.12 GiB VRAM); 1-tok rose 48.41 -> 58.29 tok/s."
+    },
+    {
+      "timestamp_utc": "2026-12-13T09:51:18Z",
+      "commit": "bfa3b4c",
+      "item_id": "Part1_Audit_Unification",
+      "title": "Part 1: Auto SelectiveColdCache(24) + ExpertFlow@24 + Freq-Dedup M>1 + RooflineCap",
+      "scenario": "l4_ram14",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 39.39,
+        "step_ms_m1": 38.58,
+        "mean_tpv": 2.543,
+        "vram_gib": 15.41,
+        "ppl": 1.399,
+        "parity": "0/5"
+      },
+      "after": {
+        "weighted_tok_s": 57.88,
+        "step_ms_m1": 24.76,
+        "mean_tpv": 2.792,
+        "vram_gib": 16.54,
+        "ppl": 1.399,
+        "parity": "0/5"
+      },
+      "delta_tok_s": 18.49,
+      "delta_pct": 46.94,
+      "origin_tok_s": 39.39,
+      "cum_tok_s": 57.88,
+      "cum_speedup_x": 1.469,
+      "notes": "Qwen4-35B-A3B RAM-Offload 14G on L4 (1.49x vs llama.cpp 38.93 tok/s; 1-tok rose 26.06 -> 41.25 tok/s)."
+    }
+  ]
+}
