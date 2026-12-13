@@ -1,0 +1,71 @@
+{
+  "gate_min_ratio": 1.25,
+  "gate_min_decode_gb_s": 12.0,
+  "best_theoretical_byte_rans_ratio": 1.1012,
+  "verdict": "SKIP_BELOW_1.25X_GATE",
+  "reports": [
+    {
+      "slab": "/Users/igor/Projects/zeromoe/qwen38_flash_next_m5.zmoe",
+      "model_id": "mlx-community/Qwen3.8-Flash-Next-4bit",
+      "num_layers": 48,
+      "num_experts": 512,
+      "sampled_experts": 48,
+      "hi_plane": {
+        "sampled_bytes": 73728000,
+        "q_hi_2bit_H0_bits": 1.8024,
+        "q_hi_2bit_theoretical_rans_ratio": 1.1096,
+        "scales_zeros_byte_H0_bits": 5.9803,
+        "full_hi_record_byte_H0_bits": 7.2645,
+        "full_hi_record_byte_H1_bits": 6.9619,
+        "theoretical_byte_rans_ratio_H0": 1.1012,
+        "theoretical_markov_rans_ratio_H1": 1.1491,
+        "deflate_ratio": 1.1491,
+        "deflate_decode_gb_s_1core": 0.266
+      }
+    },
+    {
+      "slab": "/Users/igor/.cache/zeromoe/models/qwen3.6-35b-a3b.zmoe",
+      "model_id": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "num_layers": 40,
+      "num_experts": 256,
+      "sampled_experts": 48,
+      "lo_plane": {
+        "sampled_bytes": 37748736,
+        "q_lo_2bit_H0_bits": 1.9998,
+        "q_lo_2bit_theoretical_rans_ratio": 1.0001,
+        "full_lo_record_byte_H0_bits": 7.9991,
+        "full_lo_record_byte_H1_bits": 7.9979,
+        "theoretical_byte_rans_ratio_H0": 1.0001,
+        "deflate_ratio": 0.9997
+      }
+    },
+    {
+      "slab": "/Users/igor/.cache/zeromoe/models/olmoe-1b-7b.zmoe",
+      "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+      "num_layers": 16,
+      "num_experts": 64,
+      "sampled_experts": 48,
+      "hi_plane": {
+        "sampled_bytes": 94371840,
+        "q_hi_2bit_H0_bits": 1.8216,
+        "q_hi_2bit_theoretical_rans_ratio": 1.0979,
+        "scales_zeros_byte_H0_bits": 5.9443,
+        "full_hi_record_byte_H0_bits": 7.3219,
+        "full_hi_record_byte_H1_bits": 6.9968,
+        "theoretical_byte_rans_ratio_H0": 1.0926,
+        "theoretical_markov_rans_ratio_H1": 1.1434,
+        "deflate_ratio": 1.1442,
+        "deflate_decode_gb_s_1core": 0.265
+      },
+      "lo_plane": {
+        "sampled_bytes": 75497472,
+        "q_lo_2bit_H0_bits": 2.0,
+        "q_lo_2bit_theoretical_rans_ratio": 1.0,
+        "full_lo_record_byte_H0_bits": 7.9999,
+        "full_lo_record_byte_H1_bits": 7.9991,
+        "theoretical_byte_rans_ratio_H0": 1.0,
+        "deflate_ratio": 0.9997
+      }
+    }
+  ]
+}
