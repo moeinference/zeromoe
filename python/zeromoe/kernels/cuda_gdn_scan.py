@@ -59,14 +59,15 @@ if HAS_TRITON:
         st = tl.load(state_in_ptr + st_base, mask=mask_vk, other=0.0).to(tl.float32)
 
         for t in range(T_len):
-            if IS_TREE and t > 0:
-                p = tl.load(parent_idx_ptr + t)
-                if p != t - 1:
-                    if p < 0:
-                        st = tl.load(state_in_ptr + st_base, mask=mask_vk, other=0.0).to(tl.float32)
-                    else:
-                        p_off = (((p * H + pid_h) * DV + offs_v[:, None]) * DK) + offs_k[None, :]
-                        st = tl.load(ring_out_ptr + p_off, mask=mask_vk, other=0.0).to(tl.float32)
+            if IS_TREE:
+                if t > 0:
+                    p = tl.load(parent_idx_ptr + t).to(tl.int32)
+                    if p != t - 1:
+                        if p < 0:
+                            st = tl.load(state_in_ptr + st_base, mask=mask_vk, other=0.0).to(tl.float32)
+                        else:
+                            p_off = (((p * H + pid_h) * DV + offs_v[:, None]) * DK) + offs_k[None, :]
+                            st = tl.load(ring_out_ptr + p_off, mask=mask_vk, other=0.0).to(tl.float32)
 
             th = t * H + pid_h
             alpha = tl.load(alphas_ptr + th).to(tl.float32)
