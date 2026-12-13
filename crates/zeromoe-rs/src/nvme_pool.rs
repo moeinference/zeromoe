@@ -1437,6 +1437,7 @@ impl DirectArenaPrefetcher {
         while g.in_flight || g.pending.is_some() {
             g = cvar.wait(g).unwrap();
         }
+        self.acc_bytes.store(0, Ordering::Release);
         self.last_cancelled.store(false, Ordering::Release);
         let epoch = self.submitted_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         g.pending = Some(DirectPfJob {
@@ -1451,10 +1452,11 @@ impl DirectArenaPrefetcher {
         epoch
     }
 
-    pub fn wait_phase_a(&self) -> io::Result<usize> {
+    pub fn wait_phase_a(&self) -> io::Result<(usize, bool)> {
         let sub = self.submitted_epoch.load(Ordering::Acquire);
         if self.phase_a_completed_epoch.load(Ordering::Acquire) >= sub && !self.has_err.load(Ordering::Acquire) {
-            return Ok(self.acc_bytes.load(Ordering::Acquire));
+            let cancelled = self.was_cancelled() || self.cancel_epoch.load(Ordering::Acquire) >= sub;
+            return Ok((self.acc_bytes.load(Ordering::Acquire), cancelled));
         }
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap();
@@ -1465,7 +1467,8 @@ impl DirectArenaPrefetcher {
             self.has_err.store(false, Ordering::Release);
             return Err(io::Error::other(err));
         }
-        Ok(self.acc_bytes.load(Ordering::Acquire))
+        let cancelled = self.was_cancelled() || self.cancel_epoch.load(Ordering::Acquire) >= sub;
+        Ok((self.acc_bytes.load(Ordering::Acquire), cancelled))
     }
 
     pub fn wait(&self) -> io::Result<usize> {
@@ -1643,7 +1646,8 @@ mod tests {
         let arena = AlignedArena::new(num_layers * num_experts, record_bytes);
         let tasks = vec![(0, 1, 0), (1, 3, 1)];
         let ep1 = dpf.submit_two_phase(&arena, tasks, w13_bytes);
-        let pa = dpf.wait_phase_a().unwrap();
+        let (pa, canc_pa) = dpf.wait_phase_a().unwrap();
+        assert!(!canc_pa);
         assert!(pa >= 2 * w13_bytes);
         assert!(dpf.phase_a_completed_epoch() >= ep1);
         assert_eq!(arena.slot_slice(0, w13_bytes), &expected[1][..w13_bytes]);
@@ -1660,6 +1664,9 @@ mod tests {
             .collect();
         let ep2 = dpf.submit_two_phase(&arena, big_tasks.clone(), w13_bytes);
         dpf.cancel_stale_prefetch(ep2);
+        let (pa2, canc_pa2) = dpf.wait_phase_a().unwrap();
+        assert!(canc_pa2);
+        assert!(pa2 < big_tasks.len() * record_bytes);
         let n_canc = dpf.wait().unwrap();
         assert!(dpf.was_cancelled());
         assert!(n_canc < big_tasks.len() * record_bytes);

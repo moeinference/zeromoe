@@ -2652,6 +2652,37 @@ def pack_matrix_2p1p1_g64_np(w_f32: np.ndarray, *, num_outliers: int = 4) -> Pac
     )
 
 
+def pack_2p1p1_arena_record_np(
+    w13: Packed2p1p1Matrix,
+    w2: Packed2p1p1Matrix,
+    *,
+    include_v2_planes: bool = True,
+) -> bytes:
+    """Serialize one `(w13, w2)` `2+1+1` expert into a DirectArena record (compatible with `hi_record` prefix)."""
+    parts: list[bytes] = [
+        np.ascontiguousarray(w13.hi, dtype=np.uint32).tobytes(),
+        np.ascontiguousarray(w13.scales, dtype=np.float16).tobytes(),
+        np.ascontiguousarray(w13.zeros, dtype=np.float16).tobytes(),
+        np.ascontiguousarray(w2.hi, dtype=np.uint32).tobytes(),
+        np.ascontiguousarray(w2.scales, dtype=np.float16).tobytes(),
+        np.ascontiguousarray(w2.zeros, dtype=np.float16).tobytes(),
+    ]
+    if include_v2_planes:
+        parts.extend(
+            [
+                np.ascontiguousarray(w13.mid, dtype=np.uint32).tobytes(),
+                np.ascontiguousarray(w2.mid, dtype=np.uint32).tobytes(),
+                np.ascontiguousarray(w13.lo1, dtype=np.uint32).tobytes(),
+                np.ascontiguousarray(w2.lo1, dtype=np.uint32).tobytes(),
+                np.ascontiguousarray(w13.outlier_cols, dtype=np.int32).tobytes(),
+                np.ascontiguousarray(w13.outlier_vals, dtype=np.float16).tobytes(),
+                np.ascontiguousarray(w2.outlier_cols, dtype=np.int32).tobytes(),
+                np.ascontiguousarray(w2.outlier_vals, dtype=np.float16).tobytes(),
+            ]
+        )
+    return b"".join(parts)
+
+
 def build_metal_2p1p1_bank_from_numpy(
     w13_packed: list[Packed2p1p1Matrix],
     w2_packed: list[Packed2p1p1Matrix],
@@ -2793,7 +2824,7 @@ _ZMOE_PACK_MAT32_UNITS_SOURCE = r"""
 _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
     uint32_t u = threadgroup_position_in_grid.y;
     int32_t raw_eid = unit_eids[u];
-    if (raw_eid < 0) return;
+    if (raw_eid == -1) return;
 
     uint32_t tg_n = threadgroup_position_in_grid.x;
     uint32_t tid = thread_index_in_threadgroup;
@@ -2802,16 +2833,68 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
     uint32_t TOP_K = params[2];
     uint32_t plane_mode = params[3];
     uint32_t R_out = params[4];
+    uint32_t arena_stride_u32 = params[5];
+    uint32_t arena_v2_mode = params[6];
 
     uint32_t n0 = tg_n * 64u;
     if (n0 >= inter_dim) return;
     uint32_t cnt = (uint32_t)unit_cnt[u];
     uint32_t sbase = u * 32u;
-    uint32_t eid = (uint32_t)raw_eid;
     uint32_t N2 = inter_dim * 2u;
     uint32_t k16 = K >> 4;
     uint32_t k32 = K >> 5;
     uint32_t n_groups = K >> 6;
+
+    bool from_arena = (raw_eid <= -2);
+    uint32_t eff_plane = from_arena ? ((arena_v2_mode != 0u) ? plane_mode : 0u) : plane_mode;
+    uint32_t eff_r_out = from_arena ? ((arena_v2_mode != 0u) ? R_out : 0u) : R_out;
+
+    const device uint32_t* base_hi;
+    const device uint32_t* base_mid;
+    const device uint32_t* base_lo1;
+    const device half* base_sc;
+    const device half* base_zr;
+    const device int32_t* base_ocol;
+    const device half* base_oval;
+    if (!from_arena) {
+        uint32_t eid = (uint32_t)raw_eid;
+        size_t e_w_base = (size_t)eid * (size_t)N2;
+        base_hi = w13_hi + e_w_base * (size_t)k16;
+        base_mid = w13_mid + e_w_base * (size_t)k32;
+        base_lo1 = w13_lo1 + e_w_base * (size_t)k32;
+        base_sc = w13_scales + e_w_base * (size_t)n_groups;
+        base_zr = w13_zeros + e_w_base * (size_t)n_groups;
+        base_ocol = w13_outlier_cols + (size_t)eid * (size_t)R_out;
+        base_oval = w13_outlier_vals + e_w_base * (size_t)R_out;
+    } else {
+        uint32_t ar_slot = (uint32_t)(-raw_eid - 2);
+        const device uint8_t* rec = (const device uint8_t*)(
+            arena_u32 + (size_t)ar_slot * (size_t)arena_stride_u32
+        );
+        size_t w13_hi_b = (size_t)N2 * (size_t)(K >> 2);
+        size_t w13_sc_b = (size_t)N2 * (size_t)(n_groups << 1);
+        base_hi = (const device uint32_t*)rec;
+        base_sc = (const device half*)(rec + w13_hi_b);
+        base_zr = (const device half*)(rec + w13_hi_b + w13_sc_b);
+        if (arena_v2_mode != 0u) {
+            size_t o_w2 = w13_hi_b + 2u * w13_sc_b;
+            size_t w2_hi_b = (size_t)K * (size_t)(inter_dim >> 2);
+            size_t w2_sc_b = (size_t)K * (size_t)((inter_dim >> 6) << 1);
+            size_t o_v2 = o_w2 + w2_hi_b + 2u * w2_sc_b;
+            size_t w13_mid_b = (size_t)N2 * (size_t)(K >> 3);
+            size_t w2_mid_b = (size_t)K * (size_t)(inter_dim >> 3);
+            base_mid = (const device uint32_t*)(rec + o_v2);
+            base_lo1 = (const device uint32_t*)(rec + o_v2 + w13_mid_b + w2_mid_b);
+            size_t o_ocol = o_v2 + 2u * w13_mid_b + 2u * w2_mid_b;
+            base_ocol = (const device int32_t*)(rec + o_ocol);
+            base_oval = (const device half*)(rec + o_ocol + (size_t)R_out * 4u);
+        } else {
+            base_mid = base_hi;
+            base_lo1 = base_hi;
+            base_ocol = w13_outlier_cols;
+            base_oval = w13_outlier_vals;
+        }
+    }
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         32, 64, 32,
@@ -2831,7 +2914,6 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    size_t e_w_base = (size_t)eid * (size_t)N2;
     for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
         for (uint32_t i = tid; i < 1024u; i += 128u) {
             uint32_t m_l = i >> 5;
@@ -2850,14 +2932,14 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
             uint32_t k_l = i & 31u;
             uint32_t row = n0 + n_l;
             if (row < inter_dim) {
-                size_t r_idx = e_w_base + (size_t)row;
+                size_t r_idx = (size_t)row;
                 uint32_t k_abs = k0 + k_l;
-                uint32_t hi_w = w13_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
-                uint32_t mid_w = w13_mid[r_idx * (size_t)k32 + k_word32];
-                uint32_t lo1_w = w13_lo1[r_idx * (size_t)k32 + k_word32];
-                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, plane_mode);
-                float sc = (float)w13_scales[r_idx * (size_t)n_groups + g];
-                float zr = (float)w13_zeros[r_idx * (size_t)n_groups + g];
+                uint32_t hi_w = base_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
+                uint32_t mid_w = base_mid[r_idx * (size_t)k32 + k_word32];
+                uint32_t lo1_w = base_lo1[r_idx * (size_t)k32 + k_word32];
+                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, eff_plane);
+                float sc = (float)base_sc[r_idx * (size_t)n_groups + g];
+                float zr = (float)base_zr[r_idx * (size_t)n_groups + g];
                 B_tg[i] = (half)fma(q_eff, sc, zr);
             } else {
                 B_tg[i] = (half)0.0h;
@@ -2881,14 +2963,14 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
             uint32_t k_l = i & 31u;
             uint32_t row = n0 + n_l;
             if (row < inter_dim) {
-                size_t r_idx = e_w_base + (size_t)(row + inter_dim);
+                size_t r_idx = (size_t)(row + inter_dim);
                 uint32_t k_abs = k0 + k_l;
-                uint32_t hi_w = w13_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
-                uint32_t mid_w = w13_mid[r_idx * (size_t)k32 + k_word32];
-                uint32_t lo1_w = w13_lo1[r_idx * (size_t)k32 + k_word32];
-                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, plane_mode);
-                float sc = (float)w13_scales[r_idx * (size_t)n_groups + g];
-                float zr = (float)w13_zeros[r_idx * (size_t)n_groups + g];
+                uint32_t hi_w = base_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
+                uint32_t mid_w = base_mid[r_idx * (size_t)k32 + k_word32];
+                uint32_t lo1_w = base_lo1[r_idx * (size_t)k32 + k_word32];
+                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, eff_plane);
+                float sc = (float)base_sc[r_idx * (size_t)n_groups + g];
+                float zr = (float)base_zr[r_idx * (size_t)n_groups + g];
                 B_tg[i] = (half)fma(q_eff, sc, zr);
             } else {
                 B_tg[i] = (half)0.0h;
@@ -2902,7 +2984,6 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    size_t ob_base = (size_t)eid * (size_t)N2 * (size_t)R_out;
     for (uint32_t i = tid; i < 2048u; i += 128u) {
         uint32_t m_l = i >> 6;
         uint32_t n_l = i & 63u;
@@ -2912,16 +2993,12 @@ _ZMOE_NAX_2P1P1_W13_SOURCE = r"""
             uint32_t tok = (uint32_t)sl / TOP_K;
             float g_val = Cg_tg[i];
             float u_val = Cu_tg[i];
-            for (uint32_t r = 0u; r < R_out; ++r) {
-                int32_t col = w13_outlier_cols[(size_t)eid * (size_t)R_out + r];
+            for (uint32_t r = 0u; r < eff_r_out; ++r) {
+                int32_t col = base_ocol[r];
                 if (col >= 0 && (uint32_t)col < K) {
                     float xv = (float)x[(size_t)tok * (size_t)K + (size_t)col];
-                    g_val = fma(xv, (float)w13_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], g_val);
-                    u_val = fma(
-                        xv,
-                        (float)w13_outlier_vals[ob_base + (size_t)(row + inter_dim) * (size_t)R_out + r],
-                        u_val
-                    );
+                    g_val = fma(xv, (float)base_oval[(size_t)row * (size_t)R_out + r], g_val);
+                    u_val = fma(xv, (float)base_oval[(size_t)(row + inter_dim) * (size_t)R_out + r], u_val);
                 }
             }
             out[(size_t)sl * (size_t)inter_dim + (size_t)row] = (T)((g_val / (1.0f + exp(-g_val))) * u_val);
@@ -2937,6 +3014,8 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
     uint32_t K = params[1];
     uint32_t plane_mode = params[2];
     uint32_t R_out = params[3];
+    uint32_t arena_stride_u32 = params[4];
+    uint32_t arena_v2_mode = params[5];
     uint32_t n0 = tg_n * 64u;
 
     if (u == 0u && tid < 64u && (n0 + tid) < N) {
@@ -2947,14 +3026,67 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
     }
 
     int32_t raw_eid = unit_eids[u];
-    if (raw_eid < 0 || n0 >= N) return;
+    if (raw_eid == -1 || n0 >= N) return;
 
     uint32_t cnt = (uint32_t)unit_cnt[u];
     uint32_t sbase = u * 32u;
-    uint32_t eid = (uint32_t)raw_eid;
     uint32_t k16 = K >> 4;
     uint32_t k32 = K >> 5;
     uint32_t n_groups = K >> 6;
+
+    bool from_arena = (raw_eid <= -2);
+    uint32_t eff_plane = from_arena ? ((arena_v2_mode != 0u) ? plane_mode : 0u) : plane_mode;
+    uint32_t eff_r_out = from_arena ? ((arena_v2_mode != 0u) ? R_out : 0u) : R_out;
+
+    const device uint32_t* base_hi;
+    const device uint32_t* base_mid;
+    const device uint32_t* base_lo1;
+    const device half* base_sc;
+    const device half* base_zr;
+    const device int32_t* base_ocol;
+    const device half* base_oval;
+    if (!from_arena) {
+        uint32_t eid = (uint32_t)raw_eid;
+        size_t e_w_base = (size_t)eid * (size_t)N;
+        base_hi = w2_hi + e_w_base * (size_t)k16;
+        base_mid = w2_mid + e_w_base * (size_t)k32;
+        base_lo1 = w2_lo1 + e_w_base * (size_t)k32;
+        base_sc = w2_scales + e_w_base * (size_t)n_groups;
+        base_zr = w2_zeros + e_w_base * (size_t)n_groups;
+        base_ocol = w2_outlier_cols + (size_t)eid * (size_t)R_out;
+        base_oval = w2_outlier_vals + e_w_base * (size_t)R_out;
+    } else {
+        uint32_t ar_slot = (uint32_t)(-raw_eid - 2);
+        const device uint8_t* rec = (const device uint8_t*)(
+            arena_u32 + (size_t)ar_slot * (size_t)arena_stride_u32
+        );
+        size_t w13_hi_b = (size_t)(2u * K) * (size_t)(N >> 2);
+        size_t w13_sc_b = (size_t)(2u * K) * (size_t)((N >> 6) << 1);
+        size_t o_w2 = w13_hi_b + 2u * w13_sc_b;
+        size_t w2_hi_b = (size_t)N * (size_t)(K >> 2);
+        size_t w2_sc_b = (size_t)N * (size_t)(n_groups << 1);
+        base_hi = (const device uint32_t*)(rec + o_w2);
+        base_sc = (const device half*)(rec + o_w2 + w2_hi_b);
+        base_zr = (const device half*)(rec + o_w2 + w2_hi_b + w2_sc_b);
+        if (arena_v2_mode != 0u) {
+            size_t o_v2 = o_w2 + w2_hi_b + 2u * w2_sc_b;
+            size_t w13_mid_b = (size_t)(2u * K) * (size_t)(N >> 3);
+            size_t w2_mid_b = (size_t)N * (size_t)(K >> 3);
+            base_mid = (const device uint32_t*)(rec + o_v2 + w13_mid_b);
+            base_lo1 = (const device uint32_t*)(rec + o_v2 + 2u * w13_mid_b + w2_mid_b);
+            size_t o_w2_ocol = (
+                o_v2 + 2u * w13_mid_b + 2u * w2_mid_b
+                + (size_t)R_out * 4u + (size_t)(2u * K) * (size_t)R_out * 2u
+            );
+            base_ocol = (const device int32_t*)(rec + o_w2_ocol);
+            base_oval = (const device half*)(rec + o_w2_ocol + (size_t)R_out * 4u);
+        } else {
+            base_mid = base_hi;
+            base_lo1 = base_hi;
+            base_ocol = w2_outlier_cols;
+            base_oval = w2_outlier_vals;
+        }
+    }
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         32, 64, 32,
@@ -2972,7 +3104,6 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    size_t e_w_base = (size_t)eid * (size_t)N;
     for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
         for (uint32_t i = tid; i < 1024u; i += 128u) {
             uint32_t m_l = i >> 5;
@@ -2991,14 +3122,14 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
             uint32_t k_l = i & 31u;
             uint32_t row = n0 + n_l;
             if (row < N) {
-                size_t r_idx = e_w_base + (size_t)row;
+                size_t r_idx = (size_t)row;
                 uint32_t k_abs = k0 + k_l;
-                uint32_t hi_w = w2_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
-                uint32_t mid_w = w2_mid[r_idx * (size_t)k32 + k_word32];
-                uint32_t lo1_w = w2_lo1[r_idx * (size_t)k32 + k_word32];
-                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, plane_mode);
-                float sc = (float)w2_scales[r_idx * (size_t)n_groups + g];
-                float zr = (float)w2_zeros[r_idx * (size_t)n_groups + g];
+                uint32_t hi_w = base_hi[r_idx * (size_t)k16 + (k_abs >> 4)];
+                uint32_t mid_w = base_mid[r_idx * (size_t)k32 + k_word32];
+                uint32_t lo1_w = base_lo1[r_idx * (size_t)k32 + k_word32];
+                float q_eff = zmoe_2p1p1_qeff(hi_w, mid_w, lo1_w, k_abs, eff_plane);
+                float sc = (float)base_sc[r_idx * (size_t)n_groups + g];
+                float zr = (float)base_zr[r_idx * (size_t)n_groups + g];
                 B_tg[i] = (half)fma(q_eff, sc, zr);
             } else {
                 B_tg[i] = (half)0.0h;
@@ -3018,7 +3149,6 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    size_t ob_base = (size_t)eid * (size_t)N * (size_t)R_out;
     for (uint32_t i = tid; i < 2048u; i += 128u) {
         uint32_t m_l = i >> 6;
         uint32_t n_l = i & 63u;
@@ -3026,11 +3156,11 @@ _ZMOE_NAX_2P1P1_W2_SOURCE = r"""
         if (m_l < cnt && row < N) {
             uint16_t sl = unit_slots[sbase + m_l];
             float acc = C_tg[i];
-            for (uint32_t r = 0u; r < R_out; ++r) {
-                int32_t col = w2_outlier_cols[(size_t)eid * (size_t)R_out + r];
+            for (uint32_t r = 0u; r < eff_r_out; ++r) {
+                int32_t col = base_ocol[r];
                 if (col >= 0 && (uint32_t)col < K) {
                     float av = (float)act[(size_t)sl * (size_t)K + (size_t)col];
-                    acc = fma(av, (float)w2_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], acc);
+                    acc = fma(av, (float)base_oval[(size_t)row * (size_t)R_out + r], acc);
                 }
             }
             slot_out[(size_t)sl * (size_t)N + (size_t)row] = (T)(acc * (float)scores[sl]);
@@ -3134,7 +3264,7 @@ _ZMOE_NAX_DENSE_2P1P1_SOURCE = r"""
 _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
     uint32_t u = threadgroup_position_in_grid.y;
     int32_t raw_eid = unit_eids[u];
-    if (raw_eid < 0) return;
+    if (raw_eid == -1) return;
 
     uint32_t tg_n = threadgroup_position_in_grid.x;
     uint32_t tid = thread_index_in_threadgroup;
@@ -3146,15 +3276,67 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
     uint32_t TOP_K = params[2];
     uint32_t plane_mode = params[3];
     uint32_t R_out = params[4];
+    uint32_t arena_stride_u32 = params[5];
+    uint32_t arena_v2_mode = params[6];
 
     uint32_t n0 = tg_n * 32u + simd_id * 8u;
     uint32_t cnt = (uint32_t)unit_cnt[u];
     uint32_t sbase = u * 8u;
-    uint32_t eid = (uint32_t)raw_eid;
     uint32_t N2 = inter_dim * 2u;
     uint32_t k16 = K >> 4;
     uint32_t k32 = K >> 5;
     uint32_t n_groups = K >> 6;
+
+    bool from_arena = (raw_eid <= -2);
+    uint32_t eff_plane = from_arena ? ((arena_v2_mode != 0u) ? plane_mode : 0u) : plane_mode;
+    uint32_t eff_r_out = from_arena ? ((arena_v2_mode != 0u) ? R_out : 0u) : R_out;
+
+    const device uint32_t* base_hi;
+    const device uint32_t* base_mid;
+    const device uint32_t* base_lo1;
+    const device half* base_sc;
+    const device half* base_zr;
+    const device int32_t* base_ocol;
+    const device half* base_oval;
+    if (!from_arena) {
+        uint32_t eid = (uint32_t)raw_eid;
+        size_t e_base = (size_t)eid * (size_t)N2;
+        base_hi = w13_hi + e_base * (size_t)k16;
+        base_mid = w13_mid + e_base * (size_t)k32;
+        base_lo1 = w13_lo1 + e_base * (size_t)k32;
+        base_sc = w13_scales + e_base * (size_t)n_groups;
+        base_zr = w13_zeros + e_base * (size_t)n_groups;
+        base_ocol = w13_outlier_cols + (size_t)eid * (size_t)R_out;
+        base_oval = w13_outlier_vals + e_base * (size_t)R_out;
+    } else {
+        uint32_t ar_slot = (uint32_t)(-raw_eid - 2);
+        const device uint8_t* rec = (const device uint8_t*)(
+            arena_u32 + (size_t)ar_slot * (size_t)arena_stride_u32
+        );
+        size_t w13_hi_b = (size_t)N2 * (size_t)(K >> 2);
+        size_t w13_sc_b = (size_t)N2 * (size_t)(n_groups << 1);
+        base_hi = (const device uint32_t*)rec;
+        base_sc = (const device half*)(rec + w13_hi_b);
+        base_zr = (const device half*)(rec + w13_hi_b + w13_sc_b);
+        if (arena_v2_mode != 0u) {
+            size_t o_w2 = w13_hi_b + 2u * w13_sc_b;
+            size_t w2_hi_b = (size_t)K * (size_t)(inter_dim >> 2);
+            size_t w2_sc_b = (size_t)K * (size_t)((inter_dim >> 6) << 1);
+            size_t o_v2 = o_w2 + w2_hi_b + 2u * w2_sc_b;
+            size_t w13_mid_b = (size_t)N2 * (size_t)(K >> 3);
+            size_t w2_mid_b = (size_t)K * (size_t)(inter_dim >> 3);
+            base_mid = (const device uint32_t*)(rec + o_v2);
+            base_lo1 = (const device uint32_t*)(rec + o_v2 + w13_mid_b + w2_mid_b);
+            size_t o_ocol = o_v2 + 2u * w13_mid_b + 2u * w2_mid_b;
+            base_ocol = (const device int32_t*)(rec + o_ocol);
+            base_oval = (const device half*)(rec + o_ocol + (size_t)R_out * 4u);
+        } else {
+            base_mid = base_hi;
+            base_lo1 = base_hi;
+            base_ocol = w13_outlier_cols;
+            base_oval = w13_outlier_vals;
+        }
+    }
 
     threadgroup half tg_x[512];
     threadgroup half tg_wg[4][2][64];
@@ -3179,18 +3361,17 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
     float tot_g0 = 0.0f, tot_g1 = 0.0f;
     float tot_u0 = 0.0f, tot_u1 = 0.0f;
 
-    size_t e_base = (size_t)eid * (size_t)N2;
     size_t r_use = (size_t)(valid_row ? n_row : 0u);
-    const device uint32_t* wg_hi_row = w13_hi + (e_base + r_use) * (size_t)k16;
-    const device uint32_t* wu_hi_row = w13_hi + (e_base + r_use + inter_dim) * (size_t)k16;
-    const device uint32_t* wg_mid_row = w13_mid + (e_base + r_use) * (size_t)k32;
-    const device uint32_t* wu_mid_row = w13_mid + (e_base + r_use + inter_dim) * (size_t)k32;
-    const device uint32_t* wg_lo_row = w13_lo1 + (e_base + r_use) * (size_t)k32;
-    const device uint32_t* wu_lo_row = w13_lo1 + (e_base + r_use + inter_dim) * (size_t)k32;
-    const device half* wg_sc_row = w13_scales + (e_base + r_use) * (size_t)n_groups;
-    const device half* wu_sc_row = w13_scales + (e_base + r_use + inter_dim) * (size_t)n_groups;
-    const device half* wg_zr_row = w13_zeros + (e_base + r_use) * (size_t)n_groups;
-    const device half* wu_zr_row = w13_zeros + (e_base + r_use + inter_dim) * (size_t)n_groups;
+    const device uint32_t* wg_hi_row = base_hi + r_use * (size_t)k16;
+    const device uint32_t* wu_hi_row = base_hi + (r_use + inter_dim) * (size_t)k16;
+    const device uint32_t* wg_mid_row = base_mid + r_use * (size_t)k32;
+    const device uint32_t* wu_mid_row = base_mid + (r_use + inter_dim) * (size_t)k32;
+    const device uint32_t* wg_lo_row = base_lo1 + r_use * (size_t)k32;
+    const device uint32_t* wu_lo_row = base_lo1 + (r_use + inter_dim) * (size_t)k32;
+    const device half* wg_sc_row = base_sc + r_use * (size_t)n_groups;
+    const device half* wu_sc_row = base_sc + (r_use + inter_dim) * (size_t)n_groups;
+    const device half* wg_zr_row = base_zr + r_use * (size_t)n_groups;
+    const device half* wu_zr_row = base_zr + (r_use + inter_dim) * (size_t)n_groups;
 
     for (uint32_t g = 0u; g < n_groups; ++g) {
         if (c_load < cnt) {
@@ -3230,13 +3411,13 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
                 uint32_t um = valid_row ? wu_mid_row[ml_w_i] : 0u; \
                 uint32_t ul = valid_row ? wu_lo_row[ml_w_i] : 0u; \
                 tg_wg[simd_id][BUF_IDX][w_row * 8u + w_pair + 0u] = (half)fma( \
-                    zmoe_2p1p1_qeff(gh, gm, gl, k_abs + 0u, plane_mode), g_sc, g_zr); \
+                    zmoe_2p1p1_qeff(gh, gm, gl, k_abs + 0u, eff_plane), g_sc, g_zr); \
                 tg_wg[simd_id][BUF_IDX][w_row * 8u + w_pair + 1u] = (half)fma( \
-                    zmoe_2p1p1_qeff(gh, gm, gl, k_abs + 1u, plane_mode), g_sc, g_zr); \
+                    zmoe_2p1p1_qeff(gh, gm, gl, k_abs + 1u, eff_plane), g_sc, g_zr); \
                 tg_wu[simd_id][BUF_IDX][w_row * 8u + w_pair + 0u] = (half)fma( \
-                    zmoe_2p1p1_qeff(uh, um, ul, k_abs + 0u, plane_mode), u_sc, u_zr); \
+                    zmoe_2p1p1_qeff(uh, um, ul, k_abs + 0u, eff_plane), u_sc, u_zr); \
                 tg_wu[simd_id][BUF_IDX][w_row * 8u + w_pair + 1u] = (half)fma( \
-                    zmoe_2p1p1_qeff(uh, um, ul, k_abs + 1u, plane_mode), u_sc, u_zr); \
+                    zmoe_2p1p1_qeff(uh, um, ul, k_abs + 1u, eff_plane), u_sc, u_zr); \
             }
 
             ZMOE_DB_LOAD_W13(0u, 0u)
@@ -3271,21 +3452,16 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    size_t ob_base = (size_t)eid * (size_t)N2 * (size_t)R_out;
     if (c0 < cnt && (n0 + r0) < inter_dim) {
         uint16_t sl = unit_slots[sbase + c0];
         uint32_t tok = (uint32_t)sl / TOP_K;
         uint32_t row = n0 + r0;
-        for (uint32_t r = 0u; r < R_out; ++r) {
-            int32_t col = w13_outlier_cols[(size_t)eid * (size_t)R_out + r];
+        for (uint32_t r = 0u; r < eff_r_out; ++r) {
+            int32_t col = base_ocol[r];
             if (col >= 0 && (uint32_t)col < K) {
                 float xv = (float)x[(size_t)tok * (size_t)K + (size_t)col];
-                tot_g0 = fma(xv, (float)w13_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], tot_g0);
-                tot_u0 = fma(
-                    xv,
-                    (float)w13_outlier_vals[ob_base + (size_t)(row + inter_dim) * (size_t)R_out + r],
-                    tot_u0
-                );
+                tot_g0 = fma(xv, (float)base_oval[(size_t)row * (size_t)R_out + r], tot_g0);
+                tot_u0 = fma(xv, (float)base_oval[(size_t)(row + inter_dim) * (size_t)R_out + r], tot_u0);
             }
         }
         out[(size_t)sl * (size_t)inter_dim + (size_t)row] = (T)((tot_g0 / (1.0f + exp(-tot_g0))) * tot_u0);
@@ -3294,16 +3470,12 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W13_SOURCE = r"""
         uint16_t sl = unit_slots[sbase + c1];
         uint32_t tok = (uint32_t)sl / TOP_K;
         uint32_t row = n0 + r1;
-        for (uint32_t r = 0u; r < R_out; ++r) {
-            int32_t col = w13_outlier_cols[(size_t)eid * (size_t)R_out + r];
+        for (uint32_t r = 0u; r < eff_r_out; ++r) {
+            int32_t col = base_ocol[r];
             if (col >= 0 && (uint32_t)col < K) {
                 float xv = (float)x[(size_t)tok * (size_t)K + (size_t)col];
-                tot_g1 = fma(xv, (float)w13_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], tot_g1);
-                tot_u1 = fma(
-                    xv,
-                    (float)w13_outlier_vals[ob_base + (size_t)(row + inter_dim) * (size_t)R_out + r],
-                    tot_u1
-                );
+                tot_g1 = fma(xv, (float)base_oval[(size_t)row * (size_t)R_out + r], tot_g1);
+                tot_u1 = fma(xv, (float)base_oval[(size_t)(row + inter_dim) * (size_t)R_out + r], tot_u1);
             }
         }
         out[(size_t)sl * (size_t)inter_dim + (size_t)row] = (T)((tot_g1 / (1.0f + exp(-tot_g1))) * tot_u1);
@@ -3321,6 +3493,8 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
     uint32_t K = params[1];
     uint32_t plane_mode = params[2];
     uint32_t R_out = params[3];
+    uint32_t arena_stride_u32 = params[4];
+    uint32_t arena_v2_mode = params[5];
     uint32_t n0 = tg_n * 32u + simd_id * 8u;
 
     if (u == 0u && lane < 8u && (n0 + lane) < N) {
@@ -3331,14 +3505,67 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
     }
 
     int32_t raw_eid = unit_eids[u];
-    if (raw_eid < 0) return;
+    if (raw_eid == -1) return;
 
     uint32_t cnt = (uint32_t)unit_cnt[u];
     uint32_t sbase = u * 8u;
-    uint32_t eid = (uint32_t)raw_eid;
     uint32_t k16 = K >> 4;
     uint32_t k32 = K >> 5;
     uint32_t n_groups = K >> 6;
+
+    bool from_arena = (raw_eid <= -2);
+    uint32_t eff_plane = from_arena ? ((arena_v2_mode != 0u) ? plane_mode : 0u) : plane_mode;
+    uint32_t eff_r_out = from_arena ? ((arena_v2_mode != 0u) ? R_out : 0u) : R_out;
+
+    const device uint32_t* base_hi;
+    const device uint32_t* base_mid;
+    const device uint32_t* base_lo1;
+    const device half* base_sc;
+    const device half* base_zr;
+    const device int32_t* base_ocol;
+    const device half* base_oval;
+    if (!from_arena) {
+        uint32_t eid = (uint32_t)raw_eid;
+        size_t e_base = (size_t)eid * (size_t)N;
+        base_hi = w2_hi + e_base * (size_t)k16;
+        base_mid = w2_mid + e_base * (size_t)k32;
+        base_lo1 = w2_lo1 + e_base * (size_t)k32;
+        base_sc = w2_scales + e_base * (size_t)n_groups;
+        base_zr = w2_zeros + e_base * (size_t)n_groups;
+        base_ocol = w2_outlier_cols + (size_t)eid * (size_t)R_out;
+        base_oval = w2_outlier_vals + e_base * (size_t)R_out;
+    } else {
+        uint32_t ar_slot = (uint32_t)(-raw_eid - 2);
+        const device uint8_t* rec = (const device uint8_t*)(
+            arena_u32 + (size_t)ar_slot * (size_t)arena_stride_u32
+        );
+        size_t w13_hi_b = (size_t)(2u * K) * (size_t)(N >> 2);
+        size_t w13_sc_b = (size_t)(2u * K) * (size_t)((N >> 6) << 1);
+        size_t o_w2 = w13_hi_b + 2u * w13_sc_b;
+        size_t w2_hi_b = (size_t)N * (size_t)(K >> 2);
+        size_t w2_sc_b = (size_t)N * (size_t)(n_groups << 1);
+        base_hi = (const device uint32_t*)(rec + o_w2);
+        base_sc = (const device half*)(rec + o_w2 + w2_hi_b);
+        base_zr = (const device half*)(rec + o_w2 + w2_hi_b + w2_sc_b);
+        if (arena_v2_mode != 0u) {
+            size_t o_v2 = o_w2 + w2_hi_b + 2u * w2_sc_b;
+            size_t w13_mid_b = (size_t)(2u * K) * (size_t)(N >> 3);
+            size_t w2_mid_b = (size_t)N * (size_t)(K >> 3);
+            base_mid = (const device uint32_t*)(rec + o_v2 + w13_mid_b);
+            base_lo1 = (const device uint32_t*)(rec + o_v2 + 2u * w13_mid_b + w2_mid_b);
+            size_t o_w2_ocol = (
+                o_v2 + 2u * w13_mid_b + 2u * w2_mid_b
+                + (size_t)R_out * 4u + (size_t)(2u * K) * (size_t)R_out * 2u
+            );
+            base_ocol = (const device int32_t*)(rec + o_w2_ocol);
+            base_oval = (const device half*)(rec + o_w2_ocol + (size_t)R_out * 4u);
+        } else {
+            base_mid = base_hi;
+            base_lo1 = base_hi;
+            base_ocol = w2_outlier_cols;
+            base_oval = w2_outlier_vals;
+        }
+    }
 
     threadgroup half tg_a[512];
     threadgroup half tg_w[4][2][64];
@@ -3360,13 +3587,12 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
     uint32_t r1 = cell1 >> 3, c1 = cell1 & 7u;
     float tot0 = 0.0f, tot1 = 0.0f;
 
-    size_t e_base = (size_t)eid * (size_t)N;
     size_t r_use = (size_t)(valid_row ? n_row : 0u);
-    const device uint32_t* w_hi_row = w2_hi + (e_base + r_use) * (size_t)k16;
-    const device uint32_t* w_mid_row = w2_mid + (e_base + r_use) * (size_t)k32;
-    const device uint32_t* w_lo_row = w2_lo1 + (e_base + r_use) * (size_t)k32;
-    const device half* w_sc_row = w2_scales + (e_base + r_use) * (size_t)n_groups;
-    const device half* w_zr_row = w2_zeros + (e_base + r_use) * (size_t)n_groups;
+    const device uint32_t* w_hi_row = base_hi + r_use * (size_t)k16;
+    const device uint32_t* w_mid_row = base_mid + r_use * (size_t)k32;
+    const device uint32_t* w_lo_row = base_lo1 + r_use * (size_t)k32;
+    const device half* w_sc_row = base_sc + r_use * (size_t)n_groups;
+    const device half* w_zr_row = base_zr + r_use * (size_t)n_groups;
 
     for (uint32_t g = 0u; g < n_groups; ++g) {
         if (c_load < cnt) {
@@ -3399,9 +3625,9 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
                 uint32_t wm = valid_row ? w_mid_row[ml_w_i] : 0u; \
                 uint32_t wl = valid_row ? w_lo_row[ml_w_i] : 0u; \
                 tg_w[simd_id][BUF_IDX][w_row * 8u + w_pair + 0u] = (half)fma( \
-                    zmoe_2p1p1_qeff(wh, wm, wl, k_abs + 0u, plane_mode), w_sc, w_zr); \
+                    zmoe_2p1p1_qeff(wh, wm, wl, k_abs + 0u, eff_plane), w_sc, w_zr); \
                 tg_w[simd_id][BUF_IDX][w_row * 8u + w_pair + 1u] = (half)fma( \
-                    zmoe_2p1p1_qeff(wh, wm, wl, k_abs + 1u, plane_mode), w_sc, w_zr); \
+                    zmoe_2p1p1_qeff(wh, wm, wl, k_abs + 1u, eff_plane), w_sc, w_zr); \
             }
 
             ZMOE_DB_LOAD_W2(0u, 0u)
@@ -3431,15 +3657,14 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    size_t ob_base = (size_t)eid * (size_t)N * (size_t)R_out;
     if (c0 < cnt && (n0 + r0) < N) {
         uint16_t sl = unit_slots[sbase + c0];
         uint32_t row = n0 + r0;
-        for (uint32_t r = 0u; r < R_out; ++r) {
-            int32_t col = w2_outlier_cols[(size_t)eid * (size_t)R_out + r];
+        for (uint32_t r = 0u; r < eff_r_out; ++r) {
+            int32_t col = base_ocol[r];
             if (col >= 0 && (uint32_t)col < K) {
                 float av = (float)act[(size_t)sl * (size_t)K + (size_t)col];
-                tot0 = fma(av, (float)w2_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], tot0);
+                tot0 = fma(av, (float)base_oval[(size_t)row * (size_t)R_out + r], tot0);
             }
         }
         slot_out[(size_t)sl * (size_t)N + (size_t)row] = (T)(tot0 * (float)scores[sl]);
@@ -3447,11 +3672,11 @@ _ZMOE_DBUF_SIMDMAT_2P1P1_W2_SOURCE = r"""
     if (c1 < cnt && (n0 + r1) < N) {
         uint16_t sl = unit_slots[sbase + c1];
         uint32_t row = n0 + r1;
-        for (uint32_t r = 0u; r < R_out; ++r) {
-            int32_t col = w2_outlier_cols[(size_t)eid * (size_t)R_out + r];
+        for (uint32_t r = 0u; r < eff_r_out; ++r) {
+            int32_t col = base_ocol[r];
             if (col >= 0 && (uint32_t)col < K) {
                 float av = (float)act[(size_t)sl * (size_t)K + (size_t)col];
-                tot1 = fma(av, (float)w2_outlier_vals[ob_base + (size_t)row * (size_t)R_out + r], tot1);
+                tot1 = fma(av, (float)base_oval[(size_t)row * (size_t)R_out + r], tot1);
             }
         }
         slot_out[(size_t)sl * (size_t)N + (size_t)row] = (T)(tot1 * (float)scores[sl]);
@@ -3591,16 +3816,42 @@ _ZMOE_DBUF_SIMDMAT_DENSE_2P1P1_SOURCE = r"""
 """
 
 
-def _get_pack_mat32_kernel() -> Any:
-    k = _KERNEL_CACHE.get("pack_mat32")
+def _get_pack_mat32_kernel(*, allow_arena: bool = False) -> Any:
+    key = "pack_mat32_arena" if allow_arena else "pack_mat32"
+    k = _KERNEL_CACHE.get(key)
     if k is None:
+        src = (
+            _ZMOE_PACK_MAT32_UNITS_SOURCE.replace("raw_e >= 0", "raw_e != -1")
+            .replace("my_e >= 0", "my_e != -1")
+            .replace("tg_e[s] < 0", "tg_e[s] == -1")
+            if allow_arena
+            else _ZMOE_PACK_MAT32_UNITS_SOURCE
+        )
         k = mx.fast.metal_kernel(
-            name="zmoe_pack_mat32_units",
+            name="zmoe_pack_mat32_arena_units" if allow_arena else "zmoe_pack_mat32_units",
             input_names=["expert_ids", "scores", "params"],
             output_names=["unit_eids", "unit_slots", "unit_cnt", "inv_slots"],
-            source=_ZMOE_PACK_MAT32_UNITS_SOURCE,
+            source=src,
         )
-        _KERNEL_CACHE["pack_mat32"] = k
+        _KERNEL_CACHE[key] = k
+    return k
+
+
+def _get_pack_mat8_arena_kernel() -> Any:
+    k = _KERNEL_CACHE.get("pack_mat8_arena")
+    if k is None:
+        src = (
+            _ZMOE_PACK_MAT8_UNITS_SOURCE.replace("raw_e >= 0", "raw_e != -1")
+            .replace("my_e >= 0", "my_e != -1")
+            .replace("tg_e[s] < 0", "tg_e[s] == -1")
+        )
+        k = mx.fast.metal_kernel(
+            name="zmoe_pack_mat8_arena_units",
+            input_names=["expert_ids", "scores", "params"],
+            output_names=["unit_eids", "unit_slots", "unit_cnt", "inv_slots"],
+            source=src,
+        )
+        _KERNEL_CACHE["pack_mat8_arena"] = k
     return k
 
 
@@ -3621,6 +3872,7 @@ def _get_nax_2p1p1_w13_kernel() -> Any:
                 "w13_zeros",
                 "w13_outlier_cols",
                 "w13_outlier_vals",
+                "arena_u32",
                 "params",
             ],
             output_names=["out"],
@@ -3650,6 +3902,7 @@ def _get_nax_2p1p1_w2_kernel() -> Any:
                 "w2_zeros",
                 "w2_outlier_cols",
                 "w2_outlier_vals",
+                "arena_u32",
                 "params",
             ],
             output_names=["slot_out"],
@@ -3701,6 +3954,7 @@ def _get_dbuf_simdmat_2p1p1_w13_kernel() -> Any:
                 "w13_zeros",
                 "w13_outlier_cols",
                 "w13_outlier_vals",
+                "arena_u32",
                 "params",
             ],
             output_names=["out"],
@@ -3730,6 +3984,7 @@ def _get_dbuf_simdmat_2p1p1_w2_kernel() -> Any:
                 "w2_zeros",
                 "w2_outlier_cols",
                 "w2_outlier_vals",
+                "arena_u32",
                 "params",
             ],
             output_names=["slot_out"],
@@ -3780,6 +4035,9 @@ def metal_moe_2p1p1_forward(
     *,
     plane_mode: int = 2,
     backend: str | None = None,
+    arena_u32: Any | None = None,
+    arena_stride_u32: int = 0,
+    arena_v2_mode: int = 0,
     shared_out: Any | None = None,
     shared_gate_logit: Any | None = None,
     residual: Any | None = None,
@@ -3797,6 +4055,10 @@ def metal_moe_2p1p1_forward(
     num_slots = num_tok * top_k
     r_out = int(bank.num_outliers)
     p_mode = int(plane_mode)
+    has_arena = arena_u32 is not None and int(arena_stride_u32) > 0
+    arena_arg = arena_u32 if has_arena else _get_cached_dummy((1024,), mx.uint32)
+    stride_arg = int(arena_stride_u32) if has_arena else 0
+    v2_arg = int(arena_v2_mode) if has_arena else 0
 
     if num_slots > 1024:
         chunk_tok = max(4, 1024 // max(1, top_k))
@@ -3813,6 +4075,9 @@ def metal_moe_2p1p1_forward(
                 bank,
                 plane_mode=p_mode,
                 backend=backend,
+                arena_u32=arena_u32,
+                arena_stride_u32=arena_stride_u32,
+                arena_v2_mode=arena_v2_mode,
                 shared_out=sh_mat[s : s + chunk_tok] if sh_mat is not None else None,
                 shared_gate_logit=g_mat[s : s + chunk_tok] if g_mat is not None else None,
                 residual=r_mat[s : s + chunk_tok] if r_mat is not None else None,
@@ -3827,7 +4092,7 @@ def metal_moe_2p1p1_forward(
     use_nax = _resolve_nax_dispatch(num_tok, backend)
 
     if use_nax:
-        u_eids, u_slots, u_cnt, inv_s = _get_pack_mat32_kernel()(
+        u_eids, u_slots, u_cnt, inv_s = _get_pack_mat32_kernel(allow_arena=has_arena)(
             inputs=[e_flat, sc_flat, p_pack],
             template=[("T", x.dtype)],
             grid=(256, 1, 1),
@@ -3836,7 +4101,7 @@ def metal_moe_2p1p1_forward(
             output_dtypes=[mx.int32, mx.uint16, mx.uint16, mx.uint16],
         )
         n_tg_w13 = (inter_dim + 63) // 64
-        p_w13 = _get_params(inter_dim, k_dim, top_k, p_mode, r_out)
+        p_w13 = _get_params(inter_dim, k_dim, top_k, p_mode, r_out, stride_arg, v2_arg)
         (act_flat,) = _get_nax_2p1p1_w13_kernel()(
             inputs=[
                 x_2d,
@@ -3850,6 +4115,7 @@ def metal_moe_2p1p1_forward(
                 bank.w13_zeros,
                 bank.w13_outlier_cols,
                 bank.w13_outlier_vals,
+                arena_arg,
                 p_w13,
             ],
             template=[("T", x.dtype)],
@@ -3859,7 +4125,7 @@ def metal_moe_2p1p1_forward(
             output_dtypes=[x.dtype],
         )
         n_tg_w2 = (k_dim + 63) // 64
-        p_w2 = _get_params(k_dim, inter_dim, p_mode, r_out)
+        p_w2 = _get_params(k_dim, inter_dim, p_mode, r_out, stride_arg, v2_arg)
         (slot_out,) = _get_nax_2p1p1_w2_kernel()(
             inputs=[
                 act_flat,
@@ -3875,6 +4141,7 @@ def metal_moe_2p1p1_forward(
                 bank.w2_zeros,
                 bank.w2_outlier_cols,
                 bank.w2_outlier_vals,
+                arena_arg,
                 p_w2,
             ],
             template=[("T", x.dtype)],
@@ -3884,7 +4151,8 @@ def metal_moe_2p1p1_forward(
             output_dtypes=[x.dtype],
         )
     else:
-        u_eids, u_slots, u_cnt, inv_s = _get_pack_mat8_kernel()(
+        pack_k = _get_pack_mat8_arena_kernel() if has_arena else _get_pack_mat8_kernel()
+        u_eids, u_slots, u_cnt, inv_s = pack_k(
             inputs=[e_flat, sc_flat, p_pack],
             template=[("T", x.dtype)],
             grid=(256, 1, 1),
@@ -3893,7 +4161,7 @@ def metal_moe_2p1p1_forward(
             output_dtypes=[mx.int32, mx.uint16, mx.uint16, mx.uint16],
         )
         n_tg_w13 = (inter_dim + 31) // 32
-        p_w13 = _get_params(inter_dim, k_dim, top_k, p_mode, r_out)
+        p_w13 = _get_params(inter_dim, k_dim, top_k, p_mode, r_out, stride_arg, v2_arg)
         (act_flat,) = _get_dbuf_simdmat_2p1p1_w13_kernel()(
             inputs=[
                 x_2d,
@@ -3907,6 +4175,7 @@ def metal_moe_2p1p1_forward(
                 bank.w13_zeros,
                 bank.w13_outlier_cols,
                 bank.w13_outlier_vals,
+                arena_arg,
                 p_w13,
             ],
             template=[("T", x.dtype)],
@@ -3916,7 +4185,7 @@ def metal_moe_2p1p1_forward(
             output_dtypes=[x.dtype],
         )
         n_tg_w2 = (k_dim + 31) // 32
-        p_w2 = _get_params(k_dim, inter_dim, p_mode, r_out)
+        p_w2 = _get_params(k_dim, inter_dim, p_mode, r_out, stride_arg, v2_arg)
         (slot_out,) = _get_dbuf_simdmat_2p1p1_w2_kernel()(
             inputs=[
                 act_flat,
@@ -3932,6 +4201,7 @@ def metal_moe_2p1p1_forward(
                 bank.w2_zeros,
                 bank.w2_outlier_cols,
                 bank.w2_outlier_vals,
+                arena_arg,
                 p_w2,
             ],
             template=[("T", x.dtype)],
@@ -4020,6 +4290,7 @@ __all__ = [
     "metal_moe_2p1p1_forward",
     "metal_moe_2plus2_forward",
     "metal_w2_slot_sum_epilogue",
+    "pack_2p1p1_arena_record_np",
     "pack_matrix_2p1p1_g64_np",
     "select_metal_moe_bucket_kernel_deterministic",
     "set_metal_bucket_per_slot",

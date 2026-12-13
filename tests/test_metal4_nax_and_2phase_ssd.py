@@ -21,6 +21,7 @@ from zeromoe.kernels.apple_metal_moe import (
     build_metal_2p1p1_bank_from_numpy,
     metal_dense_2p1p1_matmul,
     metal_moe_2p1p1_forward,
+    pack_2p1p1_arena_record_np,
     pack_matrix_2p1p1_g64_np,
 )
 from zeromoe.runtime.expert_pool import TieredExpertPool
@@ -234,46 +235,92 @@ def test_metal_dense_2p1p1_prefill_with_outliers(backend: str) -> None:
 
 
 def test_metal_arena_2p1p1_nax_and_fallback() -> None:
-    """Verify `metal_moe_2p1p1_arena_forward` matches float32 reference on both NAX and fallback."""
+    """Verify `metal_moe_2p1p1_arena_forward` with mixed resident (`>=0`) and `DirectArena` (`<=-2`) slots."""
     rng = np.random.default_rng(91)
     num_e, m_tok, k_dim, inter_dim, top_k = 4, 8, 128, 128, 2
-    w13_packed = [
-        pack_matrix_2p1p1_g64_np((rng.standard_normal((2 * inter_dim, k_dim)) * 0.2).astype(np.float32), num_outliers=4)
-        for _ in range(num_e)
-    ]
-    w2_packed = [
-        pack_matrix_2p1p1_g64_np((rng.standard_normal((k_dim, inter_dim)) * 0.2).astype(np.float32), num_outliers=4)
-        for _ in range(num_e)
-    ]
-    bank = build_metal_2p1p1_bank_from_numpy(w13_packed, w2_packed, hidden_dim=k_dim, inter_dim=inter_dim)
+    w13_packed = []
+    w2_packed = []
+    for _ in range(num_e):
+        w13 = (rng.standard_normal((2 * inter_dim, k_dim)) * 0.2).astype(np.float32)
+        w2 = (rng.standard_normal((k_dim, inter_dim)) * 0.2).astype(np.float32)
+        w13[:, [5, 37, 71, 119]] *= 18.0
+        w2[:, [3, 29, 64, 102]] *= 18.0
+        w13_packed.append(pack_matrix_2p1p1_g64_np(w13, num_outliers=4))
+        w2_packed.append(pack_matrix_2p1p1_g64_np(w2, num_outliers=4))
+
+    bank = build_metal_2p1p1_bank_from_numpy(w13_packed[:2], w2_packed[:2], hidden_dim=k_dim, inter_dim=inter_dim)
     x_np = (rng.standard_normal((m_tok, k_dim)) * 0.5).astype(np.float16)
-    eids_np = rng.integers(0, num_e, size=(m_tok, top_k), dtype=np.int32)
+    # Mix resident experts (0, 1) and DirectArena slots (-2 -> arena slot 0, -3 -> arena slot 1)
+    logical_eids = np.array([[0, 2], [1, 3], [2, 3], [0, 2], [3, 1], [2, 0], [3, 2], [1, 3]], dtype=np.int32)
+    encoded_eids = np.where(logical_eids >= 2, -(logical_eids - 2 + 2), logical_eids).astype(np.int32)
     sc_np = rng.uniform(0.2, 0.8, size=(m_tok, top_k)).astype(np.float16)
 
     backends = ["simdgroup_matrix"]
     if detect_apple_metal_nax_support():
         backends.append("nax")
 
-    for be in backends:
-        y_mx = metal_moe_2p1p1_arena_forward(
-            mx.array(x_np),
-            mx.array(eids_np),
-            mx.array(sc_np),
-            bank,
-            plane_mode=1,
-            backend=be,
-        )
-        mx.eval(y_mx)
-        ref = metal_moe_2p1p1_forward(
-            mx.array(x_np),
-            mx.array(eids_np),
-            mx.array(sc_np),
-            bank,
-            plane_mode=1,
-            backend="simdgroup_matrix",
-        )
-        mx.eval(ref)
-        assert _rel_err(np.array(y_mx), np.array(ref)) < 1e-3
+    for include_v2 in (False, True):
+        rec2 = pack_2p1p1_arena_record_np(w13_packed[2], w2_packed[2], include_v2_planes=include_v2)
+        rec3 = pack_2p1p1_arena_record_np(w13_packed[3], w2_packed[3], include_v2_planes=include_v2)
+        stride_b = ((max(len(rec2), len(rec3)) + 15) // 16) * 16
+        arena_buf = np.zeros((2, stride_b), dtype=np.uint8)
+        arena_buf[0, : len(rec2)] = np.frombuffer(rec2, dtype=np.uint8)
+        arena_buf[1, : len(rec3)] = np.frombuffer(rec3, dtype=np.uint8)
+        arena_u32 = mx.array(arena_buf.view(np.uint32).reshape(-1))
+        arena_stride_u32 = stride_b // 4
+        arena_v2_mode = 1 if include_v2 else 0
+        arena_plane = 1 if include_v2 else 0
+
+        w13_refs = [
+            _dequant_2p1p1_ref(
+                w13_packed[e].hi,
+                w13_packed[e].mid,
+                w13_packed[e].lo1,
+                w13_packed[e].scales,
+                w13_packed[e].zeros,
+                w13_packed[e].outlier_cols if (e < 2 or include_v2) else np.zeros((0,), dtype=np.int32),
+                w13_packed[e].outlier_vals if (e < 2 or include_v2) else np.zeros((2 * inter_dim, 0), dtype=np.float16),
+                1 if e < 2 else arena_plane,
+            )
+            for e in range(num_e)
+        ]
+        w2_refs = [
+            _dequant_2p1p1_ref(
+                w2_packed[e].hi,
+                w2_packed[e].mid,
+                w2_packed[e].lo1,
+                w2_packed[e].scales,
+                w2_packed[e].zeros,
+                w2_packed[e].outlier_cols if (e < 2 or include_v2) else np.zeros((0,), dtype=np.int32),
+                w2_packed[e].outlier_vals if (e < 2 or include_v2) else np.zeros((k_dim, 0), dtype=np.float16),
+                1 if e < 2 else arena_plane,
+            )
+            for e in range(num_e)
+        ]
+        ref_out = np.zeros((m_tok, k_dim), dtype=np.float32)
+        x_f32 = x_np.astype(np.float32)
+        for t in range(m_tok):
+            for s in range(top_k):
+                e = int(logical_eids[t, s])
+                gate = x_f32[t] @ w13_refs[e][:inter_dim].T
+                up = x_f32[t] @ w13_refs[e][inter_dim:].T
+                y = (_silu(gate) * up) @ w2_refs[e].T
+                ref_out[t] += y * float(sc_np[t, s])
+
+        for be in backends:
+            y_mx = metal_moe_2p1p1_arena_forward(
+                mx.array(x_np),
+                mx.array(encoded_eids),
+                mx.array(sc_np),
+                bank,
+                arena_u32=arena_u32,
+                arena_stride_u32=arena_stride_u32,
+                plane_mode=1,
+                arena_v2_mode=arena_v2_mode,
+                backend=be,
+            )
+            mx.eval(y_mx)
+            assert _rel_err(np.array(y_mx), ref_out) < 1e-3
 
 
 def test_two_phase_512kb_w13_first_and_atomic_epoch_cancel(tmp_path: Path) -> None:
@@ -302,7 +349,8 @@ def test_two_phase_512kb_w13_first_and_atomic_epoch_cancel(tmp_path: Path) -> No
     tasks = [(0, 2, 0), (1, 5, 1)]
     ep1 = pf.submit_two_phase(arena, tasks, w13_bytes)
     assert ep1 == 1
-    pa_bytes = pf.wait_phase_a()
+    pa_bytes, pa_cancelled = pf.wait_phase_a()
+    assert not pa_cancelled
     assert pa_bytes >= 2 * w13_bytes
     assert pf.phase_a_completed_epoch() >= ep1
     # Verify Phase A w13 data is already valid in arena!
@@ -315,20 +363,26 @@ def test_two_phase_512kb_w13_first_and_atomic_epoch_cancel(tmp_path: Path) -> No
     assert arena.read_slot_bytes(0, record_bytes) == expected[(0, 2)]
     assert arena.read_slot_bytes(1, record_bytes) == expected[(1, 5)]
 
-    # 2. Atomic cancellation epoch aborts remaining 512 KiB chunks
+    # 2. Atomic cancellation epoch aborts remaining 512 KiB chunks & wait_phase_a surfaces cancel + resets acc_bytes
     big_tasks = [(l_i, e_i, e_i) for l_i in range(2) for e_i in range(4)]
     ep2 = pf.submit_two_phase(arena, big_tasks, w13_bytes)
     pf.cancel_stale_prefetch(ep2)
+    pa_bytes2, pa_cancelled2 = pf.wait_phase_a()
+    assert pa_cancelled2 is True
+    assert pa_bytes2 < len(big_tasks) * record_bytes
     cancelled_bytes = pf.wait()
     assert pf.was_cancelled() is True
     assert cancelled_bytes < len(big_tasks) * record_bytes
 
-    # 3. Subsequent non-cancelled wave completes cleanly
+    # 3. Subsequent non-cancelled wave completes cleanly and does not inherit prior acc_bytes
     ep3 = pf.submit_two_phase(arena, [(1, 7, 3)], w13_bytes)
     assert ep3 > ep2
+    pa_bytes3, pa_cancelled3 = pf.wait_phase_a()
+    assert pa_cancelled3 is False
+    assert pa_bytes3 <= record_bytes
     n3 = pf.wait()
     assert pf.was_cancelled() is False
-    assert n3 >= record_bytes
+    assert n3 == record_bytes
     assert arena.read_slot_bytes(3, record_bytes) == expected[(1, 7)]
 
 
@@ -439,3 +493,85 @@ def test_multi_ssd_raid0_striping_reader_and_pool(tmp_path: Path) -> None:
     pool.wait_direct_prefetch()
     assert pool.hi_arena.read_slot_bytes(0, layout.hi_record_bytes) == hi_records[(2, 4)][: layout.hi_record_bytes]
     assert pool.hi_arena.read_slot_bytes(1, layout.hi_record_bytes) == hi_records[(1, 1)][: layout.hi_record_bytes]
+
+
+def test_cancelled_prefetch_rolls_back_slru_residency(tmp_path: Path) -> None:
+    """Verify cancelled `submit_direct_prefetch` rolls back SLRU slots so step resolution treats them as misses."""
+    num_layers, num_experts = 2, 6
+    hidden_dim, inter_dim = 64, 64
+    layout = ExpertRecordLayout.from_dims(hidden_dim, inter_dim)
+    rng = np.random.default_rng(515)
+
+    slab_dir = tmp_path / "slab"
+    slab_dir.mkdir(parents=True)
+    manifest = ZMoeManifest(
+        format_version="zmoe-2plus2-v1",
+        model_id="test-cancel-slru",
+        model_type="qwen3_5_moe",
+        num_layers=num_layers,
+        num_experts=num_experts,
+        top_k=2,
+        hidden_dim=hidden_dim,
+        moe_inter_dim=inter_dim,
+        group_size=64,
+        layout={},
+        skipped_multimodal_tensors=0,
+        classified_tensor_count=0,
+        profile="M",
+    )
+    manifest.save(slab_dir)
+
+    hi_records: dict[tuple[int, int], bytes] = {}
+    with (slab_dir / "experts_hi.bin").open("wb") as f_hi, (slab_dir / "experts_lo.bin").open("wb") as f_lo:
+        for l_i in range(num_layers):
+            for e_i in range(num_experts):
+                w13 = rng.standard_normal((2 * inter_dim, hidden_dim)).astype(np.float32)
+                w2 = rng.standard_normal((hidden_dim, inter_dim)).astype(np.float32)
+                hi_rec, lo_rec = pack_single_expert_record(w13, w2, layout)
+                hi_records[(l_i, e_i)] = hi_rec
+                f_hi.write(hi_rec)
+                f_lo.write(lo_rec)
+
+    pool = TieredExpertPool(
+        slab_dir,
+        hot_slots_per_layer=0,
+        warm_slots_per_layer=0,
+        use_direct_arena=True,
+        direct_arena_slots=16,
+    )
+    free_before = len(pool._direct_free_slots)
+    n_pf = pool.submit_direct_prefetch(1, [2, 4])
+    assert n_pf == 2
+    # Pending wave must not be marked resident before completion!
+    assert not pool._has_direct_cached((1, 2))
+    assert not pool._has_direct_cached((1, 4))
+    lut_inflight = pool.get_direct_arena_enc_lut(1)
+    assert lut_inflight[2] == -1 and lut_inflight[4] == -1
+
+    pool.cancel_stale_prefetch()
+    pa_bytes, pa_cancelled = pool.wait_direct_prefetch_phase_a()
+    assert pa_cancelled is True
+    assert pa_bytes >= 0
+    pool.wait_direct_prefetch()
+
+    # After cancellation rollback: 0 cached, all free slots restored, LUT reports -1
+    assert not pool._has_direct_cached((1, 2))
+    assert not pool._has_direct_cached((1, 4))
+    assert len(pool._direct_free_slots) == free_before
+    lut_after = pool.get_direct_arena_enc_lut(1)
+    assert lut_after[2] == -1 and lut_after[4] == -1
+    assert pool.layer_is_fully_arena_resident(1) is False
+
+    # Step resolution must treat (1, 2) and (1, 4) as misses (0 prefetch hits) and load valid slab bytes
+    enc, _ = pool.resolve_step_experts_direct_arena(
+        1,
+        np.array([[2, 4]], dtype=np.int32),
+        np.array([[0.6, 0.4]], dtype=np.float32),
+    )
+    assert pool.telemetry.async_prefetch_hits == 0
+    assert pool.telemetry.async_prefetch_misses == 2
+    slot_2 = int(-enc[0, 0] - 2)
+    slot_4 = int(-enc[0, 1] - 2)
+    assert slot_2 >= 0 and slot_4 >= 0 and slot_2 != slot_4
+    assert pool.hi_arena.read_slot_bytes(slot_2, layout.hi_record_bytes) == hi_records[(1, 2)][: layout.hi_record_bytes]
+    assert pool.hi_arena.read_slot_bytes(slot_4, layout.hi_record_bytes) == hi_records[(1, 4)][: layout.hi_record_bytes]

@@ -536,7 +536,7 @@ impl PyDirectArenaPrefetcher {
         py.allow_threads(|| self.inner.submit_two_phase(&arena.inner, tasks, w13_bytes))
     }
 
-    fn wait_phase_a(&self, py: Python<'_>) -> PyResult<usize> {
+    fn wait_phase_a(&self, py: Python<'_>) -> PyResult<(usize, bool)> {
         py.allow_threads(|| self.inner.wait_phase_a())
             .map_err(|e| PyIOError::new_err(e.to_string()))
     }

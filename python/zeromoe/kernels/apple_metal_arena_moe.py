@@ -925,6 +925,7 @@ def metal_moe_2p1p1_arena_forward(
     arena_stride_u32: int = 0,
     *,
     plane_mode: int = 2,
+    arena_v2_mode: int = 0,
     backend: str | None = None,
     shared_out: Any | None = None,
     shared_gate_logit: Any | None = None,
@@ -933,7 +934,6 @@ def metal_moe_2p1p1_arena_forward(
     """Unified `.zmoe v2` `2+1+1` + `FP16` outlier Arena forward (`Metal 4 NAX` or `simdgroup_matrix`)."""
     if not HAS_MLX:
         raise RuntimeError("MLX is required for metal_moe_2p1p1_arena_forward")
-    _ = (arena_u32, arena_stride_u32)
     eids_mx = encoded_ids if not isinstance(encoded_ids, np.ndarray) else mx.array(encoded_ids, dtype=mx.int32)
     sc_mx = scores if not isinstance(scores, np.ndarray) else mx.array(scores, dtype=x.dtype)
     return metal_moe_2p1p1_forward(
@@ -943,6 +943,9 @@ def metal_moe_2p1p1_arena_forward(
         bank,
         plane_mode=plane_mode,
         backend=backend,
+        arena_u32=arena_u32,
+        arena_stride_u32=arena_stride_u32,
+        arena_v2_mode=arena_v2_mode,
         shared_out=shared_out,
         shared_gate_logit=shared_gate_logit,
         residual=residual,
