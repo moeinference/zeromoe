@@ -1,6 +1,7 @@
 //! PyO3 Python Bindings for `zeromoe._rs` (`ZeroMoE` Rust Systems Core).
 
 pub mod bitplane_simd;
+pub mod kv_spill;
 pub mod lfu_radix;
 pub mod nvme_pool;
 pub mod ple_mmap;
@@ -15,6 +16,10 @@ use bitplane_simd::{
     dequant_cold_hi2_g64_f32, dequant_int4_g64_f32, merge_hi_lo_words_to_int4, pack_2plus2_g64_f32,
     pack_int4_g64_f32, pack_moe_octa_units, pack_q1_g128_f32, pack_q1_g128_from_int4_g64,
     repack_mlx_q4_switch_layer,
+};
+use kv_spill::{
+    compress_f32_to_bf16, decompress_bf16_to_f32, dequantize_int8_rowwise_f32, hash_token_prefix,
+    quantize_int8_rowwise_f32, PagedStateSpillStore, DEFAULT_MAX_DISK_BYTES,
 };
 use lfu_radix::{HybridRadixIndex, OnlineLfuTracker};
 use nvme_pool::{AlignedArena, AsyncSlabPrefetcher, DirectArenaPrefetcher, NvmeSlabFile, StageBankPacker};
@@ -917,6 +922,213 @@ fn py_pack_moe_octa_units<'py>(
     ))
 }
 
+#[pyfunction]
+fn py_hash_token_prefix(tokens: Vec<u32>) -> u64 {
+    hash_token_prefix(&tokens)
+}
+
+#[pyfunction]
+fn py_quantize_int8_rowwise_f32<'py>(
+    py: Python<'py>,
+    weights_f32_bytes: &[u8],
+    num_rows: usize,
+    row_dim: usize,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    if row_dim == 0 {
+        return Err(PyValueError::new_err("row_dim must be > 0"));
+    }
+    let expected = num_rows
+        .checked_mul(row_dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| PyValueError::new_err("num_rows * row_dim overflow"))?;
+    if weights_f32_bytes.len() != expected {
+        return Err(PyValueError::new_err("weights_f32_bytes size mismatch"));
+    }
+    let (q_bytes, scales) = if (weights_f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let slice = bytes_as_f32(weights_f32_bytes)?;
+        py.allow_threads(|| quantize_int8_rowwise_f32(slice, num_rows, row_dim))
+    } else {
+        let mut owned = vec![0.0f32; num_rows * row_dim];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_f32_bytes.as_ptr(),
+                owned.as_mut_ptr() as *mut u8,
+                weights_f32_bytes.len(),
+            );
+        }
+        py.allow_threads(|| quantize_int8_rowwise_f32(&owned, num_rows, row_dim))
+    };
+    Ok((PyBytes::new(py, &q_bytes), slice_to_pybytes(py, &scales)))
+}
+
+#[pyfunction]
+fn py_dequantize_int8_rowwise_f32<'py>(
+    py: Python<'py>,
+    q_i8_bytes: &[u8],
+    scales_f32_bytes: &[u8],
+    num_rows: usize,
+    row_dim: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if row_dim == 0 {
+        return Err(PyValueError::new_err("row_dim must be > 0"));
+    }
+    let expected_q = num_rows
+        .checked_mul(row_dim)
+        .ok_or_else(|| PyValueError::new_err("num_rows * row_dim overflow"))?;
+    if q_i8_bytes.len() != expected_q || scales_f32_bytes.len() != num_rows * 4 {
+        return Err(PyValueError::new_err("q_i8_bytes or scales_f32_bytes size mismatch"));
+    }
+    let out = if (scales_f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let sc = bytes_as_f32(scales_f32_bytes)?;
+        py.allow_threads(|| dequantize_int8_rowwise_f32(q_i8_bytes, sc, num_rows, row_dim))
+    } else {
+        let mut sc_owned = vec![0.0f32; num_rows];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                scales_f32_bytes.as_ptr(),
+                sc_owned.as_mut_ptr() as *mut u8,
+                scales_f32_bytes.len(),
+            );
+        }
+        py.allow_threads(|| dequantize_int8_rowwise_f32(q_i8_bytes, &sc_owned, num_rows, row_dim))
+    };
+    Ok(slice_to_pybytes(py, &out))
+}
+
+#[pyfunction]
+fn py_compress_f32_to_bf16<'py>(py: Python<'py>, f32_bytes: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    if f32_bytes.len() % 4 != 0 {
+        return Err(PyValueError::new_err("f32_bytes length must be a multiple of 4"));
+    }
+    let out = if (f32_bytes.as_ptr() as usize) % 4 == 0 {
+        let slice = bytes_as_f32(f32_bytes)?;
+        py.allow_threads(|| compress_f32_to_bf16(slice))
+    } else {
+        let mut owned = vec![0.0f32; f32_bytes.len() / 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(f32_bytes.as_ptr(), owned.as_mut_ptr() as *mut u8, f32_bytes.len());
+        }
+        py.allow_threads(|| compress_f32_to_bf16(&owned))
+    };
+    Ok(slice_to_pybytes(py, &out))
+}
+
+#[pyfunction]
+fn py_decompress_bf16_to_f32<'py>(py: Python<'py>, bf16_bytes: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    if bf16_bytes.len() % 2 != 0 {
+        return Err(PyValueError::new_err("bf16_bytes length must be a multiple of 2"));
+    }
+    let out = if (bf16_bytes.as_ptr() as usize) % 2 == 0 {
+        let slice = bytes_as_u16(bf16_bytes)?;
+        py.allow_threads(|| decompress_bf16_to_f32(slice))
+    } else {
+        let mut owned = vec![0u16; bf16_bytes.len() / 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(bf16_bytes.as_ptr(), owned.as_mut_ptr() as *mut u8, bf16_bytes.len());
+        }
+        py.allow_threads(|| decompress_bf16_to_f32(&owned))
+    };
+    Ok(slice_to_pybytes(py, &out))
+}
+
+#[pyclass(name = "PagedStateSpillStore")]
+pub struct PyPagedStateSpillStore {
+    inner: PagedStateSpillStore,
+}
+
+#[pymethods]
+impl PyPagedStateSpillStore {
+    #[new]
+    #[pyo3(signature = (cache_dir, max_disk_bytes=DEFAULT_MAX_DISK_BYTES, nocache=true))]
+    fn new(cache_dir: String, max_disk_bytes: usize, nocache: bool) -> PyResult<Self> {
+        let inner = PagedStateSpillStore::open(&PathBuf::from(cache_dir), max_disk_bytes, nocache)
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn slab_path(&self) -> String {
+        self.inner.slab_path().to_string_lossy().into_owned()
+    }
+
+    fn direct_active(&self) -> bool {
+        self.inner.direct_active()
+    }
+
+    fn max_disk_bytes(&self) -> usize {
+        self.inner.max_disk_bytes()
+    }
+
+    fn used_disk_bytes(&self) -> usize {
+        self.inner.used_disk_bytes()
+    }
+
+    fn high_water_bytes(&self) -> usize {
+        self.inner.high_water_bytes()
+    }
+
+    fn num_entries(&self) -> usize {
+        self.inner.num_entries()
+    }
+
+    fn free_extent_count(&self) -> usize {
+        self.inner.free_extent_count()
+    }
+
+    fn evicted_entries(&self) -> u64 {
+        self.inner.evicted_entries()
+    }
+
+    fn total_bytes_written(&self) -> u64 {
+        self.inner.total_bytes_written()
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        self.inner.total_bytes_read()
+    }
+
+    fn put(&self, py: Python<'_>, prefix_hash: u64, payload: &[u8]) -> PyResult<bool> {
+        py.allow_threads(|| self.inner.put(prefix_hash, payload))
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    fn put_prefix(&self, py: Python<'_>, tokens: Vec<u32>, payload: &[u8]) -> PyResult<(bool, u64)> {
+        py.allow_threads(|| self.inner.put_prefix(&tokens, payload))
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    fn get<'py>(&self, py: Python<'py>, prefix_hash: u64) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let maybe_raw = py
+            .allow_threads(|| self.inner.get(prefix_hash))
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(maybe_raw.map(|v| PyBytes::new(py, &v)))
+    }
+
+    fn contains(&self, prefix_hash: u64) -> bool {
+        self.inner.contains(prefix_hash)
+    }
+
+    fn touch(&self, prefix_hash: u64) -> bool {
+        self.inner.touch(prefix_hash)
+    }
+
+    fn remove(&self, prefix_hash: u64) -> bool {
+        self.inner.remove(prefix_hash)
+    }
+
+    fn entry_info(&self, prefix_hash: u64) -> Option<(u64, usize, usize)> {
+        self.inner.entry_info(prefix_hash)
+    }
+
+    fn match_longest_prefix(&self, py: Python<'_>, query_tokens: Vec<u32>) -> Option<(usize, u64)> {
+        py.allow_threads(|| self.inner.match_longest_prefix(&query_tokens))
+    }
+
+    fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.clear())
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+}
+
 #[pymodule]
 fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = (bytes_as_u32, bytes_as_u16);
@@ -929,6 +1141,11 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dequant_cold_hi2_g64, m)?)?;
     m.add_function(wrap_pyfunction!(py_pack_q1_g128, m)?)?;
     m.add_function(wrap_pyfunction!(py_pack_q1_g128_from_int4_g64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_hash_token_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(py_quantize_int8_rowwise_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dequantize_int8_rowwise_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(py_compress_f32_to_bf16, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decompress_bf16_to_f32, m)?)?;
     m.add_class::<PyAlignedArena>()?;
     m.add_class::<PyStageBankPacker>()?;
     m.add_class::<PyNvmeSlabReader>()?;
@@ -938,5 +1155,7 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPleMmapTable>()?;
     m.add_class::<PyOnlineLfuTracker>()?;
     m.add_class::<PyHybridRadixIndex>()?;
+    m.add_class::<PyPagedStateSpillStore>()?;
+    m.add("PyPagedStateSpillStore", m.getattr("PagedStateSpillStore")?)?;
     Ok(())
 }
