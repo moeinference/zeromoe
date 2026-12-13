@@ -145,8 +145,10 @@ if HAS_TRITON:
         u_max,
         top_k,
         MAX_SLOTS: tl.constexpr,
+        ALLOW_HOT: tl.constexpr = True,
+        ALLOW_COLD: tl.constexpr = True,
     ) -> None:
-        """1-CTA zero-sync MixMoE bitmask compaction for Hot-4b (`t_code >= 0`) and Cold-2b (`t_code <= -2`)."""
+        """1-CTA zero-sync MixMoE bitmask compaction for Hot-4b (`t_code >= 0`) and Cold (`t_code <= -2`)."""
         offs_s = tl.arange(0, MAX_SLOTS)
         valid_s = offs_s < num_slots
         eids = tl.load(expert_ids_ptr + offs_s, mask=valid_s, other=-1).to(tl.int32)
@@ -156,7 +158,8 @@ if HAS_TRITON:
         safe_eids = tl.where(in_range, eids, 0)
         t_code = tl.where(in_range, tl.load(tier_map_ptr + safe_eids), -1)
 
-        active = in_range & (t_code != -1)
+        tier_ok = ((t_code >= 0) & ALLOW_HOT) | ((t_code <= -2) & ALLOW_COLD)
+        active = in_range & tier_ok
         eids_clean = tl.where(active, eids, -1)
         same = (eids_clean[:, None] == eids_clean[None, :]) & active[:, None] & active[None, :]
         earlier = offs_s[None, :] < offs_s[:, None]
@@ -417,6 +420,409 @@ if HAS_TRITON:
             weighted,
             mask=active_m[:, None] & mask_n[None, :],
         )
+
+    @triton.jit
+    def _monomoe_fused_smem_kernel(
+        x_ptr,
+        unique_tcode_ptr,
+        tok_mask_ptr,
+        u_slots_ptr,
+        u_scores_ptr,
+        hot_w13_ptr,
+        hot_s13_ptr,
+        hot_z13_ptr,
+        hot_w2_ptr,
+        hot_s2_ptr,
+        hot_z2_ptr,
+        cold_w13_ptr,
+        cold_s13_ptr,
+        cold_z13_ptr,
+        cold_mid_w13_ptr,
+        cold_w2_ptr,
+        cold_s2_ptr,
+        cold_z2_ptr,
+        cold_mid_w2_ptr,
+        hot_w13_out_idx_ptr,
+        hot_w13_out_w_ptr,
+        hot_w2_out_idx_ptr,
+        hot_w2_out_w_ptr,
+        cold_w13_out_idx_ptr,
+        cold_w13_out_w_ptr,
+        cold_w2_out_idx_ptr,
+        cold_w2_out_w_ptr,
+        out_ptr,
+        M_actual,
+        INTER: tl.constexpr,
+        K: tl.constexpr,
+        N_INTER_GROUPS: tl.constexpr,
+        N_INTER_GROUPS_PAD: tl.constexpr,
+        BLOCK_N2: tl.constexpr,
+        K_OUT: tl.constexpr,
+        K_OUT_PAD: tl.constexpr,
+        HAS_COLD_MID: tl.constexpr,
+        USE_GAUSSIAN_LUT: tl.constexpr,
+        HAS_HOT_OUT_13: tl.constexpr,
+        HAS_COLD_OUT_13: tl.constexpr,
+        HAS_HOT_OUT_2: tl.constexpr,
+        HAS_COLD_OUT_2: tl.constexpr,
+        WRITE_SLOTS: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Single-launch persistent SMEM MonoMoE (`W13 + SwiGLU + W2`) for `M=1..16`, `INTER <= 1024`.
+
+        Keeps intermediate `[INTER, 16]` SwiGLU activations in registers/SMEM (`0` intermediate HBM I/O)
+        and supports `Hot-4b`, `Cold-2b` (`+1.5*s` or Gaussian LUT `{2.45, 5.85, 9.15, 12.55}`),
+        `Cold-3b` (`Hi+Mid` `2*(2*hi+mid)+0.5`), and optional `FP16` outlier column gather-add.
+        """
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        u_idx = tl.program_id(0)
+
+        t_code = tl.load(unique_tcode_ptr + u_idx)
+        if t_code == -1:
+            return
+        tmask = tl.load(tok_mask_ptr + u_idx)
+        if tmask == 0:
+            return
+
+        offs_m = tl.arange(0, 16)
+        active_m = (((tmask >> offs_m) & 1) != 0) & (offs_m < M_actual)
+        slots_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=active_m, other=0)
+        scores_m = tl.load(u_scores_ptr + u_idx * 16 + offs_m, mask=active_m, other=0.0).to(tl.float32)
+
+        hot_slot = tl.where(t_code >= 0, t_code, 0).to(tl.int64)
+        cold_slot = tl.where(t_code < 0, -(t_code + 2), 0).to(tl.int64)
+
+        x_out_buf = tl.zeros((K_OUT_PAD, 16), dtype=tl.float32)
+        if (HAS_HOT_OUT_13 and (t_code >= 0)) or (HAS_COLD_OUT_13 and (t_code < 0)):
+            offs_ko = tl.arange(0, K_OUT_PAD)
+            for ko in range(0, K_OUT):
+                if HAS_HOT_OUT_13 and (t_code >= 0):
+                    col_j = tl.load(hot_w13_out_idx_ptr + hot_slot * K_OUT + ko)
+                else:
+                    col_j = tl.load(cold_w13_out_idx_ptr + cold_slot * K_OUT + ko)
+                if col_j >= 0 and col_j < K:
+                    xv = tl.load(x_ptr + offs_m * K + col_j, mask=active_m, other=0.0).to(tl.float32)
+                    x_out_buf = tl.where((offs_ko == ko)[:, None], xv[None, :], x_out_buf)
+
+        n2: tl.constexpr = INTER * 2
+        n_groups_k: tl.constexpr = K // 64
+        offs_k = tl.arange(0, 64)
+        offs_64 = tl.arange(0, 64)
+        offs_ig = tl.arange(0, N_INTER_GROUPS_PAD)
+        act_all = tl.zeros((N_INTER_GROUPS_PAD, 64, 16), dtype=COMPUTE_DT)
+
+        # Phase 1: W13 + SwiGLU -> keep [N_INTER_GROUPS_PAD, 64, 16] in registers/SMEM
+        for g_i in range(0, N_INTER_GROUPS):
+            offs_n = g_i * 64 + offs_64
+            mask_n = offs_n < INTER
+            offs_u = offs_n + INTER
+
+            acc_g = tl.zeros((64, 16), dtype=tl.float32)
+            acc_u = tl.zeros((64, 16), dtype=tl.float32)
+
+            if t_code >= 0:
+                k_words: tl.constexpr = K // 8
+                w_base = hot_slot * (n2 * k_words)
+                s_base = hot_slot * (n2 * n_groups_k)
+                offs_w4 = tl.arange(0, 8)
+                shifts4 = tl.arange(0, 8) * 4
+
+                for g in range(0, n_groups_k):
+                    x_tile = tl.load(
+                        x_ptr + offs_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                        mask=active_m[:, None],
+                        other=0.0,
+                    ).to(COMPUTE_DT)
+                    x_sum = tl.sum(x_tile.to(tl.float32), axis=1)
+                    x_t = tl.trans(x_tile)
+
+                    col_w = (g * 8 + offs_w4)[None, :]
+                    pg = tl.load(
+                        hot_w13_ptr + w_base + offs_n[:, None] * k_words + col_w, mask=mask_n[:, None], other=0
+                    )
+                    pu = tl.load(
+                        hot_w13_ptr + w_base + offs_u[:, None] * k_words + col_w, mask=mask_n[:, None], other=0
+                    )
+
+                    qg = tl.reshape(((pg[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (64, 64))
+                    qu = tl.reshape(((pu[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (64, 64))
+
+                    dg = tl.dot(qg, x_t)
+                    du = tl.dot(qu, x_t)
+
+                    sg = tl.load(hot_s13_ptr + s_base + offs_n * n_groups_k + g, mask=mask_n, other=0.0).to(tl.float32)
+                    zg = tl.load(hot_z13_ptr + s_base + offs_n * n_groups_k + g, mask=mask_n, other=0.0).to(tl.float32)
+                    su = tl.load(hot_s13_ptr + s_base + offs_u * n_groups_k + g, mask=mask_n, other=0.0).to(tl.float32)
+                    zu = tl.load(hot_z13_ptr + s_base + offs_u * n_groups_k + g, mask=mask_n, other=0.0).to(tl.float32)
+
+                    acc_g += dg * sg[:, None] + zg[:, None] * x_sum[None, :]
+                    acc_u += du * su[:, None] + zu[:, None] * x_sum[None, :]
+            else:
+                k_words2: tl.constexpr = K // 16
+                w_base = cold_slot * (n2 * k_words2)
+                s_base = cold_slot * (n2 * n_groups_k)
+                offs_w2 = tl.arange(0, 4)
+                shifts2 = tl.arange(0, 16) * 2
+                k_words1: tl.constexpr = K // 32
+                w1_base = cold_slot * (n2 * k_words1)
+                offs_w1 = tl.arange(0, 2)
+                shifts1 = tl.arange(0, 32)
+
+                for g in range(0, n_groups_k):
+                    x_tile = tl.load(
+                        x_ptr + offs_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                        mask=active_m[:, None],
+                        other=0.0,
+                    ).to(COMPUTE_DT)
+                    x_sum = tl.sum(x_tile.to(tl.float32), axis=1)
+                    x_t = tl.trans(x_tile)
+
+                    col_w = (g * 4 + offs_w2)[None, :]
+                    pg = tl.load(
+                        cold_w13_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                    )
+                    pu = tl.load(
+                        cold_w13_ptr + w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                    )
+                    q_hi_g = tl.reshape((pg[:, :, None] >> shifts2[None, None, :]) & 0x3, (64, 64))
+                    q_hi_u = tl.reshape((pu[:, :, None] >> shifts2[None, None, :]) & 0x3, (64, 64))
+
+                    sg_r = tl.load(cold_s13_ptr + s_base + offs_n * n_groups_k + g, mask=mask_n, other=0.0).to(
+                        tl.float32
+                    )
+                    zg_r = tl.load(cold_z13_ptr + s_base + offs_n * n_groups_k + g, mask=mask_n, other=0.0).to(
+                        tl.float32
+                    )
+                    su_r = tl.load(cold_s13_ptr + s_base + offs_u * n_groups_k + g, mask=mask_n, other=0.0).to(
+                        tl.float32
+                    )
+                    zu_r = tl.load(cold_z13_ptr + s_base + offs_u * n_groups_k + g, mask=mask_n, other=0.0).to(
+                        tl.float32
+                    )
+
+                    if HAS_COLD_MID:
+                        col_w1 = (g * 2 + offs_w1)[None, :]
+                        mg = tl.load(
+                            cold_mid_w13_ptr + w1_base + offs_n[:, None] * k_words1 + col_w1,
+                            mask=mask_n[:, None],
+                            other=0,
+                        )
+                        mu = tl.load(
+                            cold_mid_w13_ptr + w1_base + offs_u[:, None] * k_words1 + col_w1,
+                            mask=mask_n[:, None],
+                            other=0,
+                        )
+                        q_mid_g = tl.reshape((mg[:, :, None] >> shifts1[None, None, :]) & 0x1, (64, 64))
+                        q_mid_u = tl.reshape((mu[:, :, None] >> shifts1[None, None, :]) & 0x1, (64, 64))
+                        qg = ((q_hi_g << 1) | q_mid_g).to(COMPUTE_DT)
+                        qu = ((q_hi_u << 1) | q_mid_u).to(COMPUTE_DT)
+                        dg = tl.dot(qg, x_t)
+                        du = tl.dot(qu, x_t)
+                        acc_g += dg * (2.0 * sg_r)[:, None] + (zg_r + 0.5 * sg_r)[:, None] * x_sum[None, :]
+                        acc_u += du * (2.0 * su_r)[:, None] + (zu_r + 0.5 * su_r)[:, None] * x_sum[None, :]
+                    elif USE_GAUSSIAN_LUT:
+                        qg = tl.where(
+                            q_hi_g == 0,
+                            2.45,
+                            tl.where(q_hi_g == 1, 5.85, tl.where(q_hi_g == 2, 9.15, 12.55)),
+                        ).to(COMPUTE_DT)
+                        qu = tl.where(
+                            q_hi_u == 0,
+                            2.45,
+                            tl.where(q_hi_u == 1, 5.85, tl.where(q_hi_u == 2, 9.15, 12.55)),
+                        ).to(COMPUTE_DT)
+                        dg = tl.dot(qg, x_t)
+                        du = tl.dot(qu, x_t)
+                        acc_g += dg * sg_r[:, None] + zg_r[:, None] * x_sum[None, :]
+                        acc_u += du * su_r[:, None] + zu_r[:, None] * x_sum[None, :]
+                    else:
+                        dg = tl.dot(q_hi_g.to(COMPUTE_DT), x_t)
+                        du = tl.dot(q_hi_u.to(COMPUTE_DT), x_t)
+                        acc_g += dg * (4.0 * sg_r)[:, None] + (zg_r + 1.5 * sg_r)[:, None] * x_sum[None, :]
+                        acc_u += du * (4.0 * su_r)[:, None] + (zu_r + 1.5 * su_r)[:, None] * x_sum[None, :]
+
+            if (HAS_HOT_OUT_13 and (t_code >= 0)) or (HAS_COLD_OUT_13 and (t_code < 0)):
+                offs_ko = tl.arange(0, K_OUT_PAD)
+                for ko in range(0, K_OUT):
+                    if HAS_HOT_OUT_13 and (t_code >= 0):
+                        col_j = tl.load(hot_w13_out_idx_ptr + hot_slot * K_OUT + ko)
+                    else:
+                        col_j = tl.load(cold_w13_out_idx_ptr + cold_slot * K_OUT + ko)
+                    if col_j >= 0 and col_j < K:
+                        xk = tl.sum(tl.where((offs_ko == ko)[:, None], x_out_buf, 0.0), axis=0)
+                        if HAS_HOT_OUT_13 and (t_code >= 0):
+                            wg_k = tl.load(
+                                hot_w13_out_w_ptr + hot_slot * (n2 * K_OUT) + offs_n * K_OUT + ko,
+                                mask=mask_n,
+                                other=0.0,
+                            ).to(tl.float32)
+                            wu_k = tl.load(
+                                hot_w13_out_w_ptr + hot_slot * (n2 * K_OUT) + offs_u * K_OUT + ko,
+                                mask=mask_n,
+                                other=0.0,
+                            ).to(tl.float32)
+                        else:
+                            wg_k = tl.load(
+                                cold_w13_out_w_ptr + cold_slot * (n2 * K_OUT) + offs_n * K_OUT + ko,
+                                mask=mask_n,
+                                other=0.0,
+                            ).to(tl.float32)
+                            wu_k = tl.load(
+                                cold_w13_out_w_ptr + cold_slot * (n2 * K_OUT) + offs_u * K_OUT + ko,
+                                mask=mask_n,
+                                other=0.0,
+                            ).to(tl.float32)
+                        acc_g += wg_k[:, None] * xk[None, :]
+                        acc_u += wu_k[:, None] * xk[None, :]
+
+            act_f32 = (acc_g * tl.sigmoid(acc_g)) * acc_u
+            if USE_BF16:
+                act_tile = act_f32.to(tl.bfloat16)
+            else:
+                act_tile = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
+            if N_INTER_GROUPS_PAD == 1:
+                act_all = tl.reshape(act_tile, (1, 64, 16))
+            else:
+                act_all = tl.where((offs_ig == g_i)[:, None, None], act_tile[None, :, :], act_all)
+
+        # Gather W2 outlier intermediate activations once before streaming W2 output tiles
+        a_out_buf = tl.zeros((K_OUT_PAD, 16), dtype=tl.float32)
+        if (HAS_HOT_OUT_2 and (t_code >= 0)) or (HAS_COLD_OUT_2 and (t_code < 0)):
+            offs_ko = tl.arange(0, K_OUT_PAD)
+            for ko in range(0, K_OUT):
+                if HAS_HOT_OUT_2 and (t_code >= 0):
+                    col_j = tl.load(hot_w2_out_idx_ptr + hot_slot * K_OUT + ko)
+                else:
+                    col_j = tl.load(cold_w2_out_idx_ptr + cold_slot * K_OUT + ko)
+                if col_j >= 0 and col_j < INTER:
+                    grp_j = col_j // 64
+                    off_j = col_j % 64
+                    sel = (offs_ig == grp_j)[:, None, None] & (offs_64 == off_j)[None, :, None]
+                    a_k = tl.sum(tl.sum(tl.where(sel, act_all.to(tl.float32), 0.0), axis=0), axis=0)
+                    a_out_buf = tl.where((offs_ko == ko)[:, None], a_k[None, :], a_out_buf)
+
+        # Phase 2: Stream W2 tiles in the same CTA and reduce/store to out_ptr
+        n_tiles2 = tl.cdiv(K, BLOCK_N2)
+        offs_w4_2 = tl.arange(0, 8)
+        shifts4_2 = tl.arange(0, 8) * 4
+        offs_w2_2 = tl.arange(0, 4)
+        shifts2_2 = tl.arange(0, 16) * 2
+        offs_w1_2 = tl.arange(0, 2)
+        shifts1_2 = tl.arange(0, 32)
+        k2_words4: tl.constexpr = INTER // 8
+        k2_words2: tl.constexpr = INTER // 16
+        k2_words1: tl.constexpr = INTER // 32
+
+        for pid_n in range(0, n_tiles2):
+            offs_n2 = pid_n * BLOCK_N2 + tl.arange(0, BLOCK_N2)
+            mask_n2 = offs_n2 < K
+            acc2 = tl.zeros((BLOCK_N2, 16), dtype=tl.float32)
+
+            for g2 in range(0, N_INTER_GROUPS):
+                if N_INTER_GROUPS_PAD == 1:
+                    a_t = tl.reshape(act_all, (64, 16))
+                else:
+                    a_t = tl.sum(
+                        tl.where((offs_ig == g2)[:, None, None], act_all.to(tl.float32), 0.0),
+                        axis=0,
+                    ).to(COMPUTE_DT)
+                a_sum = tl.sum(a_t.to(tl.float32), axis=0)
+
+                if t_code >= 0:
+                    w2_base = hot_slot * (K * k2_words4)
+                    s2_base = hot_slot * (K * N_INTER_GROUPS)
+                    col_w = (g2 * 8 + offs_w4_2)[None, :]
+                    packed = tl.load(
+                        hot_w2_ptr + w2_base + offs_n2[:, None] * k2_words4 + col_w, mask=mask_n2[:, None], other=0
+                    )
+                    qw = tl.reshape(
+                        ((packed[:, :, None] >> shifts4_2[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N2, 64)
+                    )
+                    dot_q = tl.dot(qw, a_t)
+                    sc = tl.load(hot_s2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
+                        tl.float32
+                    )
+                    zp = tl.load(hot_z2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0).to(
+                        tl.float32
+                    )
+                    acc2 += dot_q * sc[:, None] + zp[:, None] * a_sum[None, :]
+                else:
+                    w2_base = cold_slot * (K * k2_words2)
+                    s2_base = cold_slot * (K * N_INTER_GROUPS)
+                    col_w = (g2 * 4 + offs_w2_2)[None, :]
+                    packed = tl.load(
+                        cold_w2_ptr + w2_base + offs_n2[:, None] * k2_words2 + col_w, mask=mask_n2[:, None], other=0
+                    )
+                    q_hi = tl.reshape((packed[:, :, None] >> shifts2_2[None, None, :]) & 0x3, (BLOCK_N2, 64))
+                    sc_r = tl.load(
+                        cold_s2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
+                    ).to(tl.float32)
+                    zp_r = tl.load(
+                        cold_z2_ptr + s2_base + offs_n2 * N_INTER_GROUPS + g2, mask=mask_n2, other=0.0
+                    ).to(tl.float32)
+
+                    if HAS_COLD_MID:
+                        w2_mid_base = cold_slot * (K * k2_words1)
+                        col_w1 = (g2 * 2 + offs_w1_2)[None, :]
+                        mp = tl.load(
+                            cold_mid_w2_ptr + w2_mid_base + offs_n2[:, None] * k2_words1 + col_w1,
+                            mask=mask_n2[:, None],
+                            other=0,
+                        )
+                        q_mid = tl.reshape((mp[:, :, None] >> shifts1_2[None, None, :]) & 0x1, (BLOCK_N2, 64))
+                        qw = ((q_hi << 1) | q_mid).to(COMPUTE_DT)
+                        dot_q = tl.dot(qw, a_t)
+                        acc2 += dot_q * (2.0 * sc_r)[:, None] + (zp_r + 0.5 * sc_r)[:, None] * a_sum[None, :]
+                    elif USE_GAUSSIAN_LUT:
+                        qw = tl.where(
+                            q_hi == 0,
+                            2.45,
+                            tl.where(q_hi == 1, 5.85, tl.where(q_hi == 2, 9.15, 12.55)),
+                        ).to(COMPUTE_DT)
+                        dot_q = tl.dot(qw, a_t)
+                        acc2 += dot_q * sc_r[:, None] + zp_r[:, None] * a_sum[None, :]
+                    else:
+                        dot_q = tl.dot(q_hi.to(COMPUTE_DT), a_t)
+                        acc2 += dot_q * (4.0 * sc_r)[:, None] + (zp_r + 1.5 * sc_r)[:, None] * a_sum[None, :]
+
+            if (HAS_HOT_OUT_2 and (t_code >= 0)) or (HAS_COLD_OUT_2 and (t_code < 0)):
+                offs_ko = tl.arange(0, K_OUT_PAD)
+                for ko in range(0, K_OUT):
+                    if HAS_HOT_OUT_2 and (t_code >= 0):
+                        col_j = tl.load(hot_w2_out_idx_ptr + hot_slot * K_OUT + ko)
+                    else:
+                        col_j = tl.load(cold_w2_out_idx_ptr + cold_slot * K_OUT + ko)
+                    if col_j >= 0 and col_j < INTER:
+                        a_k = tl.sum(tl.where((offs_ko == ko)[:, None], a_out_buf, 0.0), axis=0)
+                        if HAS_HOT_OUT_2 and (t_code >= 0):
+                            w_k = tl.load(
+                                hot_w2_out_w_ptr + hot_slot * (K * K_OUT) + offs_n2 * K_OUT + ko,
+                                mask=mask_n2,
+                                other=0.0,
+                            ).to(tl.float32)
+                        else:
+                            w_k = tl.load(
+                                cold_w2_out_w_ptr + cold_slot * (K * K_OUT) + offs_n2 * K_OUT + ko,
+                                mask=mask_n2,
+                                other=0.0,
+                            ).to(tl.float32)
+                        acc2 += w_k[:, None] * a_k[None, :]
+
+            weighted = tl.trans(acc2) * scores_m[:, None]
+            if WRITE_SLOTS:
+                tl.store(
+                    out_ptr + slots_m[:, None] * K + offs_n2[None, :],
+                    weighted,
+                    mask=active_m[:, None] & mask_n2[None, :],
+                )
+            else:
+                tl.atomic_add(
+                    out_ptr + offs_m[:, None] * K + offs_n2[None, :],
+                    weighted,
+                    mask=active_m[:, None] & mask_n2[None, :],
+                )
+
+    _monomoe_2p1p1_fused_smem_kernel = _monomoe_fused_smem_kernel
 
     @triton.jit
     def _mix_hbm_tc_w13_swiglu_kernel(
@@ -2814,6 +3220,7 @@ _CUDA_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
 
 
 _CUDA_USE_MONOMOE: bool = True
+_CUDA_USE_SMEM_MONOMOE: bool = True
 _MOE_DETERMINISTIC_FP32: bool = False
 
 
@@ -2829,6 +3236,12 @@ def set_cuda_monomoe_enabled(enabled: bool) -> None:
     """Enable or disable `MonoMoE` swap-AB weight-major MixMoE kernel (for A/B ablation benchmarking)."""
     global _CUDA_USE_MONOMOE
     _CUDA_USE_MONOMOE = bool(enabled)
+
+
+def set_cuda_smem_monomoe_enabled(enabled: bool) -> None:
+    """Enable or disable single-launch persistent SMEM `MonoMoE` (`W13+SwiGLU+W2`) kernel."""
+    global _CUDA_USE_SMEM_MONOMOE
+    _CUDA_USE_SMEM_MONOMOE = bool(enabled)
 
 
 def set_cuda_bucket_per_slot(m_tok: int, use_per_slot: bool) -> bool:
@@ -2894,9 +3307,12 @@ class CudaTwoStreamMoERunner:
             self._scratch_hot_out: Any = None
             self._scratch_cold_out: Any = None
             self._scratch_slot_out: Any = None
+            self._scratch_smem_out: Any = None
             self.stager: ColdBankStager | None = ColdBankStager(self.device)
         else:
+            self._scratch_smem_out = None
             self.stager = None
+        self.last_kernel_kind: str = ""
 
     def forward(
         self,
@@ -2911,9 +3327,11 @@ class CudaTwoStreamMoERunner:
         skip_cold: bool = False,
         stage_override: tuple[Any, ...] | None = None,
         force_per_slot: bool | None = None,
+        force_smem: bool | None = None,
         return_slots: bool = False,
     ) -> Any:
         if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
+            self.last_kernel_kind = "cpu_ref"
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
 
         use_det = (self.deterministic or _MOE_DETERMINISTIC_FP32) if deterministic is None else bool(deterministic)
@@ -2924,6 +3342,7 @@ class CudaTwoStreamMoERunner:
                 from zeromoe.kernels.cuda_grouped_moe import grouped_moe_prefill
 
                 staged = self.stager.get(bank) if self.stager is not None else None
+                self.last_kernel_kind = "grouped_gemm"
                 return grouped_moe_prefill(x, expert_ids, scores, bank, cold_override=staged)
             # SSD-tier experts present: fall back to 16-token Tensor-Core micro-batches
             outs = [
@@ -2943,7 +3362,17 @@ class CudaTwoStreamMoERunner:
         deterministic = use_det
         top_k = expert_ids.shape[1]
         num_slots = m_tok * top_k
-        max_pow2 = 128 if num_slots <= 128 else 256
+        max_pow2 = 1 << max(4, (num_slots - 1).bit_length())
+        if num_slots > self.max_slots and HAS_TORCH and self.device.type == "cuda":
+            self.max_slots = max_pow2
+            self.hot_u_slot = torch.empty((self.max_slots,), device=self.device, dtype=torch.int32)
+            self.hot_tmask = torch.empty((self.max_slots,), device=self.device, dtype=torch.int32)
+            self.hot_uslots = torch.empty((self.max_slots * 16,), device=self.device, dtype=torch.int32)
+            self.hot_uscores = torch.empty((self.max_slots * 16,), device=self.device, dtype=torch.float32)
+            self.cold_u_slot = torch.empty((self.max_slots,), device=self.device, dtype=torch.int32)
+            self.cold_tmask = torch.empty((self.max_slots,), device=self.device, dtype=torch.int32)
+            self.cold_uslots = torch.empty((self.max_slots * 16,), device=self.device, dtype=torch.int32)
+            self.cold_uscores = torch.empty((self.max_slots * 16,), device=self.device, dtype=torch.float32)
         u_max = min(num_slots, self.max_slots)
         inter = bank.inter_dim
         num_e = bank.tier_map.shape[0]
@@ -2986,14 +3415,175 @@ class CudaTwoStreamMoERunner:
             self._scratch_inter = torch.empty((max(num_slots, self.max_slots), inter), device=x.device, dtype=x.dtype)
         inter_buf = self._scratch_inter[:num_slots]
 
-        is_mix_hbm = (
-            run_hot
-            and run_cold
+        is_hbm_resident = (
+            (run_hot or run_cold)
             and (not use_nested)
             and (not hasattr(bank.cold_w13, "_zmoe_host"))
             and (bank.cache_map is None or bank.skip_lo_plane)
             and (stage_override is None or bank.skip_lo_plane)
         )
+        is_mix_hbm = run_hot and run_cold and is_hbm_resident
+        has_v2_features = bool(
+            getattr(bank, "has_cold_mid", False)
+            or getattr(bank, "use_gaussian_lut", False)
+            or getattr(bank, "has_outliers", False)
+        )
+        can_smem_monomoe = (
+            _CUDA_USE_MONOMOE
+            and _CUDA_USE_SMEM_MONOMOE
+            and is_hbm_resident
+            and (not deterministic)
+            and 1 <= m_tok <= 16
+            and 64 <= inter <= 1024
+            and (inter % 64) == 0
+            and k_dim >= 64
+            and (k_dim % 64) == 0
+        )
+        use_smem_monomoe = can_smem_monomoe and (
+            bool(force_smem)
+            or has_v2_features
+            or (force_smem is None and force_per_slot is not True)
+        )
+        if use_smem_monomoe:
+            if return_slots:
+                if (
+                    self._scratch_slot_out is None
+                    or self._scratch_slot_out.shape[0] < num_slots
+                    or self._scratch_slot_out.shape[1] != k_dim
+                ):
+                    self._scratch_slot_out = torch.empty(
+                        (max(num_slots, self.max_slots), k_dim), device=x.device, dtype=torch.float32
+                    )
+                smem_out = self._scratch_slot_out[:num_slots]
+            else:
+                if self._scratch_smem_out is None or self._scratch_smem_out.shape[1] != k_dim:
+                    self._scratch_smem_out = torch.empty((16, k_dim), device=x.device, dtype=torch.float32)
+                smem_out = self._scratch_smem_out[:m_tok]
+            smem_out.zero_()
+
+            _build_mix_hbm_bitmask_kernel[(1,)](
+                e_flat,
+                sc_flat,
+                bank.tier_map,
+                self.hot_u_slot,
+                self.hot_tmask,
+                self.hot_uslots,
+                self.hot_uscores,
+                num_slots,
+                m_tok,
+                num_e,
+                u_max,
+                top_k,
+                MAX_SLOTS=max_pow2,
+                ALLOW_HOT=run_hot,
+                ALLOW_COLD=run_cold,
+            )
+
+            n_inter_groups = inter // 64
+            n_inter_groups_pad = 1 << max(0, (n_inter_groups - 1).bit_length())
+            has_cold_mid = bool(
+                getattr(bank, "has_cold_mid", False)
+                and getattr(bank, "cold_mid_w13", None) is not None
+                and getattr(bank, "cold_mid_w2", None) is not None
+            )
+            use_gaussian_lut = bool(getattr(bank, "use_gaussian_lut", False)) and (not has_cold_mid)
+            has_outliers = bool(getattr(bank, "has_outliers", False)) and int(getattr(bank, "max_outliers", 0)) > 0
+            k_out = max(1, int(getattr(bank, "max_outliers", 0))) if has_outliers else 1
+            k_out_pad = 1 << max(0, (k_out - 1).bit_length())
+            has_hot_out_13 = has_outliers and (
+                (getattr(bank, "hot_w13_out_idx", None) is not None)
+                and (getattr(bank, "hot_w13_out_w", None) is not None)
+            )
+            has_cold_out_13 = has_outliers and (
+                (getattr(bank, "cold_w13_out_idx", None) is not None)
+                and (getattr(bank, "cold_w13_out_w", None) is not None)
+            )
+            has_hot_out_2 = has_outliers and (
+                (getattr(bank, "hot_w2_out_idx", None) is not None)
+                and (getattr(bank, "hot_w2_out_w", None) is not None)
+            )
+            has_cold_out_2 = has_outliers and (
+                (getattr(bank, "cold_w2_out_idx", None) is not None)
+                and (getattr(bank, "cold_w2_out_w", None) is not None)
+            )
+
+            hw13 = bank.hot_w13 if bank.hot_w13 is not None else bank.cold_w13
+            hs13 = bank.hot_s13 if bank.hot_s13 is not None else bank.cold_s13
+            hz13 = bank.hot_z13 if bank.hot_z13 is not None else bank.cold_z13
+            hw2 = bank.hot_w2 if bank.hot_w2 is not None else bank.cold_w2
+            hs2 = bank.hot_s2 if bank.hot_s2 is not None else bank.cold_s2
+            hz2 = bank.hot_z2 if bank.hot_z2 is not None else bank.cold_z2
+            cw13 = bank.cold_w13 if bank.cold_w13 is not None else hw13
+            cs13 = bank.cold_s13 if bank.cold_s13 is not None else hs13
+            cz13 = bank.cold_z13 if bank.cold_z13 is not None else hz13
+            cw2 = bank.cold_w2 if bank.cold_w2 is not None else hw2
+            cs2 = bank.cold_s2 if bank.cold_s2 is not None else hs2
+            cz2 = bank.cold_z2 if bank.cold_z2 is not None else hz2
+            cmid13 = bank.cold_mid_w13 if has_cold_mid else cw13
+            cmid2 = bank.cold_mid_w2 if has_cold_mid else cw2
+
+            hw13_oi = bank.hot_w13_out_idx if has_hot_out_13 else hw13
+            hw13_ow = bank.hot_w13_out_w if has_hot_out_13 else hs13
+            hw2_oi = bank.hot_w2_out_idx if has_hot_out_2 else hw2
+            hw2_ow = bank.hot_w2_out_w if has_hot_out_2 else hs2
+            cw13_oi = bank.cold_w13_out_idx if has_cold_out_13 else hw13_oi
+            cw13_ow = bank.cold_w13_out_w if has_cold_out_13 else hw13_ow
+            cw2_oi = bank.cold_w2_out_idx if has_cold_out_2 else hw2_oi
+            cw2_ow = bank.cold_w2_out_w if has_cold_out_2 else hw2_ow
+
+            _monomoe_fused_smem_kernel[(u_max,)](
+                x,
+                self.hot_u_slot,
+                self.hot_tmask,
+                self.hot_uslots,
+                self.hot_uscores,
+                hw13,
+                hs13,
+                hz13,
+                hw2,
+                hs2,
+                hz2,
+                cw13,
+                cs13,
+                cz13,
+                cmid13,
+                cw2,
+                cs2,
+                cz2,
+                cmid2,
+                hw13_oi,
+                hw13_ow,
+                hw2_oi,
+                hw2_ow,
+                cw13_oi,
+                cw13_ow,
+                cw2_oi,
+                cw2_ow,
+                smem_out,
+                m_tok,
+                INTER=inter,
+                K=k_dim,
+                N_INTER_GROUPS=n_inter_groups,
+                N_INTER_GROUPS_PAD=n_inter_groups_pad,
+                BLOCK_N2=64 if k_dim >= 64 else 32,
+                K_OUT=k_out,
+                K_OUT_PAD=k_out_pad,
+                HAS_COLD_MID=has_cold_mid,
+                USE_GAUSSIAN_LUT=use_gaussian_lut,
+                HAS_HOT_OUT_13=has_hot_out_13,
+                HAS_COLD_OUT_13=has_cold_out_13,
+                HAS_HOT_OUT_2=has_hot_out_2,
+                HAS_COLD_OUT_2=has_cold_out_2,
+                WRITE_SLOTS=return_slots,
+                USE_BF16=use_bf16,
+                num_warps=8,
+                num_stages=2,
+            )
+            self.last_kernel_kind = "monomoe_smem"
+            if return_slots:
+                return smem_out
+            return smem_out.to(x.dtype)
+
         can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and inter >= 64 and k_dim >= 64
 
         # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, deterministic `M=1..16`, or partial `top_lo_k`):
@@ -3180,6 +3770,7 @@ class CudaTwoStreamMoERunner:
 
             if use_2s_m1:
                 main_s.wait_event(self.join_ev)
+            self.last_kernel_kind = "per_slot_gemv"
             if return_slots:
                 return m1_slot_out
             out_m1 = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
@@ -3303,6 +3894,7 @@ class CudaTwoStreamMoERunner:
                     USE_BF16=use_bf16,
                     num_warps=4,
                 )
+            self.last_kernel_kind = "monomoe_wm" if can_monomoe else "dedup_tc"
             if return_slots:
                 return mix_slot_out
             out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
@@ -3629,6 +4221,7 @@ class CudaTwoStreamMoERunner:
         if use_2s:
             main_stream.wait_event(self.join_ev)
 
+        self.last_kernel_kind = "two_stream"
         if return_slots:
             return slot_out
         if use_slot_buf:

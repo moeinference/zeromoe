@@ -413,6 +413,16 @@ class SharedExpertFFN:
             out = out * torch.sigmoid(g_lg)
         return out
 
+    def compute_gate_weight_torch(self, x: Any) -> Any | None:
+        """Return `sigmoid(gate_logit)` (`[M, 1]` float32) for PyTorch/CUDA, or `None` if ungated."""
+        if self.gate_wt is None:
+            return None
+        if HAS_FUSED_TRITON and x.is_cuda and self.gate_wt_nk is not None and 1 <= int(x.shape[0]) <= 16:
+            g_lg = triton_batch_invariant_linear(x, self.gate_wt_nk)
+        else:
+            g_lg = _det_cpu_mm(x, self.gate_wt)
+        return torch.sigmoid(g_lg.to(torch.float32))
+
     def forward_ungated_with_logit(self, x: Any) -> tuple[Any, Any | None]:
         """Return `(shared_raw, gate_logit)` so caller can fuse `sigmoid(gate_logit)` into slot-sum + residual/HC."""
         if self.backend == "mlx" or not (HAS_FUSED_TRITON and x.is_cuda):

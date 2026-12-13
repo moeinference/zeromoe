@@ -122,8 +122,10 @@ class TorchDenseLinear:
             self.qw, self.scales, self.biases = prepacked
             self.wt = None
             self.wt_nk: Any = None
+            self.prepacked_int4: PrepackedInt4Weight | None = None
             return
         if isinstance(weight, PrepackedInt4Weight):
+            self.prepacked_int4 = weight
             if use_cuda_int4:
                 self.is_quant = True
                 self.qw = torch.as_tensor(weight.qweight.view(np.int32), device=device, dtype=torch.int32).contiguous()
@@ -141,6 +143,8 @@ class TorchDenseLinear:
             )
             self.qw = self.scales = self.biases = None
             return
+
+        self.prepacked_int4 = None
 
         assert weight is not None
         out_d, in_d = weight.shape
@@ -200,6 +204,7 @@ class TorchDenseLinear:
         inst.wt = self.wt.index_select(1, row_ids)
         inst.wt_nk = inst.wt.t().contiguous() if inst.wt.is_cuda else None
         inst.qw = inst.scales = inst.biases = None
+        inst.prepacked_int4 = None
         return inst
 
 
