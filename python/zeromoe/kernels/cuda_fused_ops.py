@@ -577,6 +577,55 @@ if HAS_FUSED_TRITON:
             wk = tl.load(w_out_ptr + row * TOP_K + offs_k, mask=mk, other=0.0).to(tl.float32) * inv
             tl.store(w_out_ptr + row * TOP_K + offs_k, wk.to(tl.bfloat16) if USE_BF16 else wk.to(tl.float16), mask=mk)
 
+    @triton.jit
+    def _ple_gate_and_norm_kernel(
+        keys_ptr,  # [S, C, H]
+        hyper_ptr,  # [S, C, H]
+        val_ptr,  # [S, H]
+        nk_w_ptr,  # [C, H]
+        nq_w_ptr,  # [C, H]
+        nc_w_ptr,  # [C, H]
+        gated_out_ptr,  # [S, C, H]
+        norm_c_out_ptr,  # [S, C * H]
+        eps,
+        inv_sqrt_h,
+        C: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Batch-invariant 1-launch PLE key/query RMSNorm + shaped-sqrt gate + conv RMSNorm (`0.0` M=1 vs M=5 diff)."""
+        s_idx = tl.program_id(0)
+        c_idx = tl.program_id(1)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        sc_base = (s_idx * C + c_idx) * H
+        c_base = c_idx * H
+        v_base = s_idx * H
+
+        kf = tl.load(keys_ptr + sc_base + offs, mask=mask, other=0.0).to(tl.float32)
+        qf = tl.load(hyper_ptr + sc_base + offs, mask=mask, other=0.0).to(tl.float32)
+        vf = tl.load(val_ptr + v_base + offs, mask=mask, other=0.0).to(tl.float32)
+        nkw = tl.load(nk_w_ptr + c_base + offs, mask=mask, other=0.0).to(tl.float32)
+        nqw = tl.load(nq_w_ptr + c_base + offs, mask=mask, other=0.0).to(tl.float32)
+        ncw = tl.load(nc_w_ptr + c_base + offs, mask=mask, other=0.0)
+
+        kn = kf * tl.rsqrt(tl.sum(kf * kf, axis=0) / H + eps) * nkw
+        qn = qf * tl.rsqrt(tl.sum(qf * qf, axis=0) / H + eps) * nqw
+        dot = tl.sum(kn * qn, axis=0) * inv_sqrt_h
+        mag = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
+        shaped = tl.where(dot < 0.0, -mag, mag)
+        g = tl.sigmoid(shaped)
+
+        gated_raw = g * vf
+        gated_cast = gated_raw.to(tl.bfloat16) if USE_BF16 else gated_raw.to(tl.float16)
+        tl.store(gated_out_ptr + sc_base + offs, gated_cast, mask=mask)
+
+        gf = gated_cast.to(tl.float32)
+        gf_norm = gf * tl.rsqrt(tl.sum(gf * gf, axis=0) / H + eps)
+        gf_cast = gf_norm.to(tl.bfloat16) if USE_BF16 else gf_norm.to(tl.float16)
+        tl.store(norm_c_out_ptr + sc_base + offs, gf_cast * ncw, mask=mask)
+
 
 def triton_rmsnorm(x: Any, weight: Any, eps: float) -> Any:
     orig_shape = x.shape
@@ -918,3 +967,40 @@ def triton_batch_invariant_linear(x: Any, weight_nk: Any) -> Any:
         num_warps=nw,
     )
     return out.reshape(*orig_shape, n_out)
+
+
+def triton_ple_gate_and_norm(
+    keys: Any,
+    hyper: Any,
+    val: Any,
+    norm_key_w: Any,
+    norm_query_w: Any,
+    norm_conv_w: Any,
+    *,
+    eps: float,
+    inv_sqrt_h: float,
+) -> tuple[Any, Any]:
+    """Fused batch-invariant PLE gating + conv RMSNorm (`keys, hyper [S, C, H]`, `val [S, H]` -> `gated, norm_c`)."""
+    s_len, c, h = int(keys.shape[0]), int(keys.shape[1]), int(keys.shape[2])
+    gated_out = torch.empty_like(hyper)
+    norm_c_out = torch.empty((s_len, c * h), device=hyper.device, dtype=hyper.dtype)
+    block_h = triton.next_power_of_2(h)
+    nw = 4 if block_h <= 2048 else 8
+    _ple_gate_and_norm_kernel[(s_len, c)](
+        keys.contiguous(),
+        hyper.contiguous(),
+        val.contiguous(),
+        norm_key_w.contiguous(),
+        norm_query_w.contiguous(),
+        norm_conv_w.contiguous(),
+        gated_out,
+        norm_c_out,
+        float(eps),
+        float(inv_sqrt_h),
+        C=c,
+        H=h,
+        BLOCK_H=block_h,
+        USE_BF16=hyper.dtype == torch.bfloat16,
+        num_warps=nw,
+    )
+    return gated_out, norm_c_out

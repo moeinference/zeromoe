@@ -209,6 +209,82 @@ def verify_tree_greedy(
     return accepted_path, emitted_tokens
 
 
+def verify_tree_greedy_with_margin(
+    tree: SpecTreePlan,
+    logits: Any,
+    *,
+    backend: str = "torch",
+    min_logit_margin: float = 1.25,
+    allowed_token_ids: list[int] | None = None,
+) -> tuple[list[int], list[int], bool]:
+    """Margin-gated greedy tree verification over budgeted MoE forward (`Detent` arXiv:2611.10611 / `2605.30218`).
+
+    At each node `cur`, checks `top1_logit - top2_logit >= min_logit_margin`:
+    - If confident, accepts `top1` and advances to matching child (or stops at bonus leaf with `needs_exact_m1=False`).
+    - If ambiguous (`margin < min_logit_margin`), halts BEFORE emitting from `cur`, returning only the high-confidence
+      committed node prefix `accepted_path[:-1]` (which may be `[]` if node 0 itself is ambiguous), the high-confidence
+      draft tokens `emitted_tokens`, and `needs_exact_m1=True` so the caller runs 1 exact unbudgeted `M=1` oracle step.
+    """
+    if min_logit_margin <= 0.0:
+        acc, em = verify_tree_greedy(tree, logits, backend=backend, allowed_token_ids=allowed_token_ids)
+        return acc, em, False
+
+    m = tree.num_nodes
+    if backend == "mlx":
+        lf = logits[:m].astype(mx.float32)
+        if allowed_token_ids is not None:
+            mask_np = np.full((int(lf.shape[-1]),), -1e9, dtype=np.float32)
+            mask_np[allowed_token_ids] = 0.0
+            lf = lf + mx.array(mask_np)[None, :]
+        top2_idx = mx.argpartition(-lf, 1, axis=-1)[:, :2]
+        top2_vals = mx.take_along_axis(lf, top2_idx, axis=-1)
+        mx.eval(top2_idx, top2_vals)
+        idx_np = np.asarray(top2_idx, dtype=np.int64)
+        val_np = np.asarray(top2_vals, dtype=np.float32)
+        preds: list[int] = []
+        margins: list[float] = []
+        for row_i in range(m):
+            if val_np[row_i, 0] >= val_np[row_i, 1]:
+                preds.append(int(idx_np[row_i, 0]))
+                margins.append(float(val_np[row_i, 0] - val_np[row_i, 1]))
+            else:
+                preds.append(int(idx_np[row_i, 1]))
+                margins.append(float(val_np[row_i, 1] - val_np[row_i, 0]))
+    else:
+        lf = logits[:m]
+        if allowed_token_ids is not None:
+            lf_f = lf.to(torch.float32)
+            masked = torch.full_like(lf_f, -1e9)
+            idx = torch.tensor(allowed_token_ids, device=lf.device, dtype=torch.int64)
+            masked[:, idx] = lf_f[:, idx]
+            top2_v, top2_i = torch.topk(masked, k=2, dim=-1)
+        else:
+            top2_v, top2_i = torch.topk(lf, k=2, dim=-1)
+        top2_v_cpu = top2_v.to(torch.float32).detach().cpu().tolist()
+        top2_i_cpu = top2_i.detach().cpu().tolist()
+        preds = [int(r[0]) for r in top2_i_cpu]
+        margins = [float(r[0] - r[1]) for r in top2_v_cpu]
+
+    visited_nodes: list[int] = [0]
+    emitted_tokens: list[int] = []
+    cur = 0
+    while True:
+        if margins[cur] < min_logit_margin:
+            # Ambiguous at `cur`: commit only `visited_nodes[:-1]`; caller runs exact M=1 on `tree.tokens[cur]`
+            return visited_nodes[:-1], emitted_tokens, True
+        target_tok = preds[cur]
+        emitted_tokens.append(target_tok)
+        matched_child = -1
+        for c in tree.children[cur]:
+            if tree.tokens[c] == target_tok:
+                matched_child = c
+                break
+        if matched_child < 0:
+            return visited_nodes, emitted_tokens, False
+        visited_nodes.append(matched_child)
+        cur = matched_child
+
+
 class Layer0ExpertOracle:
     """Zero-training, `<10 us` Layer-0 expert predictor (`RMSNorm^(0)(embed(t)) @ W_gate^(0)^T`)."""
 

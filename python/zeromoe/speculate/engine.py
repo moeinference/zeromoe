@@ -32,6 +32,7 @@ from zeromoe.speculate.expert_tree import (
     default_tier_costs,
     make_linear_tree_plan,
     verify_tree_greedy,
+    verify_tree_greedy_with_margin,
 )
 from zeromoe.speculate.mtp_dflash import NativeMTPRunner, StaircaseConfidenceGate
 from zeromoe.speculate.routing_memo import RoutingMemoTable
@@ -134,6 +135,7 @@ class SpecGenerationResult:
     tree_branches: int = 0
     tree_rescues: int = 0
     memo_hits: int = 0
+    margin_fallbacks: int = 0
 
 
 class MoESpecEngine:
@@ -160,8 +162,13 @@ class MoESpecEngine:
         force_rss_only: bool = False,
         enable_ssd_prefetch: bool = True,
         enable_routing_memo: bool | None = None,
+        expert_budget: int | None = None,
+        margin_gate_tau: float = 0.0,
     ) -> None:
         self.model = model
+        if expert_budget is not None and int(expert_budget) > 0 and hasattr(model, "set_expert_budget"):
+            model.set_expert_budget(int(expert_budget))
+        self.margin_gate_tau: float = max(0.0, float(margin_gate_tau))
         self.survival_policy = derive_roofline_survival_policy(model)
         self.state_cache = (
             state_cache
@@ -449,6 +456,7 @@ class MoESpecEngine:
         tree_branches = 0
         tree_rescues = 0
         memo_hits = 0
+        margin_fallbacks = 0
         # Online Roofline Survival EWMA: dynamically throttles neural draft depth if acceptance collapses
         neural_accept_ema = 0.70
         pending_df_caps: tuple[list[Any], int, list[int] | None] | None = None
@@ -658,57 +666,118 @@ class MoESpecEngine:
                                 self.model.pool.prefetch_layer_hints(l_m, early_cold[l_m])
                 if self.model.has_selective_cold_cache:
                     self.model.sync_cold_prefetch()
-                self.model.begin_speculative(save_base_state=False)
+                self.model.begin_speculative(save_base_state=(self.margin_gate_tau > 0.0))
                 v_logits, v_hidden = self.model.forward_with_hidden(active_tree.tokens, tree_plan=active_tree)
                 if self.model.has_selective_cold_cache and draft_src != "rss":
                     self.model.maybe_warm_selective_cold_cache(verify_steps)
-                acc_path, raw_emitted = verify_tree_greedy(
-                    active_tree,
-                    v_logits,
-                    backend=self.model.backend,
-                    allowed_token_ids=allowed_token_ids,
-                )
-                hit_eos = False
-                emitted_tree: list[int] = []
-                for tok_v in raw_emitted:
-                    if len(generated) + len(emitted_tree) >= max_new_tokens:
-                        break
-                    emitted_tree.append(tok_v)
-                    if eos_token_ids and tok_v in eos_token_ids:
-                        hit_eos = True
-                        break
-                n_emit = max(1, len(emitted_tree))
-                commit_path = acc_path[:n_emit]
-                n_acc_draft = max(0, len(commit_path) - 1)
-                if not active_tree.is_linear:
-                    tree_branches += sum(max(0, len(ch) - 1) for ch in active_tree.children)
-                if any(
-                    active_tree.children[active_tree.parent_idx[nd]][0] != nd
-                    for nd in commit_path[1:]
-                ):
-                    tree_rescues += 1
-                self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
-                if self.dflash_runner is not None:
-                    pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
-                if draft_src == "sa":
-                    sa_accepted += n_acc_draft
-                elif draft_src == "rss":
-                    rss_accepted += n_acc_draft
-                    neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
+                if self.margin_gate_tau > 0.0:
+                    acc_path, raw_emitted, needs_exact_m1 = verify_tree_greedy_with_margin(
+                        active_tree,
+                        v_logits,
+                        backend=self.model.backend,
+                        min_logit_margin=self.margin_gate_tau,
+                        allowed_token_ids=allowed_token_ids,
+                    )
                 else:
-                    mtp_accepted += n_acc_draft
-                    neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
-                generated.extend(emitted_tree)
-                full_seq.extend(emitted_tree)
-                sa.extend_tokens(emitted_tree)
-                if on_tokens is not None and emitted_tree:
-                    on_tokens(emitted_tree)
-                cur_tok = emitted_tree[-1]
-                win_node = commit_path[-1]
-                cur_hidden = v_hidden[win_node : win_node + 1]
-                if hit_eos:
-                    break
-                continue
+                    acc_path, raw_emitted = verify_tree_greedy(
+                        active_tree,
+                        v_logits,
+                        backend=self.model.backend,
+                        allowed_token_ids=allowed_token_ids,
+                    )
+                    needs_exact_m1 = False
+
+                if needs_exact_m1:
+                    margin_fallbacks += 1
+                    if not acc_path:
+                        # Root node itself was low-margin under budgeted M>=2: rollback all M and run exact M=1 below
+                        self.model.commit_speculative(0, active_tree.num_nodes)
+                        verify_steps += 1
+                    else:
+                        hit_eos = False
+                        emitted_tree = []
+                        for tok_v in raw_emitted:
+                            if len(generated) + len(emitted_tree) >= max_new_tokens:
+                                break
+                            emitted_tree.append(tok_v)
+                            if eos_token_ids and tok_v in eos_token_ids:
+                                hit_eos = True
+                                break
+                        n_emit = len(emitted_tree)
+                        commit_path = acc_path[:n_emit]
+                        if commit_path:
+                            self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
+                            if self.dflash_runner is not None:
+                                caps_now = self.model._dflash_captured_layers
+                                if commit_path != list(range(len(commit_path))):
+                                    if self.model.backend == "mlx":
+                                        idx_m = mx.array(commit_path, dtype=mx.int32)
+                                        caps_now = [t[idx_m] for t in caps_now]
+                                    else:
+                                        idx_t = torch.tensor(commit_path, device=caps_now[0].device, dtype=torch.int64)
+                                        caps_now = [t.index_select(0, idx_t) for t in caps_now]
+                                self.dflash_runner.ingest_target_features(caps_now, n_valid=len(commit_path))
+                            if draft_src == "sa":
+                                sa_accepted += n_emit
+                            elif draft_src == "rss":
+                                rss_accepted += n_emit
+                            else:
+                                mtp_accepted += n_emit
+                            generated.extend(emitted_tree)
+                            full_seq.extend(emitted_tree)
+                            sa.extend_tokens(emitted_tree)
+                            if on_tokens is not None and emitted_tree:
+                                on_tokens(emitted_tree)
+                            cur_tok = emitted_tree[-1]
+                            win_node = commit_path[-1]
+                            cur_hidden = v_hidden[win_node : win_node + 1]
+                        else:
+                            self.model.commit_speculative(0, active_tree.num_nodes)
+                        if hit_eos or len(generated) >= max_new_tokens:
+                            break
+                        verify_steps += 1
+                else:
+                    hit_eos = False
+                    emitted_tree = []
+                    for tok_v in raw_emitted:
+                        if len(generated) + len(emitted_tree) >= max_new_tokens:
+                            break
+                        emitted_tree.append(tok_v)
+                        if eos_token_ids and tok_v in eos_token_ids:
+                            hit_eos = True
+                            break
+                    n_emit = max(1, len(emitted_tree))
+                    commit_path = acc_path[:n_emit]
+                    n_acc_draft = max(0, len(commit_path) - 1)
+                    if not active_tree.is_linear:
+                        tree_branches += sum(max(0, len(ch) - 1) for ch in active_tree.children)
+                    if any(
+                        active_tree.children[active_tree.parent_idx[nd]][0] != nd
+                        for nd in commit_path[1:]
+                    ):
+                        tree_rescues += 1
+                    self.model.commit_speculative_tree(commit_path, active_tree.num_nodes)
+                    if self.dflash_runner is not None:
+                        pending_df_caps = (self.model._dflash_captured_layers, len(commit_path), commit_path)
+                    if draft_src == "sa":
+                        sa_accepted += n_acc_draft
+                    elif draft_src == "rss":
+                        rss_accepted += n_acc_draft
+                        neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
+                    else:
+                        mtp_accepted += n_acc_draft
+                        neural_accept_ema = 0.75 * neural_accept_ema + 0.25 * (n_acc_draft / float(n_draft_cand))
+                    generated.extend(emitted_tree)
+                    full_seq.extend(emitted_tree)
+                    sa.extend_tokens(emitted_tree)
+                    if on_tokens is not None and emitted_tree:
+                        on_tokens(emitted_tree)
+                    cur_tok = emitted_tree[-1]
+                    win_node = commit_path[-1]
+                    cur_hidden = v_hidden[win_node : win_node + 1]
+                    if hit_eos:
+                        break
+                    continue
 
             if self.model.has_selective_cold_cache:
                 self.model.sync_cold_prefetch()
@@ -755,6 +824,7 @@ class MoESpecEngine:
             tree_branches=tree_branches,
             tree_rescues=tree_rescues,
             memo_hits=memo_hits,
+            margin_fallbacks=margin_fallbacks,
         )
 
 

@@ -103,6 +103,7 @@ class TieredMoELayer:
 
         self.is_mode_a = (pool.hot_cap + pool.warm_cap) >= pool.num_experts
         self.expert_budget: int = 0
+        self.spec_verify_active: bool = False
         self.resident_bonus: float = 0.25
         self.metal_bank: Metal2Plus2LayerBank | None = None
         self.cuda_bank: Cuda2Plus2LayerBank | None = None
@@ -359,6 +360,7 @@ class TieredMoELayer:
         is_rss_draft = self.router.draft_mask is not None
         if (
             self.expert_budget > 0
+            and self.spec_verify_active
             and (not is_rss_draft)
             and self.backend == "torch"
             and int(x.shape[0]) >= 2

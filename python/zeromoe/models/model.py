@@ -332,6 +332,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_verify_hidden = None
         self._mtp_pending_hidden = None
         for b in self.blocks:
+            b.moe.spec_verify_active = False
             b.mixer.reset_state()
         if self.q38_ple_layer is not None:
             self.q38_ple_layer.reset_state()
@@ -346,6 +347,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_verify_tokens = None
         self._spec_verify_hidden = None
         for b in self.blocks:
+            b.moe.spec_verify_active = True
             if hasattr(b.mixer, "_cg_ring_state"):
                 b.mixer.begin_speculative(save_base_state=save_base_state)
             else:
@@ -362,6 +364,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         eff_total = max(total_verified, self._spec_last_bucket_m)
         self._spec_last_bucket_m = 0
         for b in self.blocks:
+            b.moe.spec_verify_active = False
             b.mixer.commit_speculative(n_accepted, eff_total)
         if self.q38_ple_layer is not None:
             self.q38_ple_layer.commit_speculative(n_accepted, eff_total)
@@ -446,6 +449,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
                     )
                     break
         for b in self.blocks:
+            b.moe.spec_verify_active = False
             if gdn_cg_done and isinstance(b.mixer, GatedDeltaNetMixer):
                 continue
             if hasattr(b.mixer, "commit_speculative_tree"):
@@ -524,6 +528,7 @@ class HybridMoEModel(ColdPrefetchMixin, CUDAGraphDecodeMixin):
         self._spec_verify_tokens = None
         self._spec_verify_hidden = None
         for b, st in zip(self.blocks, layer_states, strict=True):
+            b.moe.spec_verify_active = False
             b.mixer.import_state(st)
         if self.q38_ple_layer is not None and ple_st is not None:
             self.q38_ple_layer.import_state(ple_st)

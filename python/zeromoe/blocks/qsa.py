@@ -23,6 +23,11 @@ if HAS_TORCH:
     import torch
     import torch.nn.functional as F
 
+try:
+    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON, triton_batch_invariant_linear
+except ImportError:  # pragma: no cover
+    HAS_FUSED_TRITON = False
+
 
 class QwenSparseAttentionMixer(StandardGQAMixer):
     """Qwen Sparse Attention (`QSA`, `Qwen3.8-Flash-Next` / `qwen4_exp_text` & `Qwen4-35B-A3B`).
@@ -105,8 +110,16 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 )
                 mx.eval(self.idx_qk_wt, self.idx_k_only_wt)
             else:
-                self.idx_qk_wt = torch.as_tensor(w_arr.T, device=device, dtype=preferred_torch_dtype(device))
+                dt_idx = preferred_torch_dtype(device)
+                self.idx_qk_wt = torch.as_tensor(w_arr.T, device=device, dtype=dt_idx)
                 self.idx_k_only_wt = self.idx_qk_wt[:, self.idx_q_heads * self.index_dim :].contiguous()
+                is_cuda_idx = str(device).startswith("cuda")
+                self.idx_qk_nk: Any = (
+                    torch.as_tensor(w_arr, device=device, dtype=dt_idx).contiguous() if is_cuda_idx else None
+                )
+                self.idx_k_only_nk: Any = (
+                    self.idx_qk_nk[self.idx_q_heads * self.index_dim :].contiguous() if is_cuda_idx else None
+                )
             self.idx_q_norm = (
                 RMSNorm(
                     idx_q_norm_w,
@@ -146,6 +159,14 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 dt = preferred_torch_dtype(device)
                 self.idx_q_wt = torch.as_tensor(idx_q_w.T, device=device, dtype=dt)
                 self.idx_k_wt = torch.as_tensor(idx_k_w.T, device=device, dtype=dt)
+                is_cuda_idx = str(device).startswith("cuda")
+                self.idx_q_nk: Any = (
+                    torch.as_tensor(idx_q_w, device=device, dtype=dt).contiguous() if is_cuda_idx else None
+                )
+                self.idx_k_nk: Any = (
+                    torch.as_tensor(idx_k_w, device=device, dtype=dt).contiguous() if is_cuda_idx else None
+                )
+                self.idx_qk_nk = self.idx_k_only_nk = None
         self._idx_k_cache: Any = None
 
     @property
@@ -254,15 +275,28 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
                 self._idx_k_cache = nik
             self._idx_k_cache[start:need_ik] = ik_new
         else:
+            use_bi = HAS_FUSED_TRITON and x.is_cuda and 1 <= t_len <= 16
             if self.is_q38_indexer:
                 if use_full_dense_window:
-                    ik_new = x @ self.idx_k_only_wt
+                    ik_new = (
+                        triton_batch_invariant_linear(x, self.idx_k_only_nk)
+                        if (use_bi and self.idx_k_only_nk is not None)
+                        else (x @ self.idx_k_only_wt)
+                    )
                 else:
-                    ip = x @ self.idx_qk_wt
+                    ip = (
+                        triton_batch_invariant_linear(x, self.idx_qk_nk)
+                        if (use_bi and self.idx_qk_nk is not None)
+                        else (x @ self.idx_qk_wt)
+                    )
                     iq_proj = ip[:, : self.idx_q_heads * self.index_dim]
                     ik_new = ip[:, self.idx_q_heads * self.index_dim :]
             else:
-                ik_new = x @ self.idx_k_wt
+                ik_new = (
+                    triton_batch_invariant_linear(x, getattr(self, "idx_k_nk", None))
+                    if (use_bi and getattr(self, "idx_k_nk", None) is not None)
+                    else (x @ self.idx_k_wt)
+                )
 
             if (
                 use_full_dense_window

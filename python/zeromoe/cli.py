@@ -96,6 +96,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser) -> None:
         help="[lossy] Optional per-layer active expert cap during M>=2 verify (0=exact verification, >0=approximate)",
     )
     p.add_argument(
+        "--margin-gate-tau",
+        type=float,
+        default=0.0,
+        help="Min top1-top2 logit margin during budgeted M>=2 verify; low-margin tokens fallback to exact M=1",
+    )
+    p.add_argument(
         "--mix-hbm-ratio",
         type=float,
         default=None,
@@ -309,7 +315,8 @@ def _load_engine_and_tok(args: argparse.Namespace) -> tuple[MoESpecEngine, SlabT
     tok = SlabTokenizer(args.slab, vocab_size=model.vocab_size)
     max_draft = 0 if no_spec else None
     tree_mode = str(getattr(args, "tree_mode", "expert") or "expert")
-    engine = MoESpecEngine(model, max_draft_tokens=max_draft, tree_mode=tree_mode)
+    mg_tau = float(getattr(args, "margin_gate_tau", 0.0) or 0.0)
+    engine = MoESpecEngine(model, max_draft_tokens=max_draft, tree_mode=tree_mode, margin_gate_tau=mg_tau)
     return engine, tok
 
 

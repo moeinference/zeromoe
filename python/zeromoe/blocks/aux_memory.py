@@ -18,6 +18,11 @@ if HAS_TORCH:
     import torch
     import torch.nn.functional as F
 
+try:
+    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON, triton_ple_gate_and_norm
+except ImportError:  # pragma: no cover
+    HAS_FUSED_TRITON = False
+
 
 class PLEEngramLayer:
     """Zero-VRAM OS-paged N-gram lookup table backed by Rust `PyPleMmapTable` (`MADV_RANDOM`).
@@ -375,25 +380,35 @@ class Qwen38PLELayer:
         keys = self.key_lin(emb_t).reshape(s_len, c, h)
         val = self.val_lin(emb_t)
 
-        kf = keys.to(torch.float32)
-        kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_key_w.unsqueeze(0).to(
-            torch.float32
-        )
-        qf = hyper.to(torch.float32)
-        qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_query_w.unsqueeze(0).to(
-            torch.float32
-        )
+        if HAS_FUSED_TRITON and hyper.is_cuda and h <= 8192:
+            gated, norm_c = triton_ple_gate_and_norm(
+                keys,
+                hyper,
+                val,
+                self.norm_key_w,
+                self.norm_query_w,
+                self.norm_conv_w,
+                eps=self.eps,
+                inv_sqrt_h=self.inv_sqrt_h,
+            )
+        else:
+            kf = keys.to(torch.float32)
+            nk_w = self.norm_key_w.unsqueeze(0).to(torch.float32)
+            kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * nk_w
+            qf = hyper.to(torch.float32)
+            nq_w = self.norm_query_w.unsqueeze(0).to(torch.float32)
+            qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * nq_w
 
-        dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
-        shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
-        g = torch.sigmoid(shaped)
-        gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
+            dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
+            shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
+            g = torch.sigmoid(shaped)
+            gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
 
-        gf = gated.to(torch.float32)
-        norm_c = (
-            (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
-            * self.norm_conv_w.unsqueeze(0)
-        ).reshape(s_len, self.width)
+            gf = gated.to(torch.float32)
+            norm_c = (
+                (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
+                * self.norm_conv_w.unsqueeze(0)
+            ).reshape(s_len, self.width)
 
         if is_tree:
             parent_list = list(tree_plan.parent_idx)
@@ -488,25 +503,35 @@ class Qwen38PLELayer:
         keys = self.key_lin(emb_t).reshape(s_len, c, h)
         val = self.val_lin(emb_t)
 
-        kf = keys.to(torch.float32)
-        kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_key_w.unsqueeze(0).to(
-            torch.float32
-        )
-        qf = hyper.to(torch.float32)
-        qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * self.norm_query_w.unsqueeze(0).to(
-            torch.float32
-        )
+        if HAS_FUSED_TRITON and hyper.is_cuda and h <= 8192:
+            gated, norm_c = triton_ple_gate_and_norm(
+                keys,
+                hyper,
+                val,
+                self.norm_key_w,
+                self.norm_query_w,
+                self.norm_conv_w,
+                eps=self.eps,
+                inv_sqrt_h=self.inv_sqrt_h,
+            )
+        else:
+            kf = keys.to(torch.float32)
+            nk_w = self.norm_key_w.unsqueeze(0).to(torch.float32)
+            kn = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * nk_w
+            qf = hyper.to(torch.float32)
+            nq_w = self.norm_query_w.unsqueeze(0).to(torch.float32)
+            qn = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + self.eps)) * nq_w
 
-        dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
-        shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
-        g = torch.sigmoid(shaped)
-        gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
+            dot = (kn * qn).sum(dim=-1, keepdim=True) * self.inv_sqrt_h
+            shaped = torch.copysign(torch.sqrt(torch.clamp(dot.abs(), min=1e-6)), dot)
+            g = torch.sigmoid(shaped)
+            gated = (g * val.unsqueeze(1).to(torch.float32)).to(hyper.dtype)
 
-        gf = gated.to(torch.float32)
-        norm_c = (
-            (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
-            * self.norm_conv_w.unsqueeze(0)
-        ).reshape(s_len, self.width)
+            gf = gated.to(torch.float32)
+            norm_c = (
+                (gf * torch.rsqrt(gf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(hyper.dtype)
+                * self.norm_conv_w.unsqueeze(0)
+            ).reshape(s_len, self.width)
 
         if not is_spec:
             padded = torch.cat([self._ring, norm_c], dim=0)
