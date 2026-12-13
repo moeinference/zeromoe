@@ -2297,6 +2297,27 @@ if HAS_TRITON:
         tl.store(out_ids_ptr + offs, -1, mask=(offs >= total_u) & (offs < out_cap))
 
     @triton.jit
+    def _det_slot_sum_kernel(
+        slot_ptr,  # [M * TOP_K, N] float32
+        out_ptr,  # [M, N] out_dtype
+        N: tl.constexpr,
+        TOP_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Batch-invariant sequential `0..TOP_K-1` slot reduction (`0.0` ULP drift between `M=1` and `M>1`)."""
+        m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < N
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        base = m * TOP_K
+        for k in tl.static_range(TOP_K):
+            acc += tl.load(slot_ptr + (base + k) * N + offs, mask=mask, other=0.0).to(tl.float32)
+        out_v = acc.to(tl.bfloat16) if USE_BF16 else acc.to(tl.float16)
+        tl.store(out_ptr + m * N + offs, out_v, mask=mask)
+
+    @triton.jit
     def _prefetch_cold2_tensor_kernel(
         pred_ids_ptr,
         tier_map_ptr,
@@ -2581,6 +2602,11 @@ class CudaTwoStreamMoERunner:
         gstep_2_m1 = _select_cold_gstep(inter // 64)
         gstep_13 = min(4, gstep_13_m1)
         gstep_2 = min(4, gstep_2_m1)
+        if deterministic or (bank.cold_w13 is not None and not hasattr(bank.cold_w13, "_zmoe_host")):
+            gstep_13_m1 = _select_hot_gstep(k_dim // 64)
+            gstep_2_m1 = _select_hot_gstep(inter // 64)
+            gstep_13 = gstep_13_m1
+            gstep_2 = gstep_2_m1
 
         run_hot = bank.has_hot
         run_cold = bank.has_cold and (not skip_cold)
@@ -2764,7 +2790,11 @@ class CudaTwoStreamMoERunner:
 
             if use_2s_m1:
                 main_s.wait_event(self.join_ev)
-            return m1_slot_out.sum(dim=0, keepdim=True).to(x.dtype)
+            out_m1 = torch.empty((1, k_dim), device=x.device, dtype=x.dtype)
+            _det_slot_sum_kernel[(1, triton.cdiv(k_dim, 256))](
+                m1_slot_out, out_m1, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
+            )
+            return out_m1
 
         is_mix_hbm = (
             run_hot
@@ -2900,7 +2930,11 @@ class CudaTwoStreamMoERunner:
                     num_warps=4,
                 )
             if deterministic:
-                return mix_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
+                out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
+                _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
+                    mix_out, out_det, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
+                )
+                return out_det
             return mix_out.to(x.dtype)
 
         if deterministic:
@@ -3221,7 +3255,11 @@ class CudaTwoStreamMoERunner:
             main_stream.wait_event(self.join_ev)
 
         if deterministic:
-            return slot_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
+            out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
+            _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
+                slot_out, out_det, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
+            )
+            return out_det
         if run_hot and run_cold:
             assert hot_out is not None and cold_out is not None
             return (hot_out + cold_out).to(x.dtype)
