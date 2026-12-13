@@ -2205,7 +2205,7 @@ def _metal_moe_2plus2_v2_bank_forward(
     scores: Any,
     bank: Metal2Plus2LayerBank,
 ) -> Any:
-    """MLX GPU `.zmoe v2` (`2+1+1` + `Gaussian LUT` + `M3` `3.5b` + `N-Fast` + `FP16` outliers) dual-tier MoE forward."""
+    """MLX GPU `.zmoe v2` (`2+1+1` + `Gaussian LUT` + `M3` + `N-Fast` + `FP16` outliers) dual-tier MoE forward."""
     orig_prefix = x.shape[:-1]
     k_dim = bank.hidden_dim
     inter_dim = bank.inter_dim
