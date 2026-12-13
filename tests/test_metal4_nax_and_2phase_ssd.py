@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -26,6 +25,8 @@ from zeromoe.kernels.apple_metal_moe import (
 )
 from zeromoe.runtime.expert_pool import TieredExpertPool
 from zeromoe.slab_format import ExpertRecordLayout
+
+mx = pytest.importorskip("mlx.core")
 
 
 def _rel_err(actual: np.ndarray, ref: np.ndarray) -> float:
