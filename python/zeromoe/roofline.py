@@ -172,7 +172,18 @@ def measure_bus_bandwidth(
     return BusBandwidth("CPU", "cpu", round(cpu_bw, 1), None, nvme, True)
 
 
-_STATE_ATTR_PREFIXES = ("_k_cache", "_v_cache", "_cg_", "_state", "_conv_buf", "_ring", "_scratch", "_idx_")
+_STATE_ATTR_PREFIXES = (
+    "_k_cache",
+    "_v_cache",
+    "_cg_",
+    "_state",
+    "_conv_buf",
+    "_ring",
+    "_scratch",
+    "_idx_",
+    "_pooled_",
+    "_blk_",
+)
 
 
 def _array_nbytes(v: Any) -> int:
