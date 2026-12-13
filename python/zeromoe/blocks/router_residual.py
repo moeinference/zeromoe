@@ -165,6 +165,13 @@ class MoERouter:
 
         if HAS_FUSED_TRITON and x.is_cuda and self.wt_nk is not None and 1 <= int(x.shape[0]) <= 16:
             logits_raw = triton_batch_invariant_linear(x, self.wt_nk)
+        elif (not x.is_cuda) and 1 < int(x.shape[0]) <= 16:
+            from zeromoe.kernels import cuda_dense_int4
+
+            if cuda_dense_int4._DENSE_DETERMINISTIC_FP32:
+                logits_raw = torch.cat([x[i : i + 1] @ self.wt for i in range(int(x.shape[0]))], dim=0)
+            else:
+                logits_raw = x @ self.wt
         else:
             logits_raw = x @ self.wt
         if (
@@ -321,8 +328,30 @@ class SharedExpertFFN:
             act_f32 = act_f32.clamp(-65000.0, 65000.0)
         out = self.w2_lin(act_f32.to(x.dtype))
         if self.gate_wt is not None:
-            out = out * torch.sigmoid(x @ self.gate_wt)
+            from zeromoe.kernels import cuda_dense_int4
+
+            if cuda_dense_int4._DENSE_DETERMINISTIC_FP32 and (not x.is_cuda) and 1 < int(x.shape[0]) <= 16:
+                g_lg = torch.cat([x[i : i + 1] @ self.gate_wt for i in range(int(x.shape[0]))], dim=0)
+            else:
+                g_lg = x @ self.gate_wt
+            out = out * torch.sigmoid(g_lg)
         return out
+
+    def forward_ungated_with_logit(self, x: Any) -> tuple[Any, Any | None]:
+        """Return `(shared_raw, gate_logit)` so caller can fuse `sigmoid(gate_logit)` into slot-sum + residual/HC."""
+        if self.backend == "mlx" or not (HAS_FUSED_TRITON and x.is_cuda):
+            return self(x), None
+        gu = self.w13_lin(x)
+        act = triton_swiglu_mul(gu, self.inter_dim)
+        shared_raw = self.w2_lin(act)
+        if self.gate_wt is None:
+            return shared_raw, None
+        g_lg = (
+            triton_batch_invariant_linear(x, self.gate_wt_nk)
+            if (self.gate_wt_nk is not None and 1 <= int(x.shape[0]) <= 16)
+            else (x @ self.gate_wt)
+        )
+        return shared_raw, g_lg
 
     def forward_and_add_cuda(self, x: Any, routed_out: Any) -> Any:
         """Fused SharedExpert SwiGLU + sigmoid-gated residual add into `routed_out`."""

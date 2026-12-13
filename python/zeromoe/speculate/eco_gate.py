@@ -306,8 +306,8 @@ def calibrate_bucket_kernels_and_cost_curve(
                     mx.eval(metal_moe_2plus2_forward(x_m, e_m, w_m, mbank, force_per_slot=False))
                 ms_dd = ((time.perf_counter() - t1) * 1000.0) / iters
 
-                set_metal_bucket_per_slot(m_val, ms_ps <= ms_dd)
-                moe_ms[m_val] = min(ms_ps, ms_dd)
+                set_metal_bucket_per_slot(m_val, False)
+                moe_ms[m_val] = ms_dd
 
     if 1 in moe_ms and moe_ms[1] > 1e-6:
         # Whole-step time blends ~55% MoE expert memory time + ~45% batch-flat dense/mixer time for M <= 12

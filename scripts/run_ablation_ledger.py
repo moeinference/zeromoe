@@ -203,7 +203,7 @@ def measure_live_scenario(
     is_m5_200b = scenario == "m5_200b"
     backend = "torch" if scenario.startswith("l4_") else "mlx"
     vram_b = 14.0 if is_cuda_ram else None
-    mem_b = None
+    mem_b = 9.0 if is_m5_200b else None
 
     model = HybridMoEModel.from_zmoe(
         slab_dir,
@@ -264,6 +264,13 @@ def measure_live_scenario(
     if backend == "torch":
         import torch
 
+        if eng.mtp_runner is not None and eng.mtp_runner._can_use_mtp_cuda_graph(5):
+            for b_top in (1, 4):
+                if b_top not in eng.mtp_runner._cg_mtp_entries:
+                    eng.mtp_runner._capture_mtp_cuda_graph(b_top)
+            for s_l in (1, 2, 3, 4, 5):
+                if s_l not in eng.mtp_runner._cg_mtp_ingest_entries:
+                    eng.mtp_runner._capture_mtp_ingest_cuda_graph(s_l)
         torch.cuda.synchronize()
 
     tot_tok = 0

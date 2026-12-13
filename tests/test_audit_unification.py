@@ -230,3 +230,62 @@ def test_token_alpha_preserves_sub_unit_norm_on_dropped_experts() -> None:
     w_b = torch.full((4, 8), 0.125, dtype=torch.float32)
     _, w_out = apply_expert_budget_torch(ids_b, w_b, num_experts=16, budget=2)
     assert torch.allclose(w_out.sum(dim=-1), torch.full((4,), 0.25), atol=1e-4)
+
+
+def test_monomoe_weight_major_batch_invariance_and_fused_slot_sum(tmp_path: Path) -> None:
+    import torch
+
+    from zeromoe.kernels.cuda_fused_ops import (
+        triton_hc_apply,
+        triton_residual_add_rmsnorm,
+        triton_slot_sum_hc_apply,
+        triton_slot_sum_residual_add_rmsnorm,
+    )
+
+    slab = tmp_path / "monomoe_q4.zmoe"
+    _build_synthetic_qwen4_slab(slab)
+    devs = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devs:
+        model = HybridMoEModel.from_zmoe(slab, backend="torch", device=dev, mix_hbm_hot_ratio=0.25)
+        model.set_deterministic(True)
+        moe = model.blocks[0].moe
+        top_k = moe.router.top_k
+        h_dim = moe.hidden_dim
+
+        torch.manual_seed(42)
+        dt = model._torch_dtype
+        x_m5 = torch.randn((5, h_dim), device=dev, dtype=dt)
+        # Deterministic routing + MoE forward: M=5 vs M=1 row-by-row must be bit-identical (max_diff == 0.0)!
+        out_m5 = moe.forward(x_m5)
+        out_m1 = torch.cat([moe.forward(x_m5[i : i + 1]) for i in range(5)], dim=0)
+        assert float((out_m5.float() - out_m1.float()).abs().max().item()) == 0.0
+
+        # Fused slot-sum into 4-stream HC apply and 1-stream residual+RMSNorm
+        slot_out, shared_out = moe.forward_slots(x_m5)
+        assert slot_out.shape == (5 * top_k, h_dim)
+        summed = slot_out.view(5, top_k, h_dim).sum(dim=1).to(dt)
+        if shared_out is not None:
+            summed = summed + shared_out
+
+        hyper = torch.randn((5, 4, h_dim), device=dev, dtype=dt)
+        inj = torch.randn((5, 4), device=dev, dtype=dt)
+        hc_ref = (
+            triton_hc_apply(hyper, summed, inj)
+            if dev == "cuda"
+            else (hyper + inj[:, :, None] * summed[:, None, :])
+        )
+        hc_fus = triton_slot_sum_hc_apply(hyper, slot_out, shared_out, inj, top_k=top_k)
+        assert float((hc_ref.float() - hc_fus.float()).abs().max().item()) < 2e-2
+
+        res_in = torch.randn((5, h_dim), device=dev, dtype=dt)
+        nw = torch.ones((h_dim,), device=dev, dtype=dt)
+        if dev == "cuda":
+            h_ref, n_ref = triton_residual_add_rmsnorm(res_in, summed, nw, 1e-6)
+        else:
+            h_ref = res_in + summed
+            hf = h_ref.float()
+            n_ref = (hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(dt) * nw
+        h_fus, n_fus = triton_slot_sum_residual_add_rmsnorm(res_in, slot_out, shared_out, nw, 1e-6, top_k=top_k)
+        assert float((h_ref.float() - h_fus.float()).abs().max().item()) < 2e-2
+        assert float((n_ref.float() - n_fus.float()).abs().max().item()) < 2e-2
+        model.set_deterministic(False)

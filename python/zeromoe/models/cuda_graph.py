@@ -10,7 +10,12 @@ from zeromoe.blocks.linear_norm import preferred_torch_dtype
 from zeromoe.kernels import HAS_TORCH
 
 try:
-    from zeromoe.kernels.cuda_fused_ops import HAS_FUSED_TRITON, triton_residual_add_rmsnorm
+    from zeromoe.kernels.cuda_fused_ops import (
+        HAS_FUSED_TRITON,
+        triton_residual_add_rmsnorm,
+        triton_slot_sum_hc_apply,
+        triton_slot_sum_residual_add_rmsnorm,
+    )
 except ImportError:  # pragma: no cover
     HAS_FUSED_TRITON = False
 
@@ -227,8 +232,24 @@ class CUDAGraphDecodeMixin:
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
-                    moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
-                    h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
+                    if HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16 and mlp_inj is not None:
+                        slot_out, sh_out, sh_gate = blk.moe.forward_slots(
+                            moe_in,
+                            stage_override=st_ov,
+                            precomputed_shared_out=y_shared,
+                            return_gate_logit=True,
+                        )
+                        h4 = triton_slot_sum_hc_apply(
+                            h_mid,
+                            slot_out,
+                            sh_out,
+                            mlp_inj,
+                            top_k=blk.moe.router.top_k,
+                            shared_gate_logit=sh_gate,
+                        )
+                    else:
+                        moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
+                        h4 = blk.mlp_gr.apply(h_mid, moe_out, mlp_inj)
                     if idx in cap_idx_pos:
                         cap_bufs[cap_idx_pos[idx]].copy_(h4.mean(dim=1))
                 mixed_final, _ = self.final_gr.read(h4)
@@ -277,16 +298,47 @@ class CUDAGraphDecodeMixin:
                     cur_p = idx & 1
                     st_ov = pingpong_pf.wait_and_get(cur_p) if (pingpong_pf is not None and pf_armed[cur_p]) else None
                     pf_armed[cur_p] = False
-                    moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
-                    if idx + 1 < n_blk:
-                        nxt_norm = self.blocks[idx + 1].input_norm
-                        assert nxt_norm is not None
-                        h, normed_in = triton_residual_add_rmsnorm(h_mid, moe_out, nxt_norm.weight, nxt_norm.eps)
-                    else:
-                        assert self.final_norm is not None
-                        h, normed_final = triton_residual_add_rmsnorm(
-                            h_mid, moe_out, self.final_norm.weight, self.final_norm.eps
+                    if HAS_FUSED_TRITON and blk.moe.is_mode_a and m_tok <= 16:
+                        slot_out, sh_out, sh_gate = blk.moe.forward_slots(
+                            moe_in,
+                            stage_override=st_ov,
+                            precomputed_shared_out=y_shared,
+                            return_gate_logit=True,
                         )
+                        if idx + 1 < n_blk:
+                            nxt_norm = self.blocks[idx + 1].input_norm
+                            assert nxt_norm is not None
+                            h, normed_in = triton_slot_sum_residual_add_rmsnorm(
+                                h_mid,
+                                slot_out,
+                                sh_out,
+                                nxt_norm.weight,
+                                nxt_norm.eps,
+                                top_k=blk.moe.router.top_k,
+                                shared_gate_logit=sh_gate,
+                            )
+                        else:
+                            assert self.final_norm is not None
+                            h, normed_final = triton_slot_sum_residual_add_rmsnorm(
+                                h_mid,
+                                slot_out,
+                                sh_out,
+                                self.final_norm.weight,
+                                self.final_norm.eps,
+                                top_k=blk.moe.router.top_k,
+                                shared_gate_logit=sh_gate,
+                            )
+                    else:
+                        moe_out = blk.moe.forward(moe_in, stage_override=st_ov, precomputed_shared_out=y_shared)
+                        if idx + 1 < n_blk:
+                            nxt_norm = self.blocks[idx + 1].input_norm
+                            assert nxt_norm is not None
+                            h, normed_in = triton_residual_add_rmsnorm(h_mid, moe_out, nxt_norm.weight, nxt_norm.eps)
+                        else:
+                            assert self.final_norm is not None
+                            h, normed_final = triton_residual_add_rmsnorm(
+                                h_mid, moe_out, self.final_norm.weight, self.final_norm.eps
+                            )
                     if idx in cap_idx_pos:
                         cap_bufs[cap_idx_pos[idx]].copy_(h)
                 logits = self.project_logits(normed_final, already_normed=True)  # type: ignore[attr-defined]

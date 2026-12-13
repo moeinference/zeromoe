@@ -349,6 +349,91 @@ if HAS_FUSED_TRITON:
             tl.store(out_ptr + base + offs, y_out, mask=mask)
 
     @triton.jit
+    def _hc_slot_sum_apply_kernel(
+        hyper_ptr,  # [S, C, H]
+        slot_ptr,  # [S * TOP_K, H] f32
+        shared_ptr,  # [S, H] (used if HAS_SHARED)
+        sh_gate_ptr,  # [S, 1] (used if HAS_SH_GATE)
+        inj_ptr,  # [S, C]
+        out_ptr,  # [S, C, H]
+        C: tl.constexpr,
+        H: tl.constexpr,
+        TOP_K: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        HAS_SHARED: tl.constexpr,
+        HAS_SH_GATE: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Fuses fixed-order `top_k` MoE slot-sum + gated SharedExpert + 4-stream `hc_apply` in 1 kernel."""
+        s = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        b_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        slot_base = s * TOP_K
+        for k_i in tl.static_range(TOP_K):
+            b_acc += tl.load(slot_ptr + (slot_base + k_i) * H + offs, mask=mask, other=0.0).to(tl.float32)
+        b_cast = b_acc.to(tl.bfloat16) if USE_BF16 else b_acc.to(tl.float16)
+        b = b_cast.to(tl.float32)
+        if HAS_SHARED:
+            sh = tl.load(shared_ptr + s * H + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SH_GATE:
+                sg = tl.sigmoid(tl.load(sh_gate_ptr + s).to(tl.float32))
+                sh = sh * sg
+            b_tot = (b + sh).to(tl.bfloat16) if USE_BF16 else (b + sh).to(tl.float16)
+            b = b_tot.to(tl.float32)
+        for ci in tl.static_range(C):
+            base = (s * C + ci) * H
+            h = tl.load(hyper_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(inj_ptr + s * C + ci).to(tl.float32)
+            y = h + g * b
+            y_out = y.to(tl.bfloat16) if USE_BF16 else y.to(tl.float16)
+            tl.store(out_ptr + base + offs, y_out, mask=mask)
+
+    @triton.jit
+    def _residual_slot_sum_rmsnorm_kernel(
+        h_ptr,  # [S, D]
+        slot_ptr,  # [S * TOP_K, D] f32
+        shared_ptr,  # [S, D] (used if HAS_SHARED)
+        sh_gate_ptr,  # [S, 1] (used if HAS_SH_GATE)
+        w_ptr,  # [D]
+        h_out_ptr,  # [S, D]
+        n_out_ptr,  # [S, D]
+        eps,
+        D: tl.constexpr,
+        TOP_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_SHARED: tl.constexpr,
+        HAS_SH_GATE: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """Fuses fixed-order `top_k` MoE slot-sum + gated SharedExpert + residual add + RMSNorm in 1 kernel."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        b_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        slot_base = row * TOP_K
+        for k_i in tl.static_range(TOP_K):
+            b_acc += tl.load(slot_ptr + (slot_base + k_i) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        b_cast = b_acc.to(tl.bfloat16) if USE_BF16 else b_acc.to(tl.float16)
+        b = b_cast.to(tl.float32)
+        if HAS_SHARED:
+            sh = tl.load(shared_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SH_GATE:
+                sg = tl.sigmoid(tl.load(sh_gate_ptr + row).to(tl.float32))
+                sh = sh * sg
+            b_tot = (b + sh).to(tl.bfloat16) if USE_BF16 else (b + sh).to(tl.float16)
+            b = b_tot.to(tl.float32)
+        hv = tl.load(h_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        y_dt = (hv + b).to(tl.bfloat16) if USE_BF16 else (hv + b).to(tl.float16)
+        tl.store(h_out_ptr + row * D + offs, y_dt, mask=mask)
+        yf = y_dt.to(tl.float32)
+        inv = tl.rsqrt(tl.sum(yf * yf, axis=0) / D + eps)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0)
+        normed = (yf * inv).to(tl.bfloat16) if USE_BF16 else (yf * inv).to(tl.float16)
+        tl.store(n_out_ptr + row * D + offs, normed * w, mask=mask)
+
+    @triton.jit
     def _batch_invariant_fp_gemv_kernel(
         x_ptr,  # [M_actual, K]
         w_nk_ptr,  # [N, K] row-major contiguous
@@ -1004,3 +1089,101 @@ def triton_ple_gate_and_norm(
         num_warps=nw,
     )
     return gated_out, norm_c_out
+
+
+def triton_slot_sum_hc_apply(
+    hyper: Any,
+    slot_out: Any,
+    shared_out: Any | None,
+    inject: Any,
+    *,
+    top_k: int,
+    shared_gate_logit: Any | None = None,
+) -> Any:
+    """Fuse fixed-order `top_k` MoE slot summation + optional gated SharedExpert + 4-stream `hc_apply`."""
+    s_len, c, h = int(hyper.shape[0]), int(hyper.shape[1]), int(hyper.shape[2])
+    if not (HAS_FUSED_TRITON and hyper.is_cuda):
+        routed = slot_out.view(s_len, top_k, h).sum(dim=1).to(hyper.dtype)
+        if shared_out is not None:
+            sh = shared_out
+            if shared_gate_logit is not None:
+                sh = (sh.to(torch.float32) * torch.sigmoid(shared_gate_logit.to(torch.float32))).to(hyper.dtype)
+            routed = routed + sh
+        return hyper + inject[:, :, None] * routed[:, None, :]
+
+    out = torch.empty_like(hyper)
+    has_sh = shared_out is not None
+    has_sg = has_sh and (shared_gate_logit is not None)
+    sh_arg = shared_out.contiguous() if has_sh else hyper
+    sg_arg = shared_gate_logit.contiguous() if has_sg else inject
+    _hc_slot_sum_apply_kernel[(s_len, triton.cdiv(h, 256))](
+        hyper.contiguous(),
+        slot_out.contiguous(),
+        sh_arg,
+        sg_arg,
+        inject.contiguous(),
+        out,
+        C=c,
+        H=h,
+        TOP_K=int(top_k),
+        BLOCK_H=256,
+        HAS_SHARED=has_sh,
+        HAS_SH_GATE=has_sg,
+        USE_BF16=hyper.dtype == torch.bfloat16,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_slot_sum_residual_add_rmsnorm(
+    h: Any,
+    slot_out: Any,
+    shared_out: Any | None,
+    weight: Any,
+    eps: float,
+    *,
+    top_k: int,
+    shared_gate_logit: Any | None = None,
+) -> tuple[Any, Any]:
+    """Fuse fixed-order `top_k` MoE slot summation + optional gated SharedExpert + residual add + RMSNorm."""
+    d = int(h.shape[-1])
+    h_2d = h.reshape(-1, d).contiguous()
+    rows = int(h_2d.shape[0])
+    if not (HAS_FUSED_TRITON and h_2d.is_cuda):
+        routed = slot_out.view(rows, top_k, d).sum(dim=1).to(h.dtype)
+        if shared_out is not None:
+            sh = shared_out.reshape(rows, d)
+            if shared_gate_logit is not None:
+                sh = (sh.to(torch.float32) * torch.sigmoid(shared_gate_logit.to(torch.float32))).to(h.dtype)
+            routed = routed + sh
+        h_out = h_2d + routed
+        hf = h_out.to(torch.float32)
+        n_out = (hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(eps))).to(h.dtype) * weight
+        return h_out.reshape(h.shape), n_out.reshape(h.shape)
+
+    h_out = torch.empty_like(h_2d)
+    n_out = torch.empty_like(h_2d)
+    block_d = triton.next_power_of_2(d)
+    nw = 4 if block_d <= 2048 else 8
+    has_sh = shared_out is not None
+    has_sg = has_sh and (shared_gate_logit is not None)
+    sh_arg = shared_out.reshape(rows, d).contiguous() if has_sh else h_2d
+    sg_arg = shared_gate_logit.contiguous() if has_sg else h_2d
+    _residual_slot_sum_rmsnorm_kernel[(rows,)](
+        h_2d,
+        slot_out.contiguous(),
+        sh_arg,
+        sg_arg,
+        weight,
+        h_out,
+        n_out,
+        float(eps),
+        D=d,
+        TOP_K=int(top_k),
+        BLOCK_D=block_d,
+        HAS_SHARED=has_sh,
+        HAS_SH_GATE=has_sg,
+        USE_BF16=h.dtype == torch.bfloat16,
+        num_warps=nw,
+    )
+    return h_out.reshape(h.shape), n_out.reshape(h.shape)

@@ -188,6 +188,237 @@ if HAS_TRITON:
         tl.store(tok_mask_ptr + offs_s, 0, mask=tail_mask)
 
     @triton.jit
+    def _monomoe_wm_w13_kernel(
+        x_ptr,
+        unique_tcode_ptr,
+        tok_mask_ptr,
+        u_slots_ptr,
+        hot_w_ptr,
+        hot_s_ptr,
+        hot_z_ptr,
+        cold_w_ptr,
+        cold_s_ptr,
+        cold_z_ptr,
+        inter_out_ptr,
+        M_actual,
+        INTER: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """MonoMoE (arXiv:2609.04244) Swap-AB Weight-Major Tensor-Core W13+SwiGLU (`weights [BN, 64] @ x_t [64, 16]`).
+
+        Eliminates 2x `[BLOCK_N, 64]` weight transposes per group, reads each unique expert once across `M=1..16`,
+        and achieves 0.0 ULP batch invariance between `M=1` and `M>1`.
+        """
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        u_idx = tl.program_id(0)
+        pid_n = tl.program_id(1)
+
+        t_code = tl.load(unique_tcode_ptr + u_idx)
+        if t_code == -1:
+            return
+        tmask = tl.load(tok_mask_ptr + u_idx)
+        if tmask == 0:
+            return
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < INTER
+        offs_u = offs_n + INTER
+        n2: tl.constexpr = INTER * 2
+        n_groups: tl.constexpr = K // 64
+        offs_k = tl.arange(0, 64)
+        offs_m = tl.arange(0, 16)
+        active_m = (((tmask >> offs_m) & 1) != 0) & (offs_m < M_actual)
+
+        acc_g = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
+
+        if t_code >= 0:
+            local_slot = t_code
+            k_words: tl.constexpr = K // 8
+            w_base = local_slot * (n2 * k_words)
+            s_base = local_slot * (n2 * n_groups)
+            offs_w4 = tl.arange(0, 8)
+            shifts4 = tl.arange(0, 8) * 4
+
+            for g in range(0, n_groups):
+                x_tile = tl.load(
+                    x_ptr + offs_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                    mask=active_m[:, None],
+                    other=0.0,
+                ).to(COMPUTE_DT)
+                x_sum = tl.sum(x_tile.to(tl.float32), axis=1)
+                x_t = tl.trans(x_tile)
+
+                col_w = (g * 8 + offs_w4)[None, :]
+                pg = tl.load(hot_w_ptr + w_base + offs_n[:, None] * k_words + col_w, mask=mask_n[:, None], other=0)
+                pu = tl.load(hot_w_ptr + w_base + offs_u[:, None] * k_words + col_w, mask=mask_n[:, None], other=0)
+
+                qg = tl.reshape(((pg[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
+                qu = tl.reshape(((pu[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
+
+                dg = tl.dot(qg, x_t)
+                du = tl.dot(qu, x_t)
+
+                sg = tl.load(hot_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zg = tl.load(hot_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                su = tl.load(hot_s_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zu = tl.load(hot_z_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+
+                acc_g += dg * sg[:, None] + zg[:, None] * x_sum[None, :]
+                acc_u += du * su[:, None] + zu[:, None] * x_sum[None, :]
+        else:
+            local_slot = -(t_code + 2)
+            k_words2: tl.constexpr = K // 16
+            w_base = local_slot * (n2 * k_words2)
+            s_base = local_slot * (n2 * n_groups)
+            offs_w2 = tl.arange(0, 4)
+            shifts2 = tl.arange(0, 16) * 2
+
+            for g in range(0, n_groups):
+                x_tile = tl.load(
+                    x_ptr + offs_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                    mask=active_m[:, None],
+                    other=0.0,
+                ).to(COMPUTE_DT)
+                x_sum = tl.sum(x_tile.to(tl.float32), axis=1)
+                x_t = tl.trans(x_tile)
+
+                col_w = (g * 4 + offs_w2)[None, :]
+                pg = tl.load(cold_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0)
+                pu = tl.load(cold_w_ptr + w_base + offs_u[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0)
+
+                qg = tl.reshape(((pg[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+                qu = tl.reshape(((pu[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+
+                dg = tl.dot(qg, x_t)
+                du = tl.dot(qu, x_t)
+
+                sg_r = tl.load(cold_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zg_r = tl.load(cold_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                su_r = tl.load(cold_s_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zu_r = tl.load(cold_z_ptr + s_base + offs_u * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+
+                acc_g += dg * (4.0 * sg_r)[:, None] + (zg_r + 1.5 * sg_r)[:, None] * x_sum[None, :]
+                acc_u += du * (4.0 * su_r)[:, None] + (zu_r + 1.5 * su_r)[:, None] * x_sum[None, :]
+
+        act_f32 = tl.trans((acc_g * tl.sigmoid(acc_g)) * acc_u)
+        if USE_BF16:
+            act_out = act_f32.to(tl.bfloat16)
+        else:
+            act_out = tl.maximum(tl.minimum(act_f32, 65000.0), -65000.0).to(tl.float16)
+        slots_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=active_m, other=0)
+        tl.store(
+            inter_out_ptr + slots_m[:, None] * INTER + offs_n[None, :],
+            act_out,
+            mask=active_m[:, None] & mask_n[None, :],
+        )
+
+    @triton.jit
+    def _monomoe_wm_w2_slot_kernel(
+        act_ptr,
+        unique_tcode_ptr,
+        tok_mask_ptr,
+        u_slots_ptr,
+        u_scores_ptr,
+        hot_w_ptr,
+        hot_s_ptr,
+        hot_z_ptr,
+        cold_w_ptr,
+        cold_s_ptr,
+        cold_z_ptr,
+        slot_out_ptr,
+        M_actual,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ) -> None:
+        """MonoMoE (arXiv:2609.04244) Swap-AB Weight-Major W2 writing directly to `slot_out` (`0` `tl.atomic_add`)."""
+        COMPUTE_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        u_idx = tl.program_id(0)
+        pid_n = tl.program_id(1)
+
+        t_code = tl.load(unique_tcode_ptr + u_idx)
+        if t_code == -1:
+            return
+        tmask = tl.load(tok_mask_ptr + u_idx)
+        if tmask == 0:
+            return
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        n_groups: tl.constexpr = K // 64
+        offs_k = tl.arange(0, 64)
+        offs_m = tl.arange(0, 16)
+        active_m = (((tmask >> offs_m) & 1) != 0) & (offs_m < M_actual)
+        slots_m = tl.load(u_slots_ptr + u_idx * 16 + offs_m, mask=active_m, other=0)
+        scores_m = tl.load(u_scores_ptr + u_idx * 16 + offs_m, mask=active_m, other=0.0).to(tl.float32)
+
+        acc = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
+
+        if t_code >= 0:
+            local_slot = t_code
+            k_words: tl.constexpr = K // 8
+            w_base = local_slot * (N * k_words)
+            s_base = local_slot * (N * n_groups)
+            offs_w4 = tl.arange(0, 8)
+            shifts4 = tl.arange(0, 8) * 4
+
+            for g in range(0, n_groups):
+                a_tile = tl.load(
+                    act_ptr + slots_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                    mask=active_m[:, None],
+                    other=0.0,
+                ).to(COMPUTE_DT)
+                a_sum = tl.sum(a_tile.to(tl.float32), axis=1)
+                a_t = tl.trans(a_tile)
+
+                col_w = (g * 8 + offs_w4)[None, :]
+                packed = tl.load(hot_w_ptr + w_base + offs_n[:, None] * k_words + col_w, mask=mask_n[:, None], other=0)
+                qw = tl.reshape(((packed[:, :, None] >> shifts4[None, None, :]) & 0xF).to(COMPUTE_DT), (BLOCK_N, 64))
+                dot_q = tl.dot(qw, a_t)
+
+                sc = tl.load(hot_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zp = tl.load(hot_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                acc += dot_q * sc[:, None] + zp[:, None] * a_sum[None, :]
+        else:
+            local_slot = -(t_code + 2)
+            k_words2: tl.constexpr = K // 16
+            w_base = local_slot * (N * k_words2)
+            s_base = local_slot * (N * n_groups)
+            offs_w2 = tl.arange(0, 4)
+            shifts2 = tl.arange(0, 16) * 2
+
+            for g in range(0, n_groups):
+                a_tile = tl.load(
+                    act_ptr + slots_m[:, None] * K + (g * 64 + offs_k)[None, :],
+                    mask=active_m[:, None],
+                    other=0.0,
+                ).to(COMPUTE_DT)
+                a_sum = tl.sum(a_tile.to(tl.float32), axis=1)
+                a_t = tl.trans(a_tile)
+
+                col_w = (g * 4 + offs_w2)[None, :]
+                packed = tl.load(
+                    cold_w_ptr + w_base + offs_n[:, None] * k_words2 + col_w, mask=mask_n[:, None], other=0
+                )
+                qw = tl.reshape(((packed[:, :, None] >> shifts2[None, None, :]) & 0x3).to(COMPUTE_DT), (BLOCK_N, 64))
+                dot_q = tl.dot(qw, a_t)
+
+                sc_r = tl.load(cold_s_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                zp_r = tl.load(cold_z_ptr + s_base + offs_n * n_groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                acc += dot_q * (4.0 * sc_r)[:, None] + (zp_r + 1.5 * sc_r)[:, None] * a_sum[None, :]
+
+        weighted = tl.trans(acc) * scores_m[:, None]
+        tl.store(
+            slot_out_ptr + slots_m[:, None] * N + offs_n[None, :],
+            weighted,
+            mask=active_m[:, None] & mask_n[None, :],
+        )
+
+    @triton.jit
     def _mix_hbm_tc_w13_swiglu_kernel(
         x_ptr,
         unique_tcode_ptr,
@@ -2638,9 +2869,10 @@ class CudaTwoStreamMoERunner:
         skip_cold: bool = False,
         stage_override: tuple[Any, ...] | None = None,
         force_per_slot: bool | None = None,
+        return_slots: bool = False,
     ) -> Any:
         if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
-            return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank)
+            return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
 
         use_det = self.deterministic if deterministic is None else deterministic
         m_tok, k_dim = x.shape
@@ -2686,6 +2918,8 @@ class CudaTwoStreamMoERunner:
         run_hot = bank.has_hot
         run_cold = bank.has_cold and (not skip_cold)
         if not run_hot and not run_cold:
+            if return_slots:
+                return torch.zeros((num_slots, k_dim), device=x.device, dtype=torch.float32)
             return torch.zeros((m_tok, k_dim), device=x.device, dtype=x.dtype)
 
         use_bf16 = x.dtype == torch.bfloat16
@@ -2710,16 +2944,29 @@ class CudaTwoStreamMoERunner:
             self._scratch_inter = torch.empty((max(num_slots, self.max_slots), inter), device=x.device, dtype=x.dtype)
         inter_buf = self._scratch_inter[:num_slots]
 
-        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
-        use_per_slot = (
-            True
-            if (m_tok == 1 or (use_nested and eff_top_lo < top_k))
-            else (
-                bool(force_per_slot)
-                if force_per_slot is not None
-                else (m_tok in self.per_slot_m_buckets or _CUDA_BUCKET_PER_SLOT.get(m_tok, False))
-            )
+        is_mix_hbm = (
+            run_hot
+            and run_cold
+            and (not use_nested)
+            and (not hasattr(bank.cold_w13, "_zmoe_host"))
+            and (bank.cache_map is None or bank.skip_lo_plane)
+            and (stage_override is None or bank.skip_lo_plane)
         )
+        can_monomoe = is_mix_hbm and inter >= 32 and k_dim >= 64
+
+        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` non-det, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
+        if deterministic and can_monomoe and force_per_slot is None:
+            use_per_slot = False
+        else:
+            use_per_slot = (
+                True
+                if (m_tok == 1 or (use_nested and eff_top_lo < top_k))
+                else (
+                    bool(force_per_slot)
+                    if force_per_slot is not None
+                    else (m_tok in self.per_slot_m_buckets or _CUDA_BUCKET_PER_SLOT.get(m_tok, False))
+                )
+            )
         if use_per_slot and num_slots <= self.max_slots:
             if (
                 self._scratch_slot_out is None
@@ -2886,37 +3133,25 @@ class CudaTwoStreamMoERunner:
 
             if use_2s_m1:
                 main_s.wait_event(self.join_ev)
+            if return_slots:
+                return m1_slot_out
             out_m1 = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
             _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
                 m1_slot_out, out_m1, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
             )
             return out_m1
 
-        is_mix_hbm = (
-            run_hot
-            and run_cold
-            and (not use_nested)
-            and (not hasattr(bank.cold_w13, "_zmoe_host"))
-            and (bank.cache_map is None or bank.skip_lo_plane)
-            and (stage_override is None or bank.skip_lo_plane)
-        )
         if is_mix_hbm:
-            if deterministic:
-                if (
-                    self._scratch_slot_out is None
-                    or self._scratch_slot_out.shape[0] < num_slots
-                    or self._scratch_slot_out.shape[1] != k_dim
-                ):
-                    self._scratch_slot_out = torch.empty(
-                        (max(num_slots, self.max_slots), k_dim), device=x.device, dtype=torch.float32
-                    )
-                mix_out = self._scratch_slot_out[:num_slots]
-                mix_out.zero_()
-            else:
-                if self._scratch_hot_out is None or self._scratch_hot_out.shape[1] != k_dim:
-                    self._scratch_hot_out = torch.empty((16, k_dim), device=x.device, dtype=torch.float32)
-                mix_out = self._scratch_hot_out[:m_tok]
-                mix_out.zero_()
+            if (
+                self._scratch_slot_out is None
+                or self._scratch_slot_out.shape[0] < num_slots
+                or self._scratch_slot_out.shape[1] != k_dim
+            ):
+                self._scratch_slot_out = torch.empty(
+                    (max(num_slots, self.max_slots), k_dim), device=x.device, dtype=torch.float32
+                )
+            mix_slot_out = self._scratch_slot_out[:num_slots]
+            mix_slot_out.zero_()
 
             _build_mix_hbm_bitmask_kernel[(1,)](
                 e_flat,
@@ -2933,12 +3168,10 @@ class CudaTwoStreamMoERunner:
                 top_k,
                 MAX_SLOTS=max_pow2,
             )
-            if (m_tok <= 8 or deterministic) and (k_dim // 64) >= 4 and (inter // 64) >= 4:
-                mix_mcap = 4 if m_tok <= 4 else (8 if m_tok <= 8 else 16)
-                mix_gs13 = _select_hot_gstep(k_dim // 64)
-                mix_gs2 = _select_hot_gstep(inter // 64)
-                mix_bn = 16
-                _mix_hbm_128b_w13_swiglu_kernel[(u_max, triton.cdiv(inter, mix_bn))](
+            if can_monomoe:
+                wm_bn13 = 64 if inter >= 64 else 32
+                wm_bn2 = 64 if k_dim >= 64 else 32
+                _monomoe_wm_w13_kernel[(u_max, triton.cdiv(inter, wm_bn13))](
                     x,
                     self.hot_u_slot,
                     self.hot_tmask,
@@ -2953,13 +3186,12 @@ class CudaTwoStreamMoERunner:
                     m_tok,
                     INTER=inter,
                     K=k_dim,
-                    BLOCK_N=mix_bn,
-                    GSTEP=mix_gs13,
-                    M_CAP=mix_mcap,
+                    BLOCK_N=wm_bn13,
                     USE_BF16=use_bf16,
-                    num_warps=2,
+                    num_warps=4,
+                    num_stages=2,
                 )
-                _mix_hbm_128b_w2_reduce_kernel[(u_max, triton.cdiv(k_dim, mix_bn))](
+                _monomoe_wm_w2_slot_kernel[(u_max, triton.cdiv(k_dim, wm_bn2))](
                     inter_buf,
                     self.hot_u_slot,
                     self.hot_tmask,
@@ -2971,15 +3203,14 @@ class CudaTwoStreamMoERunner:
                     bank.cold_w2,
                     bank.cold_s2,
                     bank.cold_z2,
-                    mix_out,
+                    mix_slot_out,
                     m_tok,
                     N=k_dim,
                     K=inter,
-                    BLOCK_N=mix_bn,
-                    GSTEP=mix_gs2,
-                    M_CAP=mix_mcap,
-                    DETERMINISTIC=deterministic,
-                    num_warps=2,
+                    BLOCK_N=wm_bn2,
+                    USE_BF16=use_bf16,
+                    num_warps=4,
+                    num_stages=2,
                 )
             else:
                 mix_bn13 = 64 if inter >= 64 else 32
@@ -3016,24 +3247,25 @@ class CudaTwoStreamMoERunner:
                     bank.cold_w2,
                     bank.cold_s2,
                     bank.cold_z2,
-                    mix_out,
+                    mix_slot_out,
                     m_tok,
                     N=k_dim,
                     K=inter,
                     BLOCK_N=mix_bn2,
-                    DETERMINISTIC=deterministic,
+                    DETERMINISTIC=True,
                     USE_BF16=use_bf16,
                     num_warps=4,
                 )
-            if deterministic:
-                out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
-                _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
-                    mix_out, out_det, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
-                )
-                return out_det
-            return mix_out.to(x.dtype)
+            if return_slots:
+                return mix_slot_out
+            out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
+            _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
+                mix_slot_out, out_det, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4
+            )
+            return out_det
 
-        if deterministic:
+        use_slot_buf = deterministic or return_slots
+        if use_slot_buf:
             if (
                 self._scratch_slot_out is None
                 or self._scratch_slot_out.shape[0] < num_slots
@@ -3176,7 +3408,7 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=c_bn,
                     GSTEP=gstep_2,
                     M_CAP=c_mcap,
-                    DETERMINISTIC=deterministic,
+                    DETERMINISTIC=use_slot_buf,
                     HAS_CACHE=has_cache,
                     HAS_STAGE=has_stage,
                     HAS_LO=use_nested,
@@ -3232,7 +3464,7 @@ class CudaTwoStreamMoERunner:
                     K=inter,
                     BLOCK_N=block_n,
                     GSTEP=gstep_2,
-                    DETERMINISTIC=deterministic,
+                    DETERMINISTIC=use_slot_buf,
                     USE_BF16=use_bf16,
                     HAS_CACHE=has_cache,
                     HAS_STAGE=has_stage,
@@ -3304,7 +3536,7 @@ class CudaTwoStreamMoERunner:
                     BLOCK_N=h_bn,
                     GSTEP=h_gs2,
                     M_CAP=h_mcap,
-                    DETERMINISTIC=deterministic,
+                    DETERMINISTIC=use_slot_buf,
                     num_warps=2,
                 )
             else:
@@ -3342,7 +3574,7 @@ class CudaTwoStreamMoERunner:
                     K=inter,
                     BLOCK_N=hot_bn2,
                     GSTEP=1,
-                    DETERMINISTIC=deterministic,
+                    DETERMINISTIC=use_slot_buf,
                     USE_BF16=use_bf16,
                     num_warps=4,
                 )
@@ -3350,7 +3582,9 @@ class CudaTwoStreamMoERunner:
         if use_2s:
             main_stream.wait_event(self.join_ev)
 
-        if deterministic:
+        if return_slots:
+            return slot_out
+        if use_slot_buf:
             out_det = torch.empty((m_tok, k_dim), device=x.device, dtype=x.dtype)
             _det_slot_sum_kernel[(m_tok, triton.cdiv(k_dim, 256))](
                 slot_out, out_det, N=k_dim, TOP_K=top_k, BLOCK_N=256, USE_BF16=use_bf16, num_warps=4

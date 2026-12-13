@@ -437,6 +437,58 @@ class TieredMoELayer:
                 routed_out = routed_out + self.shared_expert(x)
         return routed_out
 
+    def forward_slots(
+        self,
+        x: Any,
+        *,
+        stage_override: tuple[Any, ...] | None = None,
+        precomputed_shared_out: Any | None = None,
+        return_gate_logit: bool = False,
+    ) -> Any:
+        """Mode A PyTorch/CUDA fast path returning unreduced `slot_out [M * top_k, H]` + shared expert output.
+
+        Lets `cuda_graph.py` fuse fixed-order `top_k` slot summation + gated SharedExpert directly into
+        `triton_slot_sum_hc_apply` (4-stream) or `triton_slot_sum_residual_add_rmsnorm` (1-stream) with `0` atomics.
+        """
+        assert self.backend == "torch" and self.cuda_bank is not None and self.cuda_runner is not None
+        topk_ids, topk_weights = self.router(x)
+        is_rss_draft = self.router.draft_mask is not None
+        if (
+            self.expert_budget > 0
+            and self.spec_verify_active
+            and (not is_rss_draft)
+            and 2 <= int(x.shape[0]) <= 16
+        ):
+            from zeromoe.speculate.expert_budget import apply_expert_budget_torch
+
+            res_mask = self.cuda_bank.tier_map >= 0
+            topk_ids, topk_weights = apply_expert_budget_torch(
+                topk_ids,
+                topk_weights,
+                self.num_experts,
+                self.expert_budget,
+                resident_mask=res_mask,
+                resident_bonus=self.resident_bonus,
+            )
+        skip_cold = is_rss_draft and self.use_cuda_uva_for_warm
+        slot_out = self.cuda_runner.forward(
+            x,
+            topk_ids,
+            topk_weights,
+            self.cuda_bank,
+            skip_cold=skip_cold,
+            stage_override=stage_override,
+            return_slots=True,
+        )
+        if precomputed_shared_out is not None:
+            return (slot_out, precomputed_shared_out, None) if return_gate_logit else (slot_out, precomputed_shared_out)
+        if self.shared_expert is None:
+            return (slot_out, None, None) if return_gate_logit else (slot_out, None)
+        if return_gate_logit:
+            sh_raw, sh_gate = self.shared_expert.forward_ungated_with_logit(x)
+            return slot_out, sh_raw, sh_gate
+        return slot_out, self.shared_expert(x)
+
     def _forward_mode_b_mlx_direct_arena(
         self,
         x: Any,

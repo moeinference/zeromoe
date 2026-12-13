@@ -211,13 +211,15 @@ def reference_2plus2_moe_pytorch(
     expert_ids: Any,
     scores: Any,
     bank: Cuda2Plus2LayerBank,
+    *,
+    return_slots: bool = False,
 ) -> Any:
     """Exact FP32 PyTorch reference for `2+2` Bit-Plane MoE (`Hot 4-bit` + `Cold Hi-2bit` unbiased midpoint)."""
     dev = x.device
     m_tok, k_dim = x.shape
     inter = bank.inter_dim
     top_k = expert_ids.shape[1]
-    out = torch.zeros((m_tok, k_dim), device=dev, dtype=torch.float32)
+    slot_out = torch.zeros((m_tok * top_k, k_dim), device=dev, dtype=torch.float32)
 
     shifts4 = (torch.arange(8, device=dev, dtype=torch.int32) * 4).view(1, 1, 8)
     shifts2 = (torch.arange(16, device=dev, dtype=torch.int32) * 2).view(1, 1, 16)
@@ -290,9 +292,11 @@ def reference_2plus2_moe_pytorch(
                 continue
             gu = torch.matmul(w13, xm)
             act = torch.nn.functional.silu(gu[:inter]) * gu[inter:]
-            out[m] += torch.matmul(w2, act) * sc_v
+            slot_out[m * top_k + s] = torch.matmul(w2, act) * sc_v
 
-    return out.to(x.dtype)
+    if return_slots:
+        return slot_out
+    return slot_out.view(m_tok, top_k, k_dim).sum(dim=1).to(x.dtype)
 
 
 def select_cold_gstep(num_groups: int) -> int:

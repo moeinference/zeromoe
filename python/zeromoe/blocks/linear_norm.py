@@ -172,6 +172,16 @@ class TorchDenseLinear:
             m_tok = int(x.numel() // int(x.shape[-1]))
             if 1 <= m_tok <= 16:
                 return triton_batch_invariant_linear(x, self.wt_nk)
+        if HAS_TORCH and (not x.is_cuda):
+            from zeromoe.kernels import cuda_dense_int4
+
+            if cuda_dense_int4._DENSE_DETERMINISTIC_FP32 and x.ndim >= 2:
+                k_d = int(x.shape[-1])
+                x_2d = x.reshape(-1, k_d)
+                m_tok = int(x_2d.shape[0])
+                if 1 < m_tok <= 16:
+                    rows = [x_2d[i : i + 1] @ self.wt for i in range(m_tok)]
+                    return torch.cat(rows, dim=0).reshape(*x.shape[:-1], int(self.wt.shape[1]))
         return x @ self.wt
 
     def take_rows(self, row_ids: Any) -> TorchDenseLinear:

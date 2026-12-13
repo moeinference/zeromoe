@@ -351,6 +351,23 @@ def triton_int4_g64_matmul(
         return out.reshape(*orig_shape, n_out)
 
     if _DENSE_DETERMINISTIC_FP32 and 1 <= m_tok <= 16:
+        if (k_dim // 64) >= 4 and n_out >= 32:
+            gstep = select_hot_gstep(k_dim // 64)
+            _dense_int4_g64_gemv_mb_kernel[(triton.cdiv(n_out, 32),)](
+                x_2d,
+                qweight,
+                scales,
+                biases,
+                out,
+                m_tok,
+                N=n_out,
+                K=k_dim,
+                BLOCK_N=32,
+                GSTEP=gstep,
+                USE_BF16=use_bf16,
+                num_warps=2,
+            )
+            return out.reshape(*orig_shape, n_out)
         gstep = select_hot_gstep(k_dim // 64)
         block_n = 8 if n_out <= 4096 else 16
         num_warps = 2 if block_n == 8 else 4
