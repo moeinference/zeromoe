@@ -452,6 +452,15 @@ def set_fused_mhc_enabled(enabled: bool) -> None:
     _USE_FUSED_MHC = bool(enabled)
 
 
+def _det_cpu_mm(a: Any, b: Any) -> Any:
+    """Evaluate `a @ b` row-by-row on CPU when deterministic FP32 mode is active for `2 <= M <= 16`."""
+    from zeromoe.kernels import cuda_dense_int4
+
+    if cuda_dense_int4._DENSE_DETERMINISTIC_FP32 and (not a.is_cuda) and 1 < int(a.shape[0]) <= 16:
+        return torch.cat([a[i : i + 1] @ b for i in range(int(a.shape[0]))], dim=0)
+    return a @ b
+
+
 class FourStreamGatedResidual:
     """Exact 4-stream `GatedResidual` (`hyper_connection`, `Qwen3.8-Flash-Next` / `qwen4_exp_text`)."""
 
@@ -581,18 +590,18 @@ class FourStreamGatedResidual:
         norm = (hf * r).to(hyper.dtype) * self.hc_norm_w.unsqueeze(0)
         norm_flat = norm.reshape(s_len, c * h)
         if self._down_inj_wt is not None:
-            di = norm_flat @ self._down_inj_wt
+            di = _det_cpu_mm(norm_flat, self._down_inj_wt)
             low = F.silu(di[:, :-c].to(torch.float32)).to(hyper.dtype)
             inj = (2.0 * torch.sigmoid(di[:, -c:].to(torch.float32))).to(hyper.dtype)
-            mix = (low @ self.up_wt).reshape(s_len, c, h)
+            mix = _det_cpu_mm(low, self.up_wt).reshape(s_len, c, h)
             mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)
             return mixed, inj
-        low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(hyper.dtype)
-        mix = (low @ self.up_wt).reshape(s_len, c, h)
+        low = F.silu(_det_cpu_mm(norm_flat, self.down_wt).to(torch.float32)).to(hyper.dtype)
+        mix = _det_cpu_mm(low, self.up_wt).reshape(s_len, c, h)
         mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(hyper.dtype)
         if self.inj_wt is None:
             return mixed, None
-        inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(hyper.dtype)
+        inj = (2.0 * torch.sigmoid(_det_cpu_mm(norm_flat, self.inj_wt).to(torch.float32))).to(hyper.dtype)
         return mixed, inj
 
     def read_from_normed(self, norm: Any) -> tuple[Any, Any | None]:
@@ -639,18 +648,18 @@ class FourStreamGatedResidual:
             return mixed, inj
 
         if self._down_inj_wt is not None:
-            di = norm_flat @ self._down_inj_wt
+            di = _det_cpu_mm(norm_flat, self._down_inj_wt)
             low = F.silu(di[:, :-c].to(torch.float32)).to(norm.dtype)
             inj = (2.0 * torch.sigmoid(di[:, -c:].to(torch.float32))).to(norm.dtype)
-            mix = (low @ self.up_wt).reshape(s_len, c, h)
+            mix = _det_cpu_mm(low, self.up_wt).reshape(s_len, c, h)
             mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(norm.dtype)
             return mixed, inj
-        low = F.silu((norm_flat @ self.down_wt).to(torch.float32)).to(norm.dtype)
-        mix = (low @ self.up_wt).reshape(s_len, c, h)
+        low = F.silu(_det_cpu_mm(norm_flat, self.down_wt).to(torch.float32)).to(norm.dtype)
+        mix = _det_cpu_mm(low, self.up_wt).reshape(s_len, c, h)
         mixed = (torch.sigmoid(mix.to(torch.float32)) * norm.to(torch.float32)).mean(dim=1).to(norm.dtype)
         if self.inj_wt is None:
             return mixed, None
-        inj = (2.0 * torch.sigmoid((norm_flat @ self.inj_wt).to(torch.float32))).to(norm.dtype)
+        inj = (2.0 * torch.sigmoid(_det_cpu_mm(norm_flat, self.inj_wt).to(torch.float32))).to(norm.dtype)
         return mixed, inj
 
     def apply(self, hyper: Any, block_out: Any, inject: Any) -> Any:

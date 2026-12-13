@@ -45,8 +45,18 @@ except ImportError:  # pragma: no cover
     HAS_FUSED_TRITON = False
 
 
-def _sdpa_gqa(q: Any, k: Any, v: Any, valid: Any, scale: float) -> Any:
+def _sdpa_gqa(q: Any, k: Any, v: Any, valid: Any, scale: float, *, per_token: bool = False) -> Any:
     """GQA attention without materializing K/V per query head. q [T,Hq,D], k/v [S,Hkv,D] -> [T,Hq,D]."""
+    t_len = int(q.shape[0])
+    if per_token:
+        outs = []
+        for t in range(t_len):
+            mask_t = valid[t]
+            k_t = k[mask_t]
+            v_t = v[mask_t]
+            v_all_true = torch.ones((1, int(k_t.shape[0])), device=q.device, dtype=torch.bool)
+            outs.append(_sdpa_gqa(q[t : t + 1], k_t, v_t, v_all_true, scale, per_token=False))
+        return torch.cat(outs, dim=0)
     q_b = q.permute(1, 0, 2).unsqueeze(0)
     k_b = k.permute(1, 0, 2).unsqueeze(0)
     v_b = v.permute(1, 0, 2).unsqueeze(0)
@@ -202,6 +212,7 @@ class StandardGQAMixer(SequenceMixer):
         self._dec_ws: Any = None
         self._spec_start_len: int | None = None
         self._tree_meta: dict[str, Any] | None = None
+        self.force_single_split: bool = False
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -540,6 +551,7 @@ class StandardGQAMixer(SequenceMixer):
                     scale=self.scale,
                     window=int(self.sliding_window or 0),
                     tree_anc_mask=t_anc_dev,
+                    num_splits=1 if self.force_single_split else None,
                 )
             elif t_len > 16:
                 total_s = self._kv_len
@@ -552,7 +564,14 @@ class StandardGQAMixer(SequenceMixer):
                 valid = self._k_idx_static <= pos[:, None]
                 if self.sliding_window is not None:
                     valid = valid & ((pos[:, None] - self._k_idx_static) < self.sliding_window)
-                out = _sdpa_gqa(q, self._k_cache, self._v_cache, valid, self.scale)
+                out = _sdpa_gqa(
+                q,
+                self._k_cache,
+                self._v_cache,
+                valid,
+                self.scale,
+                per_token=self.force_single_split and (not x.is_cuda),
+            )
             if gate is not None:
                 out = triton_gqa_sigmoid_gate(out, gate)
             return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))
@@ -576,8 +595,16 @@ class StandardGQAMixer(SequenceMixer):
             k = self.k_norm(k)
 
         if self._static_kv_cap > 0 and (self._kv_len + t_len) <= self._static_kv_cap and self._kv_pos_gpu is not None:
-            pos = self._kv_pos_gpu + torch.arange(t_len, device=self.device, dtype=torch.int64)
-            angles = pos[:, None].to(torch.float32) * self._inv_freq[None, :]
+            t_meta_e = self._tree_meta if (self._spec_start_len is not None and t_len >= 2) else None
+            kv_base = self._kv_len
+            write_pos = self._kv_pos_gpu + torch.arange(t_len, device=self.device, dtype=torch.int64)
+            if t_meta_e is not None and "depth_list" in t_meta_e:
+                rope_pos = self._kv_pos_gpu + torch.tensor(
+                    t_meta_e["depth_list"], device=self.device, dtype=torch.int64
+                )
+            else:
+                rope_pos = write_pos
+            angles = rope_pos[:, None].to(torch.float32) * self._inv_freq[None, :]
             cos = torch.cos(angles)[:, None, :].to(q.dtype)
             sin = torch.sin(angles)[:, None, :].to(q.dtype)
             half = self._inv_freq.shape[0]
@@ -590,12 +617,13 @@ class StandardGQAMixer(SequenceMixer):
                 k = torch.cat([k_rot, k[..., 2 * half :]], dim=-1)
             else:
                 q, k = q_rot, k_rot
-            self._k_cache.index_copy_(0, pos, k)
-            self._v_cache.index_copy_(0, pos, v)
+            self._k_cache.index_copy_(0, write_pos, k)
+            self._v_cache.index_copy_(0, write_pos, v)
             self._kv_pos_gpu.add_(t_len)
             self._kv_len += t_len
 
             if self._dec_ws is not None and t_len <= 16:
+                t_anc_dev = t_meta_e.get("anc_mask_dev") if t_meta_e is not None else None
                 out = triton_gqa_decode_attention(
                     q,
                     self._k_cache,
@@ -604,6 +632,8 @@ class StandardGQAMixer(SequenceMixer):
                     self._dec_ws,
                     scale=self.scale,
                     window=int(self.sliding_window or 0),
+                    tree_anc_mask=t_anc_dev,
+                    num_splits=1 if self.force_single_split else None,
                 )
                 if gate is not None:
                     out = out * torch.sigmoid(gate)
@@ -619,10 +649,25 @@ class StandardGQAMixer(SequenceMixer):
                     out = out * torch.sigmoid(gate)
                 return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))
 
-            valid = self._k_idx_static <= pos[:, None]
-            if self.sliding_window is not None:
-                valid = valid & ((pos[:, None] - self._k_idx_static) < self.sliding_window)
-            out = _sdpa_gqa(q, self._k_cache, self._v_cache, valid, self.scale)
+            if t_meta_e is not None and "anc_mask_list" in t_meta_e:
+                anc_t = torch.tensor(t_meta_e["anc_mask_list"], device=self.device, dtype=torch.int64)
+                is_pref = self._k_idx_static < kv_base
+                k_loc = torch.clamp(self._k_idx_static - kv_base, min=0)
+                in_tree = (self._k_idx_static >= kv_base) & (self._k_idx_static < (kv_base + t_len))
+                tree_ok = (((anc_t[:, None] >> k_loc) & 1) != 0) & in_tree
+                valid = is_pref | tree_ok
+            else:
+                valid = self._k_idx_static <= write_pos[:, None]
+                if self.sliding_window is not None:
+                    valid = valid & ((write_pos[:, None] - self._k_idx_static) < self.sliding_window)
+            out = _sdpa_gqa(
+                q,
+                self._k_cache,
+                self._v_cache,
+                valid,
+                self.scale,
+                per_token=self.force_single_split and (not x.is_cuda),
+            )
             if gate is not None:
                 out = out * torch.sigmoid(gate)
             return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))
@@ -656,7 +701,14 @@ class StandardGQAMixer(SequenceMixer):
             valid = k_idx <= q_idx
             if self.sliding_window is not None:
                 valid = valid & ((q_idx - k_idx) < self.sliding_window)
-        out = _sdpa_gqa(q, k_all, v_all, valid, self.scale)
+        out = _sdpa_gqa(
+            q,
+            k_all,
+            v_all,
+            valid,
+            self.scale,
+            per_token=self.force_single_split and (not x.is_cuda),
+        )
         if gate is not None:
             out = out * torch.sigmoid(gate)
         return self.o_lin(out.reshape(t_len, self.num_q_heads * self.head_dim))

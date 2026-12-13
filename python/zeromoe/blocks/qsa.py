@@ -253,6 +253,14 @@ class QwenSparseAttentionMixer(StandardGQAMixer):
         sparse_budget = self.sparse_budget
         start = self._kv_len
         need_ik = start + t_len
+        if (
+            self.force_single_split
+            and self.backend == "torch"
+            and 1 < t_len <= 16
+            and need_ik > sparse_budget
+            and (self._tree_meta is None or self._spec_start_len is None)
+        ):
+            return torch.cat([self.forward(x[i : i + 1]) for i in range(t_len)], dim=0)
 
         iq_proj: Any = None
         use_full_dense_window = (start + t_len) <= sparse_budget

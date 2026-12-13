@@ -2814,6 +2814,15 @@ _CUDA_BUCKET_PER_SLOT: dict[int, bool] = {1: True}
 
 
 _CUDA_USE_MONOMOE: bool = True
+_MOE_DETERMINISTIC_FP32: bool = False
+
+
+def set_moe_deterministic_fp32(enabled: bool = True) -> bool:
+    """Force per-slot FP32 MoE GEMV across `M=1..16` (disables BF16 Tensor-Core `MonoMoE` / `dedup_tc`)."""
+    global _MOE_DETERMINISTIC_FP32
+    prev = _MOE_DETERMINISTIC_FP32
+    _MOE_DETERMINISTIC_FP32 = bool(enabled)
+    return prev != _MOE_DETERMINISTIC_FP32
 
 
 def set_cuda_monomoe_enabled(enabled: bool) -> None:
@@ -2907,7 +2916,7 @@ class CudaTwoStreamMoERunner:
         if not (HAS_TORCH and HAS_TRITON and x.is_cuda):
             return reference_2plus2_moe_pytorch(x, expert_ids, scores, bank, return_slots=return_slots)
 
-        use_det = self.deterministic if deterministic is None else deterministic
+        use_det = (self.deterministic or _MOE_DETERMINISTIC_FP32) if deterministic is None else bool(deterministic)
         m_tok, k_dim = x.shape
         if m_tok > 16:
             # Prefill: expert-grouped GEMM reads each expert once per chunk (instead of once per 16 tokens).
@@ -2987,9 +2996,9 @@ class CudaTwoStreamMoERunner:
         )
         can_monomoe = _CUDA_USE_MONOMOE and is_mix_hbm and inter >= 64 and k_dim >= 64
 
-        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1` non-det, calibrated small-`M`, or PagedMoE partial `top_lo_k`):
-        if deterministic and can_monomoe and force_per_slot is None:
-            use_per_slot = False
+        # Per-Slot Warp-Coalesced GEMV Fast Path (`M=1`, deterministic `M=1..16`, or partial `top_lo_k`):
+        if deterministic and force_per_slot is None:
+            use_per_slot = True
         elif m_tok == 1 or (use_nested and eff_top_lo < top_k):
             use_per_slot = True
         elif force_per_slot is not None:
@@ -3005,7 +3014,7 @@ class CudaTwoStreamMoERunner:
             use_per_slot = (
                 select_moe_bucket_kernel_deterministic(m_tok, num_e, top_k, inter, sm_maj) == "per_slot_gemv"
             )
-        if use_per_slot and num_slots <= self.max_slots:
+        if use_per_slot and (deterministic or num_slots <= self.max_slots):
             if (
                 self._scratch_slot_out is None
                 or self._scratch_slot_out.shape[0] < num_slots
