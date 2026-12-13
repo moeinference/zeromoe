@@ -82,18 +82,22 @@ def test_margin_gate_recovers_exact_m1_token_under_budgeted_verify(tmp_path: Pat
 
 
 def test_ple_and_qsa_batch_invariance_m1_vs_m5(tmp_path: Path) -> None:
+    import torch
+
     slab = tmp_path / "det_ple_q4.zmoe"
     _build_synthetic_qwen4_slab(slab)
-    model = HybridMoEModel.from_zmoe(slab, backend="torch", device="cpu")
-    model.set_deterministic(True)
+    devs = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devs:
+        model = HybridMoEModel.from_zmoe(slab, backend="torch", device=dev)
+        model.set_deterministic(True)
 
-    toks = [1, 2, 3, 4, 5]
-    model.reset_cache()
-    lg_m5 = model.forward(toks)
+        toks = [1, 2, 3, 4, 5]
+        model.reset_cache()
+        lg_m5 = model.forward(toks)
 
-    model.reset_cache()
-    lg_m1 = [model.forward([t])[0] for t in toks]
-    for i in range(5):
-        diff = float((lg_m5[i].to("cpu").float() - lg_m1[i].to("cpu").float()).abs().max().item())
-        assert diff < 1e-3
-        assert int(lg_m5[i].argmax().item()) == int(lg_m1[i].argmax().item())
+        model.reset_cache()
+        lg_m1 = [model.forward([t])[0] for t in toks]
+        for i in range(5):
+            diff = float((lg_m5[i].to("cpu").float() - lg_m1[i].to("cpu").float()).abs().max().item())
+            assert diff < 1e-3
+            assert int(lg_m5[i].argmax().item()) == int(lg_m1[i].argmax().item())

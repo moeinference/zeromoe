@@ -239,7 +239,11 @@ def load_hybrid_moe_from_zmoe(
             device=device,
         )
 
-    cuda_runner = CudaTwoStreamMoERunner(device=device) if backend == "torch" else None
+    cuda_runner = (
+        CudaTwoStreamMoERunner(device=device)
+        if (backend == "torch" and str(device).startswith("cuda"))
+        else None
+    )
     explicit_types = manifest.layer_types if hasattr(manifest, "layer_types") else None
     blocks: list[HybridMoEBlock] = []
 

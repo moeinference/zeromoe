@@ -42,7 +42,9 @@ def test_profile_n_nested_2plus2_exact_4bit_parity_and_self_speculation(tmp_path
     _build_synthetic_qwen4_slab(slab_dir)
 
     model_l = HybridMoEModel.from_zmoe(slab_dir, profile="L", memory_budget_gb=4.0, backend=backend)
-    model_n = HybridMoEModel.from_zmoe(slab_dir, profile="N", memory_budget_gb=4.0, backend=backend)
+    model_n = HybridMoEModel.from_zmoe(
+        slab_dir, profile="N", memory_budget_gb=4.0, mix_hbm_hot_ratio=0.25, backend=backend
+    )
     model_m = HybridMoEModel.from_zmoe(
         slab_dir, profile="M", memory_budget_gb=4.0, mix_hbm_hot_ratio=0.25, backend=backend
     )
@@ -192,7 +194,9 @@ def test_dynamic_top_lo_k_reconstructs_exact_4bit_for_top_j_and_unbiased_hi_for_
     model_m = HybridMoEModel.from_zmoe(
         slab_dir, profile="M", memory_budget_gb=4.0, mix_hbm_hot_ratio=0.25, backend=backend
     )
-    model_n = HybridMoEModel.from_zmoe(slab_dir, profile="N", memory_budget_gb=4.0, backend=backend)
+    model_n = HybridMoEModel.from_zmoe(
+        slab_dir, profile="N", memory_budget_gb=4.0, mix_hbm_hot_ratio=0.25, backend=backend
+    )
     top_k = int(model_n.manifest.top_k)
     assert top_k >= 2
 

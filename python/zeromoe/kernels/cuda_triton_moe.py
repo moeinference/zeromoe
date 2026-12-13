@@ -2599,7 +2599,11 @@ class CudaTwoStreamMoERunner:
         self.max_slots = max_slots
         self.deterministic = deterministic
         self.per_slot_m_buckets: set[int] = {1}
-        self.cold_stream = torch.cuda.Stream(device=self.device) if (HAS_TORCH and torch.cuda.is_available()) else None
+        self.cold_stream = (
+            torch.cuda.Stream(device=self.device)
+            if (HAS_TORCH and torch.cuda.is_available() and self.device.type == "cuda")
+            else None
+        )
         self.fork_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
         self.join_ev = torch.cuda.Event(enable_timing=False) if self.cold_stream is not None else None
 
