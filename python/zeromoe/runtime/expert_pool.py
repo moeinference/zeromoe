@@ -12,6 +12,7 @@ import numpy as np
 
 from zeromoe._rs import (
     PyAlignedArena,
+    PyArenaMetadataRing,
     PyAsyncSlabPrefetcher,
     PyDirectArenaPrefetcher,
     PyNvmeSlabReader,
@@ -213,10 +214,15 @@ class TieredExpertPool:
             self.layout.lo_record_bytes,
             nocache=nocache_ssd,
         )
+        min_ar = max(1, max(self.layer_hot_caps, default=0), max(self.layer_warm_caps, default=0))
         hi_slots = (
-            max(self.stage_cap, self.num_experts, int(direct_arena_slots or 640))
-            if self.use_direct_arena
-            else max(self.stage_cap, self.num_experts)
+            max(min_ar, int(direct_arena_slots))
+            if (self.use_direct_arena and direct_arena_slots is not None)
+            else (
+                max(self.stage_cap, self.num_experts, 640)
+                if self.use_direct_arena
+                else max(self.stage_cap, self.num_experts)
+            )
         )
         need_lo_arena = (not self.manifest.hi_only) and (
             max(self.layer_hot_caps, default=0) > 0 or self.policy in ("strict-int4", "nested-4bit")
@@ -232,13 +238,18 @@ class TieredExpertPool:
         self._hi_arena_view = raw_hi_u8[:used_hi].reshape(self.hi_arena.num_slots(), self.hi_arena.slot_stride())
         self.direct_arena_u32_view: np.ndarray = raw_hi_u8.view(np.uint32)
         self.direct_arena_stride_u32: int = self.hi_arena.slot_stride() // 4
-        self._direct_win_cap: int = min(96, max(16, self.hi_arena.num_slots() // 16))
-        self._direct_prot_cap: int = max(16, self.hi_arena.num_slots() - self._direct_win_cap)
+        n_ar = self.hi_arena.num_slots()
+        if n_ar >= 64:
+            self._direct_win_cap: int = min(96, max(16, n_ar // 16))
+        else:
+            self._direct_win_cap = max(1, min(16, max(2, n_ar // 4), n_ar - 1))
+        self._direct_prot_cap: int = max(1, n_ar - self._direct_win_cap)
         self._direct_protected: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._direct_probation: OrderedDict[tuple[int, int], int] = OrderedDict()
-        self._direct_free_slots: list[int] = list(range(self.hi_arena.num_slots() - 1, -1, -1))
+        self._direct_free_slots: list[int] = list(range(n_ar - 1, -1, -1))
         self._direct_active_slots: set[int] = set()
         self._direct_prefetched_keys: set[tuple[int, int]] = set()
+        self._direct_layer_ver: list[int] = [0] * self.num_layers
         self._lfu_np: np.ndarray = np.zeros((self.num_layers, self.num_experts), dtype=np.uint32)
         self.direct_prefetcher: PyDirectArenaPrefetcher | None = (
             PyDirectArenaPrefetcher(
@@ -251,6 +262,19 @@ class TieredExpertPool:
             if self.use_direct_arena
             else None
         )
+        ring_max_units = max(4096, 512 * max(8, getattr(self.manifest, "top_k", 8)))
+        self.arena_meta_ring: PyArenaMetadataRing | None = (
+            PyArenaMetadataRing(self.num_layers, max_units=ring_max_units, ring_frames=2)
+            if self.use_direct_arena
+            else None
+        )
+        self._arena_meta_cbuf: object | None = None
+        self.arena_meta_u32_view: np.ndarray | None = None
+        if self.arena_meta_ring is not None:
+            self._arena_meta_cbuf = (ctypes.c_uint8 * self.arena_meta_ring.total_bytes()).from_address(
+                self.arena_meta_ring.ptr_address()
+            )
+            self.arena_meta_u32_view = np.ctypeslib.as_array(self._arena_meta_cbuf).view(np.uint32)
         self._ssd_lru: list[OrderedDict[int, UnpackedHiExpert]] = [OrderedDict() for _ in range(self.num_layers)]
 
         # Zero-copy Rust LRU arena + persistent static StageBankPacker (`0` np.stack on Mode B SSD misses!)
@@ -362,6 +386,42 @@ class TieredExpertPool:
         self._direct_active_slots.clear()
         self._direct_prefetched_keys.clear()
         self._direct_free_slots = list(range(self.hi_arena.num_slots() - 1, -1, -1))
+        for i in range(self.num_layers):
+            self._direct_layer_ver[i] += 1
+
+    def layer_is_fully_arena_resident(self, layer_idx: int) -> bool:
+        """Return `True` when every expert in `layer_idx` is resident in `metal_bank` or `DirectArena` SLRU."""
+        tmap = self.tier_map[layer_idx]
+        if not self.use_direct_arena:
+            return bool(np.all(tmap != TIER_SSD_SENTINEL))
+        for e in range(self.num_experts):
+            if tmap[e] == TIER_SSD_SENTINEL and not self._has_direct_cached((layer_idx, e)):
+                return False
+        return True
+
+    def get_direct_arena_enc_lut(self, layer_idx: int) -> np.ndarray:
+        """Return `int32 [num_experts]` LUT encoding resident (`eid`) and `DirectArena` (`-(slot+2)`) experts."""
+        tmap = self.tier_map[layer_idx]
+        lut = np.arange(self.num_experts, dtype=np.int32)
+        for e in range(self.num_experts):
+            if tmap[e] == TIER_SSD_SENTINEL:
+                key = (layer_idx, e)
+                ar_slot = self._direct_protected.get(key)
+                if ar_slot is None:
+                    ar_slot = self._direct_probation.get(key)
+                lut[e] = -(ar_slot + 2) if ar_slot is not None else -1
+        return lut
+
+    def get_layer_direct_slots(self, layer_idx: int) -> set[int]:
+        """Return all `hi_arena` slot indices currently cached for `layer_idx`."""
+        slots: set[int] = set()
+        for (l_i, _), s in self._direct_protected.items():
+            if l_i == layer_idx:
+                slots.add(s)
+        for (l_i, _), s in self._direct_probation.items():
+            if l_i == layer_idx:
+                slots.add(s)
+        return slots
 
     def release_init_scratch(self) -> None:
         """Shrink initialization `hi_arena` to 1 slot once a pure Mode A warm-only pool finishes device upload."""
@@ -373,11 +433,17 @@ class TieredExpertPool:
             self.direct_arena_u32_view = raw_hi_u8.view(np.uint32)
             self._direct_free_slots = [0]
 
-    def _lookup_or_promote_direct_slot(self, key: tuple[int, int]) -> int | None:
+    def _lookup_or_promote_direct_slot(self, key: tuple[int, int], *, is_prefill: bool = False) -> int | None:
         ar_slot = self._direct_protected.get(key)
         if ar_slot is not None:
             self._direct_protected.move_to_end(key)
             return ar_slot
+        if is_prefill:
+            ar_slot = self._direct_probation.get(key)
+            if ar_slot is not None:
+                self._direct_probation.move_to_end(key)
+                return ar_slot
+            return None
         ar_slot = self._direct_probation.pop(key, None)
         if ar_slot is not None:
             self._direct_protected[key] = ar_slot
@@ -397,7 +463,7 @@ class TieredExpertPool:
             self._lfu_np >>= 1
         return decayed
 
-    def _alloc_direct_slot(self, key: tuple[int, int], forbidden: set[int]) -> int:
+    def _alloc_direct_slot(self, key: tuple[int, int], forbidden: set[int], *, is_prefill: bool = False) -> int:
         ar_slot: int | None = None
         if self._direct_free_slots:
             ar_slot = self._direct_free_slots.pop()
@@ -407,6 +473,7 @@ class TieredExpertPool:
                     ar_slot = cand_s
                     del self._direct_probation[ev_k]
                     self._direct_prefetched_keys.discard(ev_k)
+                    self._direct_layer_ver[ev_k[0]] += 1
                     break
             if ar_slot is None:
                 for ev_k, cand_s in self._direct_protected.items():
@@ -414,6 +481,7 @@ class TieredExpertPool:
                         ar_slot = cand_s
                         del self._direct_protected[ev_k]
                         self._direct_prefetched_keys.discard(ev_k)
+                        self._direct_layer_ver[ev_k[0]] += 1
                         break
             if ar_slot is None:
                 for ev_k, cand_s in self._direct_probation.items():
@@ -421,6 +489,7 @@ class TieredExpertPool:
                         ar_slot = cand_s
                         del self._direct_probation[ev_k]
                         self._direct_prefetched_keys.discard(ev_k)
+                        self._direct_layer_ver[ev_k[0]] += 1
                         break
             if ar_slot is None:
                 for ev_k, cand_s in self._direct_protected.items():
@@ -428,9 +497,17 @@ class TieredExpertPool:
                         ar_slot = cand_s
                         del self._direct_protected[ev_k]
                         self._direct_prefetched_keys.discard(ev_k)
+                        self._direct_layer_ver[ev_k[0]] += 1
                         break
         if ar_slot is None:
             raise RuntimeError("Direct arena exhausted: num_slots smaller than active + prefetched expert set")
+
+        self._direct_layer_ver[key[0]] += 1
+        if is_prefill:
+            # Prefill probation insertion: cold prompt burst experts enter probation only so hot decode
+            # experts in `_direct_protected` are never evicted or diluted by prompt sweeps.
+            self._direct_probation[key] = ar_slot
+            return ar_slot
 
         # SLRU frequency-guarded admission (decayed LFU): multi-hit session experts enter `_direct_protected` directly
         # whenever protected space is available or their LFU frequency >= the oldest protected victim's frequency!
@@ -451,7 +528,7 @@ class TieredExpertPool:
             len(self._direct_probation) > self._direct_win_cap
             and len(self._direct_protected) < self._direct_prot_cap
         ):
-            # If probation overflows while protected still has room (e.g. cold prefill), spill into protected
+            # If probation overflows while protected still has room, spill into protected during decode
             sp_k, sp_s = self._direct_probation.popitem(last=False)
             self._direct_protected[sp_k] = sp_s
         return ar_slot
@@ -1033,6 +1110,8 @@ class TieredExpertPool:
         layer_idx: int,
         topk_ids: np.ndarray,
         topk_weights: np.ndarray,
+        *,
+        is_prefill: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Zero-copy Mode B resolver mapping SSD experts directly into 16KB-aligned `hi_arena` slots (`-(slot + 2)`).
 
@@ -1049,8 +1128,12 @@ class TieredExpertPool:
         valid_mask = (flat_ids >= 0) & (flat_ids < self.num_experts)
         valid_eids = flat_ids[valid_mask]
         if valid_eids.size > 0:
-            np.add.at(self._lfu_np[layer_idx], valid_eids, 1)
-        self.lfu.record_layer(layer_idx, valid_eids.tolist())
+            if is_prefill:
+                uniq_e = np.unique(valid_eids)
+                self._lfu_np[layer_idx, uniq_e] = np.maximum(self._lfu_np[layer_idx, uniq_e], 1)
+            else:
+                np.add.at(self._lfu_np[layer_idx], valid_eids, 1)
+        self.lfu.record_layer(layer_idx, valid_eids.tolist(), is_prefill=is_prefill)
 
         codes_flat = np.where(valid_mask, tmap[np.clip(flat_ids, 0, self.num_experts - 1)], -999)
         self.telemetry.tier0_hot_hits += int(np.count_nonzero(codes_flat >= 0))
@@ -1161,7 +1244,7 @@ class TieredExpertPool:
         for eid in ssd_needed:
             key = (layer_idx, eid)
             was_pf = key in self._direct_prefetched_keys
-            ar_slot = self._lookup_or_promote_direct_slot(key)
+            ar_slot = self._lookup_or_promote_direct_slot(key, is_prefill=is_prefill)
             if ar_slot is not None:
                 slot_for_eid[eid] = ar_slot
                 if was_pf:
@@ -1178,7 +1261,7 @@ class TieredExpertPool:
             tasks_hi: list[tuple[int, int, int]] = []
             for eid in disk_misses:
                 key = (layer_idx, eid)
-                ar_slot = self._alloc_direct_slot(key, forbidden)
+                ar_slot = self._alloc_direct_slot(key, forbidden, is_prefill=is_prefill)
                 forbidden.add(ar_slot)
                 slot_for_eid[eid] = ar_slot
                 tasks_hi.append((layer_idx, eid, ar_slot))

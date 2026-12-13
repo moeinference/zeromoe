@@ -415,7 +415,11 @@ class SharedExpertFFN:
 
     def forward_ungated_with_logit(self, x: Any) -> tuple[Any, Any | None]:
         """Return `(shared_raw, gate_logit)` so caller can fuse `sigmoid(gate_logit)` into slot-sum + residual/HC."""
-        if self.backend == "mlx" or not (HAS_FUSED_TRITON and x.is_cuda):
+        if self.backend == "mlx":
+            shared_raw = self.w2_lin(self._swiglu_mlx(self.w13_lin(x)))
+            g_lg = mx.matmul(x, self.gate_wt) if self.gate_wt is not None else None
+            return shared_raw, g_lg
+        if not (HAS_FUSED_TRITON and x.is_cuda):
             return self(x), None
         gu = self.w13_lin(x)
         act = triton_swiglu_mul(gu, self.inter_dim)
