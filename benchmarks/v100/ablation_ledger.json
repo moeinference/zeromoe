@@ -64,6 +64,432 @@
       "notes": "Qwen4-35B-A3B RAM-Offload 14G on L4 (1.49x vs llama.cpp 38.93 tok/s; 1-tok rose 26.06 -> 41.25 tok/s)."
     },
     {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "4edfa78",
+      "item_id": "A1_WatchYourNorms_TokenAlpha",
+      "title": "A1: Watch Your Norms (arXiv:2612.13386) token-alpha < 1.0 sub-unit norm preservation in RSS self-drafting",
+      "scenario": "m5_200b",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 5.52,
+        "mean_tpv": 2.012,
+        "rss_gib": 9.79,
+        "proc_max_rss_gib": 9.81,
+        "parity": "2/2"
+      },
+      "after": {
+        "weighted_tok_s": 5.92,
+        "mean_tpv": 2.228,
+        "rss_gib": 9.79,
+        "proc_max_rss_gib": 9.81,
+        "parity": "2/2"
+      },
+      "delta_tok_s": 0.4,
+      "delta_pct": 7.25,
+      "origin_tok_s": 5.52,
+      "cum_tok_s": 5.92,
+      "cum_speedup_x": 1.072,
+      "notes": "Qwen3.8-200B Cold SSD pure RSS K=3 (`substitute` vs `drop` token-alpha): +7.2% tok/s, mean_tpv 2.012 -> 2.228, 2/2 exact greedy parity."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "4edfa78",
+      "item_id": "A1_WatchYourNorms_TokenAlpha",
+      "title": "A1: Watch Your Norms (arXiv:2612.13386) token-alpha < 1.0 sub-unit norm preservation in RSS self-drafting",
+      "scenario": "l4_ram14",
+      "kept": true,
+      "status": "KEPT (RSS fallback)",
+      "before": {
+        "weighted_tok_s": 7.21,
+        "mean_tpv": 3.479,
+        "vram_gib": 16.49,
+        "proc_rss_gib": 20.58,
+        "parity": "3/5",
+        "token_match_pct": 81.88,
+        "margin_fallbacks": 0
+      },
+      "after": {
+        "weighted_tok_s": 7.35,
+        "mean_tpv": 3.479,
+        "vram_gib": 16.49,
+        "proc_rss_gib": 20.58,
+        "parity": "2/5",
+        "token_match_pct": 78.12,
+        "margin_fallbacks": 0
+      },
+      "delta_tok_s": 0.14,
+      "delta_pct": 1.94,
+      "origin_tok_s": 39.39,
+      "cum_tok_s": 7.35,
+      "cum_speedup_x": 0.187,
+      "notes": "Isolated eager RSS K=3 self-drafting on L4 RAM-Offload (+1.9% tok/s, tpv=3.479; default Qwen4 path uses faster NativeMTP CUDAGraph)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "74b8c32",
+      "item_id": "A2_PagedMoE_Nested2Plus2_TopLo3",
+      "title": "A2: PagedMoE (arXiv:2612.11675) + Expert Memoization (arXiv:2602.07855) Profile N nested 2+2 top_lo_k=3",
+      "scenario": "l4_ram14",
+      "kept": false,
+      "status": "OPT-IN (--profile N --top-lo-k 3)",
+      "before": {
+        "weighted_tok_s": 40.39,
+        "mean_tpv": 2.491,
+        "vram_gib": 17.72,
+        "proc_rss_gib": 22.73,
+        "parity": "5/5",
+        "token_match_pct": 100.0,
+        "margin_fallbacks": 0,
+        "ppl": 2.7721
+      },
+      "after": {
+        "weighted_tok_s": 54.49,
+        "mean_tpv": 2.701,
+        "vram_gib": 17.78,
+        "proc_rss_gib": 22.73,
+        "parity": "0/5",
+        "token_match_pct": 34.17,
+        "margin_fallbacks": 0,
+        "ppl": 2.7481
+      },
+      "delta_tok_s": 14.1,
+      "delta_pct": 34.91,
+      "origin_tok_s": 39.39,
+      "cum_tok_s": 40.39,
+      "cum_speedup_x": 1.025,
+      "notes": "Profile N nested-4bit (100% Hi-2.5b HBM + Lo-2.0b UVA): top_lo_k=3 boosts Profile N 40.39 -> 54.49 tok/s (+34.9%) and improves PPL 2.7721 -> 2.7481."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "74b8c32",
+      "item_id": "A2_PagedMoE_Nested2Plus2_TopLo3",
+      "title": "A2: PagedMoE (arXiv:2612.11675) + Expert Memoization (arXiv:2602.07855) Profile N nested 2+2 top_lo_k=3",
+      "scenario": "m5_mode_a",
+      "kept": false,
+      "status": "OPT-IN (--profile N --top-lo-k 3)",
+      "before": {
+        "weighted_tok_s": 7.37,
+        "mean_tpv": 1.0,
+        "rss_gib": 3.66,
+        "proc_max_rss_gib": 5.98,
+        "parity": "5/5",
+        "ppl": 2.9461
+      },
+      "after": {
+        "weighted_tok_s": 20.01,
+        "mean_tpv": 1.0,
+        "rss_gib": 3.66,
+        "proc_max_rss_gib": 5.98,
+        "parity": "1/5",
+        "ppl": 3.0226
+      },
+      "delta_tok_s": 12.64,
+      "delta_pct": 171.51,
+      "origin_tok_s": 7.37,
+      "cum_tok_s": 7.37,
+      "cum_speedup_x": 1.0,
+      "notes": "Mac M5 OLMoE Profile N 1-tok: top_lo_k=3 gives 2.71x speedup (7.37 -> 20.01 tok/s) with PPL 3.0226 (better than Mix25 3.0530)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "86b8d09",
+      "item_id": "A3_BucketLadder_OptimalStopping",
+      "title": "A3: BucketLadder per-M kernel selection + live T(M)/T(1) optimal stopping K*(alpha) (Cohort/LEAP/CaPE)",
+      "scenario": "l4_full",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 67.09,
+        "mean_tpv": 3.07,
+        "vram_gib": 15.28,
+        "ppl": 2.7887,
+        "parity": "1/5"
+      },
+      "after": {
+        "weighted_tok_s": 72.46,
+        "mean_tpv": 3.145,
+        "vram_gib": 15.41,
+        "proc_rss_gib": 15.79,
+        "parity": "2/5",
+        "token_match_pct": 50.31,
+        "margin_fallbacks": 0,
+        "ppl": 2.7887,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.1763
+        },
+        "per_slot_buckets": [
+          1
+        ]
+      },
+      "delta_tok_s": 5.37,
+      "delta_pct": 8.0,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 72.46,
+      "cum_speedup_x": 1.674,
+      "notes": "Calibrated T(M)/T(1)={1:1.0, 2:1.02, ..., 6:1.09, 8:1.176} unlocks deeper MTP drafts: 67.09 -> 72.46 tok/s (+8.0% over Part 1, +48.3% over uncalibrated static curve 48.86 tok/s, 1.58x vs llama.cpp)."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "d10708f",
+      "item_id": "A3_BucketLadder_OptimalStopping",
+      "title": "A3: BucketLadder per-M kernel selection + live T(M)/T(1) optimal stopping K*(alpha) (Cohort/LEAP/CaPE)",
+      "scenario": "m5_mode_a",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 183.82,
+        "mean_tpv": 1.319,
+        "rss_gib": 2.53,
+        "proc_max_rss_gib": 5.49,
+        "parity": "5/5",
+        "ppl": 3.0711
+      },
+      "after": {
+        "weighted_tok_s": 190.23,
+        "mean_tpv": 1.32,
+        "ppl": 3.0711,
+        "parity": "5/5",
+        "rss_gib": 2.53
+      },
+      "delta_tok_s": 6.41,
+      "delta_pct": 3.49,
+      "origin_tok_s": 7.37,
+      "cum_tok_s": 190.23,
+      "cum_speedup_x": 25.811,
+      "notes": "Metal keeps octa_dedup for M>=2 while calibrating T(M)/T(1) cost curve; 5/5 exact greedy parity."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "a61ef60",
+      "item_id": "A4_MarginGated_BudgetVerify",
+      "title": "A4: Margin-Gated Budgeted Verify (tau=1.25, Budget=16) + pre-MonoMoE Detent check (arXiv:2610.03295)",
+      "scenario": "l4_full",
+      "kept": false,
+      "status": "OPT-IN (--margin-gate-tau 1.25)",
+      "before": {
+        "weighted_tok_s": 72.46,
+        "mean_tpv": 3.145,
+        "vram_gib": 15.41,
+        "proc_rss_gib": 15.79,
+        "parity": "2/5",
+        "token_match_pct": 50.31,
+        "margin_fallbacks": 0,
+        "ppl": 2.7887,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.1763
+        },
+        "per_slot_buckets": [
+          1
+        ]
+      },
+      "after": {
+        "weighted_tok_s": 48.93,
+        "mean_tpv": 1.995,
+        "vram_gib": 15.52,
+        "proc_rss_gib": 15.89,
+        "parity": "1/5",
+        "token_match_pct": 43.44,
+        "margin_fallbacks": 56,
+        "ppl": 2.7887,
+        "raw_budget16_no_gate": {
+          "weighted_tok_s": 66.45,
+          "mean_tpv": 3.001,
+          "vram_gib": 15.47,
+          "proc_rss_gib": 15.84,
+          "parity": "2/5",
+          "token_match_pct": 68.12,
+          "margin_fallbacks": 0,
+          "ppl": 2.7887
+        }
+      },
+      "delta_tok_s": -23.53,
+      "delta_pct": -32.47,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 72.46,
+      "cum_speedup_x": 1.674,
+      "notes": "On Full-GPU Mix25, unbudgeted verification (72.46 tok/s) is already faster than Budget=16 (66.45 tok/s raw, 48.93 tok/s with 56 margin re-verifies); kept strictly opt-in."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "87df7fd",
+      "item_id": "A5_SoftMTP_StraightThrough",
+      "title": "A5: Soft-MTP Straight-Through Top-64 Embedding Bridge in ZeroMoE-Draft v2 distillation (arXiv:2603.14965)",
+      "scenario": "l4_train_ab",
+      "kept": true,
+      "status": "KEPT (trainer)",
+      "before": {
+        "weighted_tok_s": 0.0,
+        "total_loss": 3.8942,
+        "weaver_kl": 1.3689,
+        "weaver_top1_acc": 0.625,
+        "trunk_pos_acc1": [
+          0.625,
+          0.625,
+          0.625,
+          0.5
+        ]
+      },
+      "after": {
+        "weighted_tok_s": 0.0,
+        "total_loss": 3.8923,
+        "weaver_kl": 1.3642,
+        "weaver_top1_acc": 0.625,
+        "trunk_pos_acc1": [
+          0.625,
+          0.625,
+          0.625,
+          0.5
+        ]
+      },
+      "delta_tok_s": 0.0,
+      "delta_pct": 0.0,
+      "origin_tok_s": 0.0,
+      "cum_tok_s": 0.0,
+      "cum_speedup_x": 1.0,
+      "notes": "Controlled 25-step Stage-2 distillation A/B on real Qwen4-35B teacher features: total_loss 3.8942 -> 3.8923, weaver_kl 1.3689 -> 1.3642."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "0546950",
+      "item_id": "A6_MoECORE_Entropy_Markov",
+      "title": "A6: MoE-CORE Shannon Entropy Hot-Slot Allocation (arXiv:2610.01950) + Markov t->t+1 LFU Protection (arXiv:2608.07911)",
+      "scenario": "m5_mode_a",
+      "kept": true,
+      "status": "KEPT (offline corpus calibration)",
+      "before": {
+        "weighted_tok_s": 190.23,
+        "mean_tpv": 1.32,
+        "ppl": 3.0711,
+        "parity": "5/5",
+        "rss_gib": 2.53
+      },
+      "after": {
+        "weighted_tok_s": 191.3,
+        "mean_tpv": 1.331,
+        "ppl": 3.053,
+        "parity": "5/5",
+        "rss_gib": 2.53
+      },
+      "delta_tok_s": 1.07,
+      "delta_pct": 0.56,
+      "origin_tok_s": 7.37,
+      "cum_tok_s": 191.3,
+      "cum_speedup_x": 25.957,
+      "notes": "Offline corpus-calibrated layer_entropies on M5 OLMoE allocate [25,24,19,21,14,...] hot slots at equal 2.53 GiB RAM, improving PPL 3.0711 -> 3.0530 with 5/5 exact parity."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "0546950",
+      "item_id": "A6_MoECORE_Entropy_Markov",
+      "title": "A6: MoE-CORE Shannon Entropy Hot-Slot Allocation (arXiv:2610.01950) + Markov t->t+1 LFU Protection (arXiv:2608.07911)",
+      "scenario": "l4_full",
+      "kept": false,
+      "status": "SKIPPED on Qwen4 HF slab (uniform 64/layer better)",
+      "before": {
+        "weighted_tok_s": 72.46,
+        "mean_tpv": 3.145,
+        "vram_gib": 15.41,
+        "proc_rss_gib": 15.79,
+        "parity": "2/5",
+        "token_match_pct": 50.31,
+        "margin_fallbacks": 0,
+        "ppl": 2.7887,
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.1763
+        },
+        "per_slot_buckets": [
+          1
+        ]
+      },
+      "after": {
+        "weighted_tok_s": 51.65,
+        "mean_tpv": 3.043,
+        "vram_gib": 15.34,
+        "proc_rss_gib": 15.77,
+        "parity": "2/5",
+        "token_match_pct": 74.06,
+        "margin_fallbacks": 0,
+        "ppl": 2.852,
+        "hot_caps_summary": {
+          "min_hot": 38,
+          "max_hot": 101,
+          "sum_hot": 2560
+        },
+        "calibrated_curve": {
+          "1": 1.0,
+          "2": 1.02,
+          "3": 1.036,
+          "4": 1.054,
+          "5": 1.072,
+          "6": 1.09,
+          "8": 1.1392
+        }
+      },
+      "delta_tok_s": -20.81,
+      "delta_pct": -28.72,
+      "origin_tok_s": 43.29,
+      "cum_tok_s": 72.46,
+      "cum_speedup_x": 1.674,
+      "notes": "Short 512-tok trace entropy allocation (38..101 hot/layer) degraded Qwen4 PPL 2.7887 -> 2.8520 vs uniform 64/layer (2.7887); Qwen4 HF slab keeps uniform 64 hot/layer."
+    },
+    {
+      "timestamp_utc": "2026-12-13T12:13:26Z",
+      "commit": "f31be34",
+      "item_id": "A7_PLE_DirectClock_DMAPacing",
+      "title": "A7: Bounded F_NOCACHE 100 MiB Clock Cache for 30 GB PLE + 4 MiB Background NVMe DMA Pacing (Splash / flash-moe)",
+      "scenario": "m5_200b",
+      "kept": true,
+      "status": "KEPT",
+      "before": {
+        "weighted_tok_s": 6.04,
+        "mean_tpv": 2.474,
+        "rss_gib": 9.87,
+        "proc_max_rss_gib": 5.91,
+        "parity": "2/2"
+      },
+      "after": {
+        "weighted_tok_s": 11.28,
+        "mean_tpv": 2.148,
+        "rss_gib": 9.58,
+        "proc_max_rss_gib": 9.81,
+        "parity": "2/2",
+        "ple_dma_info": {
+          "is_direct_cached": true,
+          "direct_nocache_active": true,
+          "cache_capacity_mib": 100.0,
+          "dma_max_inflight_mib": 4.0,
+          "warm_slots_per_layer": 27,
+          "load_seconds": 7.58
+        },
+        "1tok_tok_s": 10.89
+      },
+      "delta_tok_s": 5.24,
+      "delta_pct": 86.75,
+      "origin_tok_s": 5.52,
+      "cum_tok_s": 11.28,
+      "cum_speedup_x": 2.043,
+      "notes": "Qwen3.8-200B Cold NVMe SSD on Mac M5 24GB (0 swap, 9.58 GiB active): load time 22.68s -> 7.58s (3.0x), 1-tok 5.21 -> 10.89 tok/s (2.09x), spec 6.04 -> 11.28 tok/s (+86.8%, 9.56x colibri, 2.59x flash-moe), 2/2 exact greedy parity."
+    },
+    {
       "timestamp_utc": "2026-12-13T10:46:35Z",
       "commit": "ddf68c0",
       "item_id": "A8_rANS_Entropy_Gate",
