@@ -270,7 +270,7 @@ if HAS_TRITON:
                 q_sub = tl.reshape(
                     tl.sum(q_all * (tl.arange(0, GSTEP)[None, :, None] == gs).to(COMPUTE_DT), axis=1),
                     (BLOCK_N, 64),
-                )
+                ).to(COMPUTE_DT)
                 dg = tl.dot(q_sub, x_sub)
                 sc = tl.load(sc_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
                 zp = tl.load(zr_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
@@ -334,7 +334,7 @@ if HAS_TRITON:
                 q_sub = tl.reshape(
                     tl.sum(q_all * (tl.arange(0, GSTEP)[None, :, None] == gs).to(COMPUTE_DT), axis=1),
                     (BLOCK_N, 64),
-                )
+                ).to(COMPUTE_DT)
                 dg = tl.dot(q_sub, x_sub)
                 sc = tl.load(sc_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)
                 zp = tl.load(zr_ptr + offs_n * n_groups + (g0 + gs), mask=mask_n, other=0.0).to(tl.float32)

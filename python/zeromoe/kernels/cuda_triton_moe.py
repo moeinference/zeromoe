@@ -1836,8 +1836,12 @@ if HAS_TRITON:
                 g_mask = tl.arange(0, GSTEP) == gs
                 x_sub = tl.reshape(tl.sum(x_f32 * g_mask[None, :, None].to(tl.float32), axis=1), (16, 64))
                 x_sum = tl.sum(x_sub, axis=1)
-                qg_t = tl.trans(tl.reshape(tl.sum(qg_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
-                qu_t = tl.trans(tl.reshape(tl.sum(qu_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
+                qg_t = tl.trans(
+                    tl.reshape(tl.sum(qg_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64))
+                ).to(COMPUTE_DT)
+                qu_t = tl.trans(
+                    tl.reshape(tl.sum(qu_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64))
+                ).to(COMPUTE_DT)
                 dg = tl.dot(x_sub.to(COMPUTE_DT), qg_t)
                 du = tl.dot(x_sub.to(COMPUTE_DT), qu_t)
                 sg_g = tl.sum(sg_raw * g_mask[None, :].to(tl.float32), axis=1)
@@ -1973,7 +1977,9 @@ if HAS_TRITON:
                 g_mask = tl.arange(0, GSTEP) == gs
                 a_sub = tl.reshape(tl.sum(a_f32 * g_mask[None, :, None].to(tl.float32), axis=1), (16, 64))
                 a_sum = tl.sum(a_sub, axis=1)
-                q_t = tl.trans(tl.reshape(tl.sum(q_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64)))
+                q_t = tl.trans(
+                    tl.reshape(tl.sum(q_3d * g_mask[None, :, None].to(COMPUTE_DT), axis=1), (BLOCK_N, 64))
+                ).to(COMPUTE_DT)
                 dg = tl.dot(a_sub.to(COMPUTE_DT), q_t)
                 s_g = tl.sum(s_raw * g_mask[None, :].to(tl.float32), axis=1)
                 z_g = tl.sum(z_raw * g_mask[None, :].to(tl.float32), axis=1)

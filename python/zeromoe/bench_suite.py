@@ -439,7 +439,14 @@ def run_standardized_benchmark(
     # Compute Profile L reference log-probabilities once so every profile gets exact `mean_kld_vs_ref`
     ref_log_probs: np.ndarray | None = None
     ref_eval_tokens: list[int] | None = None
-    if not cold_ssd:
+    slab_manifest = ZMoeManifest.load(slab_path)
+    lo_bin = slab_path / "experts_lo.bin"
+    mid_bin = slab_path / "experts_mid.bin"
+    has_full_4b = (not slab_manifest.hi_only) and (
+        (slab_manifest.numeric_format_version == 2 and mid_bin.exists() and mid_bin.stat().st_size > 0)
+        or (slab_manifest.numeric_format_version != 2 and lo_bin.exists() and lo_bin.stat().st_size > 0)
+    )
+    if (not cold_ssd) and has_full_4b:
         ref_model = _load_model_for_profile(
             slab_path,
             "L",
